@@ -1549,7 +1549,8 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     uint64_t hi;
     int prot;
   };
-  std::vector<ShareSlice> slices;
+  static thread_local std::vector<ShareSlice> slices;
+  slices.clear();
   bool any_exec_slice = false;
   bool need_exec_rw = false;
 

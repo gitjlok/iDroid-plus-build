@@ -388,32 +388,41 @@ bool write_file_atomic(const char* dst, const uint8_t* data, size_t len) {
 enum class KvLoadStatus { kOk, kMissing, kError };
 
 KvLoadStatus kv_load(uint32_t id, std::vector<KvEntry>& entries) {
-  entries.clear();
   char f[path::kMax + 64];
   kv_file_of(id, f, sizeof f);
   int fd = open(f, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return errno == ENOENT ? KvLoadStatus::kMissing : KvLoadStatus::kError;
+  if (fd < 0) {
+    entries.clear();
+    return errno == ENOENT ? KvLoadStatus::kMissing : KvLoadStatus::kError;
+  }
   struct stat st{};
   if (fstat(fd, &st) != 0 || st.st_size < 0 || static_cast<size_t>(st.st_size) > kMaxKvStoreBytes) {
     close(fd);
+    entries.clear();
     return KvLoadStatus::kError;
   }
   const size_t total = static_cast<size_t>(st.st_size);
-  std::vector<uint8_t> raw(total);
+  static thread_local std::vector<uint8_t> raw;
+  raw.resize(total);
   size_t got = 0;
   while (got < total) {
     ssize_t n = read(fd, raw.data() + got, total - got);
     if (n < 0) {
       if (errno == EINTR) continue;
       close(fd);
+      entries.clear();
       return KvLoadStatus::kError;
     }
     if (n == 0) break;
     got += static_cast<size_t>(n);
   }
   close(fd);
-  if (got != total) return KvLoadStatus::kError;
+  if (got != total) {
+    entries.clear();
+    return KvLoadStatus::kError;
+  }
   size_t pos = 0;
+  size_t used = 0;
   while (pos < total) {
     if (total - pos < 8) { entries.clear(); return KvLoadStatus::kError; }
     uint32_t klen = 0, vlen = 0;
@@ -422,13 +431,22 @@ KvLoadStatus kv_load(uint32_t id, std::vector<KvEntry>& entries) {
     pos += 8;
     size_t rem = total - pos;
     if (klen > rem || vlen > rem - klen) { entries.clear(); return KvLoadStatus::kError; }
-    KvEntry e;
-    e.key.assign(reinterpret_cast<const char*>(raw.data() + pos), klen);
-    pos += klen;
-    e.val.assign(raw.data() + pos, raw.data() + pos + vlen);
-    pos += vlen;
-    entries.push_back(std::move(e));
+    if (used < entries.size()) {
+      entries[used].key.assign(reinterpret_cast<const char*>(raw.data() + pos), klen);
+      pos += klen;
+      entries[used].val.assign(raw.data() + pos, raw.data() + pos + vlen);
+      pos += vlen;
+    } else {
+      KvEntry e;
+      e.key.assign(reinterpret_cast<const char*>(raw.data() + pos), klen);
+      pos += klen;
+      e.val.assign(raw.data() + pos, raw.data() + pos + vlen);
+      pos += vlen;
+      entries.push_back(std::move(e));
+    }
+    ++used;
   }
+  entries.resize(used);
   return KvLoadStatus::kOk;
 }
 
@@ -446,7 +464,8 @@ bool kv_save(uint32_t id, const std::vector<KvEntry>& entries) {
     if (entry_sz > kMaxKvStoreBytes || entry_sz > kMaxKvStoreBytes - total) return false;
     total += entry_sz;
   }
-  std::vector<uint8_t> buf;
+  static thread_local std::vector<uint8_t> buf;
+  buf.clear();
   buf.reserve(total);
   for (const auto& e : entries) {
     uint32_t hdr[2] = {static_cast<uint32_t>(e.key.size()), static_cast<uint32_t>(e.val.size())};
@@ -1314,7 +1333,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       if (struct_in.size() < 16) return kIOReturnBadArgument;
       uint32_t id = 0;
       memcpy(&id, struct_in.data(), 4);
-      std::vector<KvEntry> updates;
+      static thread_local std::vector<KvEntry> updates;
       if (!oss_parse_set_value(reinterpret_cast<const uint8_t*>(struct_in.data() + 12), struct_in.size() - 12,
                                updates)) {
         return kIOReturnBadArgument;
@@ -1325,7 +1344,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         if (!pin.pinned) return kIOReturnNotFound;
         if (!pin.state_addr) return kIOReturnNoMemory;
         shm::Hold kh(kv_lock_for(id));
-        std::vector<KvEntry> entries;
+        static thread_local std::vector<KvEntry> entries;
         if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
         for (auto& u : updates) {
           bool replaced = false;
@@ -1334,7 +1353,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
           }
           if (!replaced) entries.push_back(std::move(u));
         }
-        std::vector<uint8_t> dict_blob;
+        static thread_local std::vector<uint8_t> dict_blob;
         oss_build_dict(entries, dict_blob);
         if (!kv_save(id, entries)) return kIOReturnNoMemory;
         seed = pin.bump_attach_state(static_cast<uint32_t>(dict_blob.size()));
@@ -1349,9 +1368,10 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       memcpy(&id, struct_in.data(), 4);
       size_t max_k = struct_in.size() - 12;
       size_t klen = strnlen(reinterpret_cast<const char*>(struct_in.data() + 12), max_k);
-      std::string key(reinterpret_cast<const char*>(struct_in.data() + 12), klen);
+      static thread_local std::string key;
+      key.assign(reinterpret_cast<const char*>(struct_in.data() + 12), klen);
       uint32_t seed = 3;
-      std::vector<KvEntry> entries;
+      static thread_local std::vector<KvEntry> entries;
       {
         SurfacePin pin(id);
         if (!pin.pinned) return kIOReturnNotFound;
@@ -1360,12 +1380,13 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         seed = pin.read_attach_seed();
         if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
       }
-      std::vector<uint8_t> payload;
+      static thread_local std::vector<uint8_t> payload;
+      payload.clear();
       if (key.empty()) {
         oss_build_dict(entries, payload);
       } else {
         for (auto& e : entries) {
-          if (e.key == key) { payload = std::move(e.val); break; }
+          if (e.key == key) { payload.assign(e.val.begin(), e.val.end()); break; }
         }
       }
       if (payload.empty()) {
@@ -1384,23 +1405,26 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       memcpy(&id, struct_in.data(), 4);
       size_t max_k = struct_in.size() - 12;
       size_t klen = strnlen(reinterpret_cast<const char*>(struct_in.data() + 12), max_k);
-      std::string key(reinterpret_cast<const char*>(struct_in.data() + 12), klen);
+      static thread_local std::string key;
+      key.assign(reinterpret_cast<const char*>(struct_in.data() + 12), klen);
       uint32_t seed = 3;
       {
         SurfacePin pin(id);
         if (!pin.pinned) return kIOReturnNotFound;
         if (!pin.state_addr) return kIOReturnNoMemory;
         shm::Hold kh(kv_lock_for(id));
-        std::vector<KvEntry> entries;
+        static thread_local std::vector<KvEntry> entries;
         if (!key.empty()) {
           if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
           entries.erase(std::remove_if(entries.begin(), entries.end(),
                                        [&](const KvEntry& e) { return e.key == key; }),
                         entries.end());
+        } else {
+          entries.clear();
         }
         uint32_t dict_size = 0;
         if (!entries.empty()) {
-          std::vector<uint8_t> dict_blob;
+          static thread_local std::vector<uint8_t> dict_blob;
           oss_build_dict(entries, dict_blob);
           dict_size = static_cast<uint32_t>(dict_blob.size());
         }

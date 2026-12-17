@@ -2240,7 +2240,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (dgram && net_ctl_fd(fd)) {
         if (count < 0 || count > 64 || (count > 0 && !vm::range_in_guest(args[0], static_cast<size_t>(count) * sizeof(iovec))))
           return Sys::fail(d::EINVAL_);
-        std::vector<uint8_t> flat;
+        static thread_local std::vector<uint8_t> flat;
+        flat.clear();
         for (int k = 0; k < count; ++k) {
           if (v[k].iov_len > 65536 - flat.size()) return Sys::fail(d::EINVAL_);
           uint64_t base = reinterpret_cast<uint64_t>(v[k].iov_base);

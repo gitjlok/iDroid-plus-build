@@ -82,6 +82,9 @@
 - `DisplayLink` 缓存最近一次从主线程/后台维护线程读到的显示刷新率，滚动手势与惯性触发直接复用缓存值，不再在每次触摸移动时同步查询 `Display.getRefreshRate()`；`MainActivity` 维护轮询复用 `syncDisplayRefreshRate` 的返回值，去掉重复的显示查询。
 - 内核与网络高频路径批量复用临时缓冲：Wi-Fi 扫描结果与通道查询复用线程本地数组且 `give_guest` 只清零尾部；`poll`/`select` 复用轮询数组；ICMP 收发、辅助控制消息与 `net_ctl` 扁平缓冲复用线程本地存储；nstat 查询复用 512 项进程网络快照数组，避免每次请求分配并初始化约 48 KiB；`getifaddrs`/路由转储/接口 MIB/路由写入复用输出缓冲；Wi-Fi 扫描结果清洗与通知溢出数组移出循环复用。
 - GPU 宿主在只读表面检查与 CPU 锁表面时复用线程本地写入列表，避免合成器每帧复制分配；Android 侧电量广播直接按小端写入 40 字节记录、去掉每次广播的 `ByteBuffer` 包装与读取分配，并复用上报用的 `ByteArrayOutputStream`；面板姿态旋转事件复用变换矩阵。
+- GPU 宿主的 CPU 放置与帧提示扫描减少周期性分配和文件 IO：`/proc/self/status`、CPU 在线列表与每线程 `comm` 改用 `open/read` 直接读入栈缓冲，替代 `fopen/fread` 的 stdio 缓冲与临时字符串；`gpu_online`、`gpu_plan`、`apply_placement` 用线性查找替代每轮创建的 `unordered_set`；已放置线程的亲和性检查复用成员 `affinity_scratch_`。`DisplayOut` 的已发送缓冲集合由 `std::set` 改为预分配容量的 `std::vector` 线性查找，减少每帧检查的树节点访问；完成环回复不再清零内联数组并复用临时字节向量。
+- Android Wi-Fi 链路打包优化：扫描结果发布使用复用的 IE/SSID/BSSID 缓冲与静态零填充数组，去掉每条结果新增的零填充数组和 `split`/字符串临时对象；MAC 地址解析改为直接写入字节数组，SSID 长度检查与编码改为无分配的 UTF-8 计算，命令包直接按小端读取，减少扫描和通知时的 GC 抖动。
+- 内核继续复用临时缓冲：`IOSurface` 值存储的 `kv_load`/`kv_save` 复用线程本地原始缓冲与输出缓冲，并复用已有 `KvEntry` 槽位的字符串/向量容量；`set_value`/`get_value`/`remove_value` 的工作数组与键字符串改为线程本地复用；`memobj::make_entry` 的 VMA 切片列表与 `net_ctl` 的 `writev` 扁平缓冲改为线程本地复用。
 
 ### GPU
 

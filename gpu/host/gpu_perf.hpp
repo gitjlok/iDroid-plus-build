@@ -32,6 +32,7 @@
 #include "frame_hint.hpp"
 
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
 #include <stdio.h>
@@ -47,7 +48,6 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 // One cpufreq policy: the highest frequency its CPUs reach (kHz), and the CPUs it names.
@@ -97,10 +97,9 @@ inline std::vector<int> gpu_online(const std::vector<int>& cpuset,
                                    const std::vector<int>& online) {
   if (cpuset.empty()) return online;
   if (online.empty()) return cpuset;
-  std::unordered_set<int> up(online.begin(), online.end());
   std::vector<int> both;
   for (int c : cpuset)
-    if (up.count(c)) both.push_back(c);
+    if (std::find(online.begin(), online.end(), c) != online.end()) both.push_back(c);
   return both;
 }
 
@@ -115,13 +114,12 @@ inline GpuPlan gpu_plan(const std::vector<GpuPolicy>& policies, const std::vecto
     if (p.max_khz <= 0 || p.cpus.empty()) continue;
     valid.push_back(p);
   }
-  std::unordered_set<int> may_run(allowed.begin(), allowed.end());
   std::vector<GpuPolicy> live;
   size_t total = 0;
   for (const GpuPolicy& p : valid) {
     GpuPolicy q{p.max_khz, {}};
     for (int c : p.cpus)
-      if (may_run.count(c)) q.cpus.push_back(c);
+      if (std::find(allowed.begin(), allowed.end(), c) != allowed.end()) q.cpus.push_back(c);
     if (q.cpus.empty()) continue;
     total += q.cpus.size();
     live.push_back(std::move(q));
@@ -160,12 +158,15 @@ inline GpuPlan gpu_plan(const std::vector<GpuPolicy>& policies, const std::vecto
   // Classify efficiency clusters against the full hardware topology: clusters within a twentieth
   // of the hardware minimum are efficiency cores, and the remaining hardware clusters form the
   // performance-core set before intersecting with `allowed`.
-  std::unordered_set<int> p_set;
+  std::vector<int> p_cpus;
   for (const GpuPolicy& p : live) {
     if (p.max_khz <= hw_min_khz + hw_min_khz / 20) continue;
-    for (int c : p.cpus) p_set.insert(c);
+    for (int c : p.cpus)
+      if (std::find(p_cpus.begin(), p_cpus.end(), c) == p_cpus.end()) p_cpus.push_back(c);
   }
-  if (p_set.empty() && live.size() == 1) {
+  std::sort(p_cpus.begin(), p_cpus.end());
+  p_cpus.erase(std::unique(p_cpus.begin(), p_cpus.end()), p_cpus.end());
+  if (p_cpus.empty() && live.size() == 1) {
     snprintf(line, sizeof line, "none (one cluster that may run now: %zu CPUs at %ld kHz)",
              live[0].cpus.size(), live[0].max_khz);
     plan.why = line;
@@ -173,14 +174,13 @@ inline GpuPlan gpu_plan(const std::vector<GpuPolicy>& policies, const std::vecto
   }
   // Fewer than four: the display relay, the window thread, the submissions and their completions
   // wake together, and a set of two or three would have them wait for each other.
-  if (p_set.size() < 4) {
-    snprintf(line, sizeof line, "none (the P set is %zu of %zu CPUs: fewer than four)", p_set.size(),
+  if (p_cpus.size() < 4) {
+    snprintf(line, sizeof line, "none (the P set is %zu of %zu CPUs: fewer than four)", p_cpus.size(),
              total);
     plan.why = line;
     return plan;
   }
-  plan.cpus.assign(p_set.begin(), p_set.end());
-  std::sort(plan.cpus.begin(), plan.cpus.end());
+  plan.cpus = std::move(p_cpus);
   plan.has_p_cores = true;
   snprintf(line, sizeof line, "the P set is %zu of the %zu CPUs that may run (%ld to %ld MHz)",
            plan.cpus.size(), total, hw_min_khz / 1000, hw_max_khz / 1000);
@@ -283,10 +283,8 @@ class GpuPerf {
     last_refresh_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
         now.time_since_epoch()).count(), std::memory_order_relaxed);
     pending_scan_.store(false, std::memory_order_relaxed);
-    std::unordered_set<int32_t> live;
     auto threads = seams_.threads();
     for (const Thread& t : threads) {
-      live.insert(t.tid);
       if (!is_frame_thread(t.comm)) continue;
       auto it = boosted_.find(t.tid);
       if (it != boosted_.end() && it->second == t.comm && affinity_intact_locked(t.tid)) continue;
@@ -297,8 +295,11 @@ class GpuPerf {
         note_refusal(t.tid, t.comm, refused);
       }
     }
-    for (auto it = boosted_.begin(); it != boosted_.end();)
-      if (live.count(it->first)) ++it; else it = boosted_.erase(it);
+    for (auto it = boosted_.begin(); it != boosted_.end();) {
+      const bool present = std::any_of(threads.begin(), threads.end(),
+                                       [&](const Thread& t) { return t.tid == it->first; });
+      if (present) ++it; else it = boosted_.erase(it);
+    }
     if (hint) hint->offer_threads(std::move(threads));
   }
 
@@ -367,11 +368,12 @@ class GpuPerf {
   // Whether a previously boosted thread still holds the active P-set affinity mask.
   bool affinity_intact_locked(int32_t tid) const {
     if (!plan_.has_p_cores || !seams_.get_cpus) return true;
-    std::vector<int> current;
-    if (seams_.get_cpus(tid, &current) != 0) return false;
-    std::sort(current.begin(), current.end());
-    current.erase(std::unique(current.begin(), current.end()), current.end());
-    return current == plan_.cpus;
+    affinity_scratch_.clear();
+    if (seams_.get_cpus(tid, &affinity_scratch_) != 0) return false;
+    std::sort(affinity_scratch_.begin(), affinity_scratch_.end());
+    affinity_scratch_.erase(std::unique(affinity_scratch_.begin(), affinity_scratch_.end()),
+                            affinity_scratch_.end());
+    return affinity_scratch_ == plan_.cpus;
   }
 
   // Dynamically evaluate the plan whenever `allowed` changes (or on first call). Returns true
@@ -430,26 +432,33 @@ class GpuPerf {
     return out;
   }
 
-  // A number sysfs holds, or 0.
-  static long read_number(const char* path) {
-    FILE* f = fopen(path, "r");
-    if (!f) return 0;
-    long v = 0;
-    if (fscanf(f, "%ld", &v) != 1) v = 0;
-    fclose(f);
-    return v;
+  // 用 open/read 直接读入现有栈缓冲，避免每次扫描创建 stdio 缓冲与临时字符串。
+  static size_t read_text_into(const char* path, char* buf, size_t cap) {
+    if (!buf || cap == 0) return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    size_t n = 0;
+    while (n + 1 < cap) {
+      ssize_t r = read(fd, buf + n, cap - 1 - n);
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (r == 0) break;
+      n += static_cast<size_t>(r);
+    }
+    close(fd);
+    buf[n] = '\0';
+    return n;
   }
 
-  static std::string read_text(const char* path) {
-    std::string text;
-    FILE* f = fopen(path, "r");
-    if (!f) return text;
-    char buf[256];
-    size_t n = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    buf[n] = '\0';
-    text = buf;
-    return text;
+  // A number sysfs holds, or 0.
+  static long read_number(const char* path) {
+    char buf[64];
+    if (!read_text_into(path, buf, sizeof buf)) return 0;
+    char* end = nullptr;
+    const long v = strtol(buf, &end, 10);
+    return end == buf ? 0 : v;
   }
 
   // The CPU's cpufreq policies: each policy's top frequency and the CPUs it names.
@@ -465,11 +474,11 @@ class GpuPerf {
       long khz = read_number(path);
       if (khz <= 0) continue;
       snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%.32s/related_cpus", e->d_name);
-      std::string cpus = read_text(path);
-      if (cpus.empty()) continue;
+      char cpus_text[256];
+      if (!read_text_into(path, cpus_text, sizeof cpus_text)) continue;
       GpuPolicy p;
       p.max_khz = khz;
-      p.cpus = gpu_parse_cpulist(cpus.c_str());
+      p.cpus = gpu_parse_cpulist(cpus_text);
       if (p.cpus.empty()) continue;
       policies.push_back(std::move(p));
     }
@@ -482,34 +491,46 @@ class GpuPerf {
   // set is /sys/devices/system/cpu/online. Either alone when the other cannot be read.
   static std::vector<int> self_allowed() {
     std::vector<int> cpus;
-    FILE* f = fopen("/proc/self/status", "r");
-    if (f) {
-      char line[512];
-      while (fgets(line, sizeof line, f)) {
-        if (strncmp(line, "Cpus_allowed_list:", 18) != 0) continue;
-        cpus = gpu_parse_cpulist(line + 18);
-        break;
+    char status[4096];
+    if (read_text_into("/proc/self/status", status, sizeof status)) {
+      const char* line = status;
+      while (line && *line) {
+        if (strncmp(line, "Cpus_allowed_list:", 18) == 0) {
+          cpus = gpu_parse_cpulist(line + 18);
+          break;
+        }
+        const char* nl = strchr(line, '\n');
+        line = nl ? nl + 1 : nullptr;
       }
-      fclose(f);
     }
-    std::string text = read_text("/sys/devices/system/cpu/online");
-    return gpu_online(cpus, gpu_parse_cpulist(text.c_str()));
+    char online_text[256] = {};
+    read_text_into("/sys/devices/system/cpu/online", online_text, sizeof online_text);
+    std::vector<int> online = gpu_parse_cpulist(online_text);
+    if (cpus.empty()) return online;
+    if (online.empty()) return cpus;
+    size_t keep = 0;
+    for (int c : cpus)
+      if (std::find(online.begin(), online.end(), c) != online.end()) cpus[keep++] = c;
+    cpus.resize(keep);
+    return cpus;
   }
 
   // This process's threads, by TID and comm.
   static std::vector<Thread> self_threads() {
     std::vector<Thread> threads;
+    threads.reserve(64);
     DIR* d = opendir("/proc/self/task");
     if (!d) return threads;
     while (dirent* e = readdir(d)) {
       if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
       char path[96];
       snprintf(path, sizeof path, "/proc/self/task/%.12s/comm", e->d_name);
-      std::string comm = read_text(path);
-      while (!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) comm.pop_back();
+      char comm[64] = {};
+      size_t n = read_text_into(path, comm, sizeof comm);
+      while (n > 0 && (comm[n - 1] == '\n' || comm[n - 1] == '\r')) comm[--n] = '\0';
       Thread t;
       t.tid = static_cast<int32_t>(atoi(e->d_name));
-      t.comm = comm;
+      t.comm.assign(comm, n);
       threads.push_back(std::move(t));
     }
     closedir(d);
@@ -552,6 +573,7 @@ class GpuPerf {
   GpuPlan plan_{};
   bool planned_ = false;
   std::vector<int> last_allowed_;  // under lock: sorted allowed CPUs from the last plan
+  mutable std::vector<int> affinity_scratch_;  // under lock: reused by affinity checks
   std::atomic<bool> pending_scan_{false};
   int nice_refusals_ = 0;      // under lock: what a refusal of each call has said, three times each
   int affinity_refusals_ = 0;

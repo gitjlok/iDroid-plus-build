@@ -60,6 +60,7 @@ final class WifiLink {
 
     private static final byte[] FALLBACK_SSID = "Android Wi-Fi".getBytes(StandardCharsets.UTF_8);
     private static final byte[] FALLBACK_BSSID = {0x02, (byte) 0xd2, 0x7a, 0x00, 0x00, 0x02};
+    private static final byte[] ZERO_PAD = new byte[MAX_SCAN_IE_BYTES];
 
     private static final byte SEC_UNKNOWN = 0;
     private static final byte SEC_OPEN = 1;
@@ -77,6 +78,10 @@ final class WifiLink {
 
     private final Context app;
     private final Object lock = new Object();
+    private final Object scanPackLock = new Object();
+    private final byte[] scanIeBuf = new byte[MAX_SCAN_IE_BYTES];
+    private final byte[] scanSsidField = new byte[32];
+    private final byte[] scanBssid = new byte[6];
     private final LinkedHashMap<Network, NetEntry> wifiNetworks = new LinkedHashMap<>();
     private byte[] last;
     private byte[] lastScans;
@@ -516,8 +521,8 @@ final class WifiLink {
                     if (utf8.length <= 32) ssidBytes = utf8;
                 }
             }
-            byte[] parsedBssid = parseMac(info.getBSSID());
-            if (parsedBssid != null) bssidBytes = parsedBssid;
+            byte[] parsedBssid = new byte[6];
+            if (parseMacInto(info.getBSSID(), parsedBssid)) bssidBytes = parsedBssid;
         }
 
         byte[] ip4 = new byte[4];
@@ -648,7 +653,7 @@ final class WifiLink {
             for (ScanResult sr : raw) {
                 if (sr == null || sr.frequency < 2400 || sr.frequency > 7200) continue;
                 if (sr.SSID == null || sr.SSID.isEmpty()) continue;
-                if (sr.SSID.getBytes(StandardCharsets.UTF_8).length > 32) continue;
+                if (utf8Length(sr.SSID) > 32) continue;
                 filtered.add(sr);
             }
         }
@@ -660,53 +665,56 @@ final class WifiLink {
         });
         int count = Math.min(filtered.size(), MAX_SCAN_RESULTS);
 
-        int seq;
-        synchronized (lock) {
-            if (!started) return;
-            seq = ++scanSeq;
-        }
-        ByteBuffer b = ByteBuffer.allocate(12 + count * SCAN_ENTRY_BYTES).order(ByteOrder.LITTLE_ENDIAN);
-        b.putInt(SCAN_MAGIC);
-        b.putInt(seq);
-        b.putInt(count);
-        byte[] ieBuf = new byte[MAX_SCAN_IE_BYTES];
-        byte[] ssidField = new byte[32];
-        for (int i = 0; i < count; i++) {
-            ScanResult sr = filtered.get(i);
-            b.putInt(sr.level);
-            b.putInt(sr.frequency);
-            b.putShort((short) 0);  // capability synthesized from security
-            b.put(mapScanCapabilities(sr.capabilities));
-            byte[] ssidBytes = sr.SSID.getBytes(StandardCharsets.UTF_8);
-            int slen = Math.min(ssidBytes.length, 32);
-            b.put((byte) slen);
-            java.util.Arrays.fill(ssidField, (byte) 0);
-            System.arraycopy(ssidBytes, 0, ssidField, 0, slen);
-            b.put(ssidField);
-            byte[] bssid = parseMac(sr.BSSID);
-            b.put(bssid != null ? bssid : FALLBACK_BSSID, 0, 6);
-            int ieLen = packScanIes(sr, ieBuf);
-            b.putShort((short) ieLen);
-            if (ieLen > 0) b.put(ieBuf, 0, ieLen);
-            if (ieLen < MAX_SCAN_IE_BYTES) b.put(new byte[MAX_SCAN_IE_BYTES - ieLen]);
-        }
+        synchronized (scanPackLock) {
+            int seq;
+            synchronized (lock) {
+                if (!started) return;
+                seq = ++scanSeq;
+            }
+            ByteBuffer b = ByteBuffer.allocate(12 + count * SCAN_ENTRY_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+            b.putInt(SCAN_MAGIC);
+            b.putInt(seq);
+            b.putInt(count);
+            for (int i = 0; i < count; i++) {
+                ScanResult sr = filtered.get(i);
+                b.putInt(sr.level);
+                b.putInt(sr.frequency);
+                b.putShort((short) 0);  // capability synthesized from security
+                b.put(mapScanCapabilities(sr.capabilities));
+                java.util.Arrays.fill(scanSsidField, (byte) 0);
+                int slen = Math.min(encodeUtf8(sr.SSID, scanSsidField), 32);
+                b.put((byte) slen);
+                b.put(scanSsidField);
+                if (!parseMacInto(sr.BSSID, scanBssid)) System.arraycopy(FALLBACK_BSSID, 0, scanBssid, 0, 6);
+                b.put(scanBssid, 0, 6);
+                int ieLen = packScanIes(sr, scanIeBuf);
+                b.putShort((short) ieLen);
+                if (ieLen > 0) b.put(scanIeBuf, 0, ieLen);
+                int pad = MAX_SCAN_IE_BYTES - ieLen;
+                if (pad > 0) b.put(ZERO_PAD, 0, pad);
+            }
 
-        synchronized (lock) {
-            if (!started) return;
-            lastScans = b.array();
-            freshScans = true;
-            lock.notifyAll();
+            synchronized (lock) {
+                if (!started) return;
+                lastScans = b.array();
+                freshScans = true;
+                lock.notifyAll();
+            }
         }
+    }
+
+    private static int getIntLE(byte[] b, int off) {
+        return (b[off] & 0xff) | ((b[off + 1] & 0xff) << 8)
+                | ((b[off + 2] & 0xff) << 16) | ((b[off + 3] & 0xff) << 24);
     }
 
     @SuppressWarnings("deprecation")
     private void handleCommand(byte[] pkt) {
-        ByteBuffer b = ByteBuffer.wrap(pkt).order(ByteOrder.LITTLE_ENDIAN);
-        int magic = b.getInt();
+        if (pkt == null || pkt.length < COMMAND_BYTES) return;
+        int magic = getIntLE(pkt, 0);
         if (magic != CMD_MAGIC) return;
-        b.getInt(); // seq
-        int op = b.getInt();
-        b.getInt(); // arg
+        // seq at 4, arg at 12 are unused here.
+        int op = getIntLE(pkt, 8);
 
         if (op == CMD_SCAN) {
             boolean startedScan = HostPrivilege.isAvailable() && HostPrivilege.startWifiScan();
@@ -732,17 +740,77 @@ final class WifiLink {
         }
     }
 
-    private static byte[] parseMac(String s) {
-        if (s == null || "02:00:00:00:00:00".equals(s)) return null;
-        String[] parts = s.split(":");
-        if (parts.length != 6) return null;
-        byte[] out = new byte[6];
-        try {
-            for (int i = 0; i < 6; i++) out[i] = (byte) Integer.parseInt(parts[i], 16);
-        } catch (NumberFormatException e) {
-            return null;
+    private static int utf8Length(String s) {
+        int n = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x80) n++;
+            else if (c < 0x800) n += 2;
+            else if (Character.isHighSurrogate(c) && i + 1 < s.length()
+                    && Character.isLowSurrogate(s.charAt(i + 1))) {
+                n += 4;
+                i++;
+            } else if (Character.isSurrogate(c)) {
+                n++;
+            } else {
+                n += 3;
+            }
         }
-        return out;
+        return n;
+    }
+
+    private static int encodeUtf8(String s, byte[] out) {
+        int p = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            int cp = c;
+            if (Character.isHighSurrogate(c) && i + 1 < s.length()
+                    && Character.isLowSurrogate(s.charAt(i + 1))) {
+                cp = Character.toCodePoint(c, s.charAt(++i));
+            } else if (Character.isSurrogate(c)) {
+                out[p++] = '?';
+                continue;
+            }
+            if (cp < 0x80) {
+                out[p++] = (byte) cp;
+            } else if (cp < 0x800) {
+                out[p++] = (byte) (0xc0 | (cp >> 6));
+                out[p++] = (byte) (0x80 | (cp & 0x3f));
+            } else if (cp < 0x10000) {
+                out[p++] = (byte) (0xe0 | (cp >> 12));
+                out[p++] = (byte) (0x80 | ((cp >> 6) & 0x3f));
+                out[p++] = (byte) (0x80 | (cp & 0x3f));
+            } else {
+                out[p++] = (byte) (0xf0 | (cp >> 18));
+                out[p++] = (byte) (0x80 | ((cp >> 12) & 0x3f));
+                out[p++] = (byte) (0x80 | ((cp >> 6) & 0x3f));
+                out[p++] = (byte) (0x80 | (cp & 0x3f));
+            }
+        }
+        return p;
+    }
+
+    private static boolean parseMacInto(String s, byte[] out) {
+        if (s == null || "02:00:00:00:00:00".equals(s)) return false;
+        int i = 0;
+        for (int part = 0; part < 6; part++) {
+            int v = 0;
+            int digits = 0;
+            while (i < s.length() && s.charAt(i) != ':') {
+                int d = Character.digit(s.charAt(i), 16);
+                if (d < 0 || digits == 2) return false;
+                v = (v << 4) | d;
+                digits++;
+                i++;
+            }
+            if (digits == 0) return false;
+            out[part] = (byte) v;
+            if (part < 5) {
+                if (i >= s.length() || s.charAt(i) != ':') return false;
+                i++;
+            }
+        }
+        return i == s.length();
     }
 
     private void run(int gen) {

@@ -999,7 +999,7 @@ class Host {
       uint32_t type = 0;
       bool inline_bytes = false;
       uint32_t length = 0;
-      std::array<uint8_t, sizeof(RgfxComplete)> small{};
+      std::array<uint8_t, sizeof(RgfxComplete)> small;
       std::vector<uint8_t> bytes;
       const uint8_t* data() const { return inline_bytes ? small.data() : bytes.data(); }
       uint32_t size() const { return length; }
@@ -1058,6 +1058,7 @@ class Host {
           if (deferred_answered) deferred_changed_.notify_all();
         }
       };
+      std::vector<uint8_t> bytes;
       for (;;) {
         uint64_t produced = load64(ring0_complete() + kProducer);
         while (consumed_ != produced) {
@@ -1072,7 +1073,7 @@ class Host {
           // only one not answering a present needs to join the owned replies below. Copy
           // before giving the ring back, but take present_lock_ only after doing so.
           const auto* record = const_cast<const uint8_t*>(rec);
-          std::vector<uint8_t> bytes;
+          bytes.clear();
           RgfxComplete complete;
           const bool plain = h.type == RGFX_EVT_COMPLETE && h.size == sizeof complete;
           if (plain) {

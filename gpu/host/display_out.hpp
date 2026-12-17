@@ -29,13 +29,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <map>
 #include <mutex>
-#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -55,6 +55,7 @@ class DisplayOut {
     panvk_ = drv && strcmp(drv, "libvulkan_panfrost.so") == 0;
     reader_ = make_reader(&window_);
     if (!reader_) return false;
+    sent_.reserve(static_cast<size_t>(kImages) * 2);
     std::thread([this] { link_loop(); }).detach();
     return true;
   }
@@ -197,11 +198,20 @@ class DisplayOut {
     for (AHardwareBuffer* b : buffers) AHardwareBuffer_release(b);
   }
 
+  bool sent_locked(uint64_t id) const {
+    return std::find(sent_.begin(), sent_.end(), id) != sent_.end();
+  }
+
+  void forget_sent_locked(uint64_t id) {
+    auto it = std::find(sent_.begin(), sent_.end(), id);
+    if (it != sent_.end()) sent_.erase(it);
+  }
+
   std::vector<AHardwareBuffer*> take_fallback_buffers_locked(AImageReader* source) {
     std::vector<AHardwareBuffer*> drop;
     for (auto it = fallback_ids_.begin(); it != fallback_ids_.end();) {
       if (!source || it->first.first == source) {
-        sent_.erase(it->second);
+        forget_sent_locked(it->second);
         drop.push_back(it->first.second);
         it = fallback_ids_.erase(it);
       } else {
@@ -217,7 +227,7 @@ class DisplayOut {
       std::lock_guard<std::mutex> hold(lock_);
       auto it = fallback_ids_.find({source, buffer});
       if (it != fallback_ids_.end()) {
-        sent_.erase(it->second);
+        forget_sent_locked(it->second);
         release = it->first.second;
         fallback_ids_.erase(it);
       }
@@ -292,14 +302,14 @@ class DisplayOut {
       return;
     }
     bool ok = true;
-    if (!sent_.count(id)) {
+    if (!sent_locked(id)) {
       AHardwareBuffer_Desc d = {};
       AHardwareBuffer_describe(buffer, &d);
       DisplayPacket p = {kDisplayBuffer, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), d.width,
                          d.height};
       ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p) &&
            AHardwareBuffer_sendHandleToUnixSocket(buffer, link_) == 0;
-      if (ok) sent_.insert(id);
+      if (ok) sent_.push_back(id);
     }
     const uint32_t seq = ++seq_;
     if (ok) {
@@ -508,7 +518,7 @@ class DisplayOut {
   bool release_fences_ = false;
   bool retired_ = false;
   bool hidden_ = false;  // the app's layer is hidden (hide), until the next present
-  std::set<uint64_t> sent_;          // the buffers this link's app knows
+  std::vector<uint64_t> sent_;       // the buffers this link's app knows
   std::map<std::pair<AImageReader*, AHardwareBuffer*>, uint64_t> fallback_ids_;
   uint64_t next_fallback_id_ = 1;
   // 未释放帧由 fixed slots 保存；seq 与 image 的对应关系见 take_held_locked。
