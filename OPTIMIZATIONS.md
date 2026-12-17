@@ -57,6 +57,8 @@
 - Turnip 驱动默认开启 Mesa 着色器磁盘缓存（`MESA_SHADER_CACHE_DISABLE=false`），减少重复编译带来的卡顿与耗电。
 - iOS 设备默认使用固定刷新模式；驱动宿主默认以生产参数启动，详细日志仅通过 `gpu-host.args` 按需开启。
 - 更新 Mesa 源码锁定版本，用于适配 Turnip 与 gralloc 集成优化。
+- 内核向 GPU 宿主提交 Surface Block（`kernel/gpu.cpp`）时，改为在栈上复用标量数组并通过 `std::span` 传递，避免每帧每个 Surface 准备阶段的小型 `std::vector` 分配。
+- GPU 宿主的 present 路径（`gpu/host/gpu-host.cpp`）将等待窗口拷贝与尚未答复 presented 的 `std::map` 改为保留容量的 `std::vector`，消除每帧插入/删除节点带来的堆分配与释放，并保持并发 present 下的锁与等待语义不变。
 
 ### 内核与网络
 
@@ -70,6 +72,13 @@
 - 当 ikernel 无法连接 `dnsproxyd` 时，DNS 查询会回退到启动器的 Android 解析器桥接服务；该桥接在两端校验应用 UID，并遵循默认网络的私人 DNS 策略。
 - 网络诊断信息按进程做数量限制，避免日志与请求数据无限增长。
 - 保留 Android DNS 配置注入与访客本机回环服务隔离机制。
+
+### Apple ID 与苹果配套服务（实验性）
+
+- 上游已让 iOS / iPadOS 的 Apple 账户与 iCloud 核心服务按需启动（`cloudd`、`apsd`、`appleaccountd`、`appleidsetupd`、`akd`、`cdpd`、`identityservicesd`、`syncdefaultsd`、查找网络等），本轮继续把 `backupd`（iCloud 备份）、`itunescloudd`（iCloud 媒体库/媒体云）与 `icloudmailagent`（iCloud 邮件）从永久禁用列表移入 `accountServiceLabels`，在 iOS / iPadOS 上仅按需启动，watchOS 仍保持原有禁用策略。
+- 启动项裁剪版本提升到 `p1-2-v30`：已经准备过固件的旧设备在再次执行 `fwprep data` 或 `fwprep job` 后会自动恢复这三个服务，无需重新下载固件；`launchd` 相关测试已同步覆盖。
+- 已知限制：项目没有蜂窝基带与短信收发能力，Apple ID 双重认证请使用已信任的 Apple 设备确认；没有安全隔区与 FairPlay，`fairplayd`、`lskdd` 仍保持禁用，App Store 下载的加密 IPA 仍不能安装或运行；iMessage、FaceTime 等依赖 `imagent`、短信与基带的通信服务仍保持禁用，尚待真机验证。
+- 登录 Apple ID / iCloud 前，建议先在“设置 → 设备 → 序列号”生成随机序列号并重启，避免多台设备共用默认序列号造成设备标识冲突。以上属于实验性尝试，实际登录结果取决于账号风控、双重认证方式与设备环境，请在遵守 Apple 服务条款的前提下使用自己的账号。
 
 ### 项目链接与更新
 

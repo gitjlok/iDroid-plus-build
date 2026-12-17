@@ -1083,10 +1083,11 @@ class Host {
           if (h.type == kPresentCopied) {
             {
               std::lock_guard<std::mutex> hold(present_lock_);
-              auto pending = copies_.find(h.seqno);
-              if (pending != copies_.end()) {
-                pending->second = CopyState::kDrawn;
+              for (auto& copy : copies_) {
+                if (copy.first != h.seqno) continue;
+                copy.second = CopyState::kDrawn;
                 copied = true;
+                break;
               }
             }
             if (copied) flush_control();
@@ -3520,15 +3521,25 @@ class Host {
     // while the layer is hidden that drops it.
     display_out_->note_presented();
     const uint64_t seqno = stage.posted(post_present(surface));
-    auto pending = copies_.emplace(seqno, CopyState::kPending).first;
+    copies_.emplace_back(seqno, CopyState::kPending);
+    auto copy_state = [&] {
+      for (const auto& copy : copies_)
+        if (copy.first == seqno) return copy.second;
+      return CopyState::kRefused;
+    };
     copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
-                           [&] { return pending->second != CopyState::kPending; });
-    const CopyState state = pending->second;
+                           [&] { return copy_state() != CopyState::kPending; });
+    const CopyState state = copy_state();
     if (frame) {
       frame->mark(FrameTrace::Notified);
       frame->state = state == CopyState::kDrawn ? "drawn" : state == CopyState::kRefused ? "refused" : "pending";
     }
-    copies_.erase(pending);
+    for (auto it = copies_.begin(); it != copies_.end(); ++it) {
+      if (it->first == seqno) {
+        copies_.erase(it);
+        break;
+      }
+    }
     if (state == CopyState::kRefused) return kIOReturnUnsupported;
     const bool drawn = state == CopyState::kDrawn;
     if (drawn)
@@ -3592,7 +3603,7 @@ class Host {
     }
     uint64_t seqno = 0;
     post(cached ? bytes_of(message) : bytes_of(message.show), 0, nullptr, &seqno, [] { return false; });
-    presents_[seqno] = surface;
+    presents_.emplace_back(seqno, surface);
     shown_surface_ = surface;
     shown_seqno_ = seqno;
     return seqno;
@@ -3601,7 +3612,8 @@ class Host {
   // The control ring's answer `seqno`, where it is a present's (the service thread).
   bool present_answered(uint64_t seqno, uint32_t status) {
     std::lock_guard<std::mutex> hold(present_lock_);
-    auto it = presents_.find(seqno);
+    auto it = std::find_if(presents_.begin(), presents_.end(),
+                           [&](const auto& present) { return present.first == seqno; });
     if (it == presents_.end()) return false;
     if (status == RGFX_STATUS_OK) {
       refused_surface_ = 0;
@@ -3609,9 +3621,11 @@ class Host {
       // A refused replacement leaves the previous surface on the display.
       if (seqno == shown_seqno_) shown_block_ = 0;
       refused_surface_ = it->second;
-      if (auto pending = copies_.find(seqno); pending != copies_.end()) {
-        pending->second = CopyState::kRefused;
+      for (auto& copy : copies_) {
+        if (copy.first != seqno) continue;
+        copy.second = CopyState::kRefused;
         copy_changed_.notify_all();
+        break;
       }
       if (++presents_refused_ <= 10 || presents_refused_ % 256 == 0)
         say("the display: the present of surface %u was answered %u (%u so far)", it->second, status,
@@ -3754,9 +3768,9 @@ class Host {
   enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   std::condition_variable copy_changed_;
-  std::map<uint64_t, CopyState> copies_;  // one entry per caller waiting for its own draw
+  std::vector<std::pair<uint64_t, CopyState>> copies_;  // one entry per caller waiting for its own draw
   uint32_t present_ids_ = 0;
-  std::map<uint64_t, uint32_t> presents_;  // the presents not yet answered: seqno -> surface
+  std::vector<std::pair<uint64_t, uint32_t>> presents_;  // the presents not yet answered: seqno -> surface
   uint32_t refused_surface_ = 0;
   uint32_t shown_surface_ = 0;  // the last asked for, 0 for none
   uint64_t shown_seqno_ = 0;

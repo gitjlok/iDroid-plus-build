@@ -513,10 +513,12 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     uint64_t at = 0, length = 0;
     if (!iosurface::pages_for_gpu(static_cast<uint32_t>(in[4]), in[0], in[1], &at, &length))
       return kIOReturnUnsupported;
-    std::vector<uint64_t> more(in.begin(), in.end());
-    more.push_back(at);
-    more.push_back(length);
-    return host_method(selector, more, struct_in, struct_out_max, out, struct_out, op, require_open);
+    uint64_t more[gpulink::kScalars];
+    for (size_t i = 0; i < in.size(); ++i) more[i] = in[i];
+    more[in.size()] = at;
+    more[in.size() + 1] = length;
+    return host_method(selector, std::span<const uint64_t>(more, in.size() + 2), struct_in,
+                       struct_out_max, out, struct_out, op, require_open);
   }
   if (selector == kRgfxSelFree && in.size() == 1) {
     // The block leaves the process before the host learns of its release.
