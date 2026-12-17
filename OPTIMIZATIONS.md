@@ -89,6 +89,9 @@
 - GPU 宿主的 CPU 放置与帧提示扫描减少周期性分配和文件 IO：`/proc/self/status`、CPU 在线列表与每线程 `comm` 改用 `open/read` 直接读入栈缓冲，替代 `fopen/fread` 的 stdio 缓冲与临时字符串；`gpu_online`、`gpu_plan`、`apply_placement` 用线性查找替代每轮创建的 `unordered_set`；已放置线程的亲和性检查复用成员 `affinity_scratch_`。`DisplayOut` 的已发送缓冲集合由 `std::set` 改为预分配容量的 `std::vector` 线性查找，减少每帧检查的树节点访问；完成环回复不再清零内联数组并复用临时字节向量。
 - Android Wi-Fi 链路打包优化：扫描结果发布使用复用的 IE/SSID/BSSID 缓冲与静态零填充数组，去掉每条结果新增的零填充数组和 `split`/字符串临时对象；MAC 地址解析改为直接写入字节数组，SSID 长度检查与编码改为无分配的 UTF-8 计算，命令包直接按小端读取，减少扫描和通知时的 GC 抖动。
 - 内核继续复用临时缓冲：`IOSurface` 值存储的 `kv_load`/`kv_save` 复用线程本地原始缓冲与输出缓冲，并复用已有 `KvEntry` 槽位的字符串/向量容量；`set_value`/`get_value`/`remove_value` 的工作数组与键字符串改为线程本地复用；`memobj::make_entry` 的 VMA 切片列表与 `net_ctl` 的 `writev` 扁平缓冲改为线程本地复用。
+- 视频解码/编码链路的 `AvcProtocol` 不再使用 `HashSet<Long>` 记录待配对时间戳，改为定长 `long` 数组线性查找，消除每个相机视频帧两次 `Long` 装箱与哈希节点分配。
+- `BatteryLink` 电量广播先写入复用的 40 字节草稿数组，在锁内与已保存记录比较，仅在电量、状态、电流等字段变化时才复制保存并通知发送线程，减少重复广播产生的短命数组。
+- 环回 socket 转换（`lo_convert`）优先使用栈上 16 项数组记录同进程别名描述符，仅别名超过 16 个时才退回 `std::vector`，避免每次创建环回 socket 都分配别名列表。
 
 ### GPU
 

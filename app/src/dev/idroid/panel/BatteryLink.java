@@ -35,6 +35,7 @@ final class BatteryLink {
     // record is not yet sent over the connection there is; both under `lock`.
     private final java.util.LinkedHashMap<Integer, byte[]> last = new java.util.LinkedHashMap<>();
     private final java.util.LinkedHashSet<Integer> fresh = new java.util.LinkedHashSet<>();
+    private final byte[] batteryScratch = new byte[40];  // under `lock`
     private LocalSocket socket;  // the connection, under `lock`
     private boolean started;
     private int pokeGen;         // bumped on boot to wake reconnect backoff immediately
@@ -170,19 +171,28 @@ final class BatteryLink {
         int microampHours = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
         int charge = microampHours == Integer.MIN_VALUE || microampHours <= 0 ? -1 : microampHours / 1000;
         int cycles = Build.VERSION.SDK_INT >= 34 ? i.getIntExtra(BatteryManager.EXTRA_CYCLE_COUNT, -1) : -1;
-        // 直接按小端写入 40 字节记录，避免每次电量广播都分配 ByteBuffer 包装对象。
-        byte[] record = new byte[40];
-        putIntLE(record, 0, MAGIC);
-        putIntLE(record, 4, percent);
-        putIntLE(record, 8, status);
-        putIntLE(record, 12, plugged);
-        putIntLE(record, 16, i.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true) ? 1 : 0);
-        putIntLE(record, 20, i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0));
-        putIntLE(record, 24, i.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0));
-        putIntLE(record, 28, current);
-        putIntLE(record, 32, charge);
-        putIntLE(record, 36, cycles);
-        put(record);
+        int present = i.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true) ? 1 : 0;
+        int temperature = i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0);
+        int voltage = i.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0);
+        // 复用草稿数组比较广播，仅在数值变化时复制出要保存的记录。
+        synchronized (lock) {
+            byte[] record = batteryScratch;
+            putIntLE(record, 0, MAGIC);
+            putIntLE(record, 4, percent);
+            putIntLE(record, 8, status);
+            putIntLE(record, 12, plugged);
+            putIntLE(record, 16, present);
+            putIntLE(record, 20, temperature);
+            putIntLE(record, 24, voltage);
+            putIntLE(record, 28, current);
+            putIntLE(record, 32, charge);
+            putIntLE(record, 36, cycles);
+            byte[] was = last.get(MAGIC);
+            if (was != null && java.util.Arrays.equals(was, record)) return;
+            last.put(MAGIC, record.clone());
+            fresh.add(MAGIC);
+            lock.notifyAll();
+        }
     }
 
     /**

@@ -1596,7 +1596,11 @@ int lo_convert(int fd, uint32_t port) {
   // The process's other descriptors for the socket (dup before its first datagram) are
   // the new socket too, as they share one socket under Darwin. (Another process's, after a
   // fork, keep the old one.)
-  std::vector<int> aliases;
+  // 常见情况下别名只有少量，先用栈数组避免每次环回 socket 创建都分配堆向量。
+  constexpr int kInlineAliases = 16;
+  int aliases[kInlineAliases];
+  int alias_count = 0;
+  std::vector<int> overflow;
   struct stat old{};
   if (fstat(fd, &old) != 0) {
     int e = errno;
@@ -1610,7 +1614,10 @@ int lo_convert(int fd, uint32_t port) {
         int other = atoi(e->d_name);
         struct stat st{};
         if (e->d_name[0] == '.' || other == fd || other == dirfd(dir) || other == s) continue;
-        if (fstat(other, &st) == 0 && st.st_ino == old.st_ino && st.st_dev == old.st_dev) aliases.push_back(other);
+        if (fstat(other, &st) == 0 && st.st_ino == old.st_ino && st.st_dev == old.st_dev) {
+          if (alias_count < kInlineAliases) aliases[alias_count++] = other;
+          else overflow.push_back(other);
+        }
       }
       closedir(dir);
     }
@@ -1625,21 +1632,23 @@ int lo_convert(int fd, uint32_t port) {
   }
   g_lo_peers[bound] = 0;
   g_has_loopback = true;
-  aliases.insert(aliases.begin(), fd);
-  for (size_t i = 0; i < aliases.size(); ++i) {
-    int flags = fcntl(aliases[i], F_GETFD);
+  auto replace = [&](int target) -> int {
+    int flags = fcntl(target, F_GETFD);
     struct stat current{};
-    bool same = flags >= 0 && !fstat(aliases[i], &current) &&
+    bool same = flags >= 0 && !fstat(target, &current) &&
                 current.st_dev == old.st_dev && current.st_ino == old.st_ino;
-    if (!same || dup3(s, aliases[i], (flags & FD_CLOEXEC) ? O_CLOEXEC : 0) < 0) {
-      if (i) continue;  // an alias closed meanwhile
-      int e = same ? errno : EBADF;
-      unlink(un.sun_path);
-      close(s);
-      return d::err(e);
-    }
-    kevent::fd_replaced(aliases[i]);
+    if (!same) return EBADF;
+    if (dup3(s, target, (flags & FD_CLOEXEC) ? O_CLOEXEC : 0) < 0) return errno;
+    kevent::fd_replaced(target);
+    return 0;
+  };
+  if (int e = replace(fd)) {
+    unlink(un.sun_path);
+    close(s);
+    return d::err(e);
   }
+  for (int i = 0; i < alias_count; ++i) replace(aliases[i]);  // an alias closed meanwhile is skipped
+  for (int other : overflow) replace(other);
   close(s);
   return 0;
 }

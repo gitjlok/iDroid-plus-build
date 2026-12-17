@@ -5,7 +5,6 @@ package dev.idroid.panel;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.HashSet;
 
 /** One admission byte followed by IAV1 (AVC) or IHV1 (HEVC) framing with big-endian u32s. */
 final class AvcProtocol {
@@ -22,7 +21,9 @@ final class AvcProtocol {
     final boolean hevc, tenBit;
     final ByteBuffer sps, pps, csd0;
     private final DataInputStream in;
-    private final HashSet<Long> pending = new HashSet<>();
+    // 待配对的时间戳用定长原始数组保存，避免每帧装箱 Long 与哈希节点分配。
+    private final long[] pending = new long[MAX_PENDING];
+    private int pendingCount;
     private byte[] data = new byte[0];
     private int size = -1; // -1 between samples, 0 after the drain request
     private long submitted;
@@ -211,31 +212,41 @@ final class AvcProtocol {
     // The decoder can return older frames while we wait for an input buffer. Register
     // the new tag only once the buffer is available.
     long putSample(ByteBuffer buffer) throws IOException {
-        if (size <= 0 || buffer == null || size > buffer.remaining() || pending.size() >= MAX_PENDING)
+        if (size <= 0 || buffer == null || size > buffer.remaining() || pendingCount >= MAX_PENDING)
             throw new IOException("Decoder capacity exceeded");
         buffer.put(data, 0, size);
         size = -1;
         long pts = ++submitted * 1000;
-        pending.add(pts);
+        pending[pendingCount++] = pts;
         return pts;
     }
 
     long submitted() { return submitted; }
 
+    private boolean hasPending(long pts) {
+        for (int i = 0; i < pendingCount; ++i)
+            if (pending[i] == pts) return true;
+        return false;
+    }
+
     // 旧帧迟到时仍要等当前请求的帧，播放器可能在回调前不再送包。
-    boolean awaitingLatest() { return pending.contains(submitted * 1000); }
+    boolean awaitingLatest() { return hasPending(submitted * 1000); }
 
     int takeTag(long pts) throws IOException {
         // B 帧可能改变输出顺序，按原时间戳找回 tag，禁止重复回传。
-        if (!pending.remove(pts)) throw new IOException("Unmatched output timestamp");
-        return (int) (pts / 1000);
+        for (int i = 0; i < pendingCount; ++i) {
+            if (pending[i] != pts) continue;
+            pending[i] = pending[--pendingCount];
+            return (int) (pts / 1000);
+        }
+        throw new IOException("Unmatched output timestamp");
     }
 
     void checkReply(boolean outputEos, boolean decodeOrder) throws IOException {
         // 按解码顺序出帧时，空回复会让等待回调的播放器和等下一包的线程相互等待。
         if (decodeOrder && size != 0 && awaitingLatest())
             throw new IOException("Timed out waiting for the current AVC picture");
-        if (outputEos != (size == 0) || (outputEos && !pending.isEmpty()))
+        if (outputEos != (size == 0) || (outputEos && pendingCount != 0))
             throw new IOException("Incomplete video drain");
     }
 }
