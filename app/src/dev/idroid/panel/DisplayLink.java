@@ -19,6 +19,13 @@ final class DisplayLink {
     // after the replacement has attached (for example after installing an update).
     private static volatile PanelView owner;
 
+    // Last geometry/alpha given to the native layer. The panel's draw path calls these every
+    // frame; skipping identical values avoids a synchronized JNI crossing per frame. Reset
+    // whenever the layer's surface changes so the new layer receives them again.
+    private static int lastLeft, lastTop, lastWidth, lastHeight, lastTurns;
+    private static boolean lastOn, lastPanelSet;
+    private static float lastAlpha = Float.NaN;
+
     /** Whether this device has it. */
     static final boolean LOADED = load();
 
@@ -44,6 +51,8 @@ final class DisplayLink {
     static synchronized void surface(PanelView view, SurfaceView target, Surface surface) {
         if (!LOADED || (surface == null && owner != view)) return;
         owner = surface == null ? null : view;
+        lastPanelSet = false;
+        lastAlpha = Float.NaN;
         // The canvas buffer can still be cropped to the cover screen after unfolding.
         // Parent the GPU layer to the target view alongside the canvas, not inside that crop.
         SurfaceControl parent = surface != null && target != null && Build.VERSION.SDK_INT >= 34
@@ -54,12 +63,24 @@ final class DisplayLink {
     /** The panel's rectangle on that surface, its quarter-turn rotation from portrait, and whether it is on. */
     static synchronized void panel(PanelView view, int left, int top, int width, int height,
                                    int quarterTurns, boolean on) {
-        if (view == owner) setPanel(left, top, width, height, quarterTurns, on);
+        if (view != owner) return;
+        if (lastPanelSet && left == lastLeft && top == lastTop && width == lastWidth
+                && height == lastHeight && quarterTurns == lastTurns && on == lastOn) return;
+        lastPanelSet = true;
+        lastLeft = left;
+        lastTop = top;
+        lastWidth = width;
+        lastHeight = height;
+        lastTurns = quarterTurns;
+        lastOn = on;
+        setPanel(left, top, width, height, quarterTurns, on);
     }
 
     /** How much the layer shows, from 0 (hidden: what is under it shows) to 1. */
     static synchronized void alpha(PanelView view, float alpha) {
-        if (view == owner) setAlpha(alpha);
+        if (view != owner || alpha == lastAlpha) return;
+        lastAlpha = alpha;
+        setAlpha(alpha);
     }
 
     /** Hardware cursor overlay pixels (RGBA8888). */

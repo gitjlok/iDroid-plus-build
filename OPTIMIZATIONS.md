@@ -43,6 +43,9 @@
 - 显示合成的 `FrameRelease` 与 `Shown` 回调上下文改为有界对象池复用，避免 60–120 Hz 刷新下每帧反复 `malloc/free`，同时保留原有的延迟释放与栅栏回调逻辑。
 - CPU 渲染路径复用光标目标矩形与透明度画笔，避免鼠标/触控板移动时每次重绘都创建临时 `RectF` 和 `Paint`；启动动画与启动失败提示复用详情文本画笔与 `StaticLayout` 缓存，鼠标/触控板归一化坐标复用数组，减少启动动画每帧的临时分配与文本排版开销。
 - `PanelLink` 的键盘、电源/响铃、按键组合与连接初始化控制包统一写入复用的 48 字节暂存缓冲区，避免事件路径创建临时 `ByteBuffer`。
+- `HostSocket` 在连接建立时缓存一次 `LocalSocket.getOutputStream()`，避免面板链路写线程每个发送批次都新建输出流包装对象。
+- `DisplayLink` 缓存最近一次下发给原生层的面板矩形、旋转与开关状态以及图层透明度；面板每次重绘时若几何与透明度未变化就跳过同步 JNI 调用，并在切换显示表面时重置缓存以确保新图层重新收到状态。
+- `WatchCase` 在布局阶段缓存表壳、背板、表冠与侧键的 `LinearGradient` 着色器并复用表壳投影角点数组，旋转、点击与直边动画期间不再每帧创建着色器与坐标数组。
 - 相机预览发送链路为每个图像读取器复用写入与完成回调 `Runnable`，消除预览帧率下每帧创建多个 lambda/消息任务对象的开销。
 - 显示路径评估了合成的回调对象池锁与节奏控制锁：节奏控制需要在监听线程与 SurfaceFlinger 提交回调之间等待提交截止时间，对象池锁临界区仅有指针入出栈且竞争极少，因此保留现有互斥锁，避免无锁栈的 ABA 风险与条件变量竞态。
 - 面板链路发送硬件光标图像时复用线程内的图像暂存缓冲区，避免光标图像更新时重新分配与拷贝整块 RGBA 数据。
@@ -80,6 +83,7 @@
 - iOS/iPadOS 后台同步与分析服务（`backupd`、`itunescloudd`、`icloudmailagent`、`photoanalysisd`）在按需启动的基础上标记 `ProcessType=Background` 与 `LowPriorityIO=true`，减少后台备份、媒体云同步、邮件同步与照片分析抢占前台渲染的情况；账户认证、推送与 iMessage/FaceTime 通信服务保持原优先级。裁剪版本提升到 `p1-2-v32`，旧固件根在下次启动执行 `fwprep job` 时自动应用。
 - 继续将 Spotlight 索引、健康数据、后台任务调度与建议服务（`searchd`、`biomed`、`dasd`、`duetexpertd`）标记为 `ProcessType=Background` 与 `LowPriorityIO=true`，降低索引和后台调度突发抢占造成卡顿的概率；账户、推送、通信与 `cloudd` 保持原优先级。裁剪版本提升到 `p1-2-v33`。
 - `DisplayLink` 缓存最近一次从主线程/后台维护线程读到的显示刷新率，滚动手势与惯性触发直接复用缓存值，不再在每次触摸移动时同步查询 `Display.getRefreshRate()`；`MainActivity` 维护轮询复用 `syncDisplayRefreshRate` 的返回值，去掉重复的显示查询。
+- 内核缩放路径的 YUV 放大权重表改用线程本地向量复用，软件合成每帧缩放时不再为横向、纵向采样权重各分配一份临时向量；`PROC_PIDLISTFDS` 的进程描述符列表同样改为线程本地复用，减少频繁枚举描述符时的堆分配。
 - 内核与网络高频路径批量复用临时缓冲：Wi-Fi 扫描结果与通道查询复用线程本地数组且 `give_guest` 只清零尾部；`poll`/`select` 复用轮询数组；ICMP 收发、辅助控制消息与 `net_ctl` 扁平缓冲复用线程本地存储；nstat 查询复用 512 项进程网络快照数组，避免每次请求分配并初始化约 48 KiB；`getifaddrs`/路由转储/接口 MIB/路由写入复用输出缓冲；Wi-Fi 扫描结果清洗与通知溢出数组移出循环复用。
 - GPU 宿主在只读表面检查与 CPU 锁表面时复用线程本地写入列表，避免合成器每帧复制分配；Android 侧电量广播直接按小端写入 40 字节记录、去掉每次广播的 `ByteBuffer` 包装与读取分配，并复用上报用的 `ByteArrayOutputStream`；面板姿态旋转事件复用变换矩阵。
 - GPU 宿主的 CPU 放置与帧提示扫描减少周期性分配和文件 IO：`/proc/self/status`、CPU 在线列表与每线程 `comm` 改用 `open/read` 直接读入栈缓冲，替代 `fopen/fread` 的 stdio 缓冲与临时字符串；`gpu_online`、`gpu_plan`、`apply_placement` 用线性查找替代每轮创建的 `unordered_set`；已放置线程的亲和性检查复用成员 `affinity_scratch_`。`DisplayOut` 的已发送缓冲集合由 `std::set` 改为预分配容量的 `std::vector` 线性查找，减少每帧检查的树节点访问；完成环回复不再清零内联数组并复用临时字节向量。

@@ -418,19 +418,21 @@ struct Tap {
   uint32_t weight;
 };
 
-std::vector<Tap> taps(int64_t pos, int64_t step, int count, int size) {
-  std::vector<Tap> result;
+void taps_into(std::vector<Tap>& result, int64_t pos, int64_t step, int count, int size) {
+  result.clear();
   result.reserve(count);
   for (int i = 0; i < count; ++i, pos += step) {
     const int at = int(pos >> 16);
     result.push_back({std::clamp(at, 0, size - 1), std::clamp(at + 1, 0, size - 1), uint32_t(pos >> 8) & 255});
   }
-  return result;
 }
 
 struct YuvEnlargement {
   const PlaneCopy& plane;
-  std::vector<Tap> x, y;
+  const Tap* x;
+  int nx;
+  const Tap* y;
+  int ny;
 };
 
 template <int channels, bool turn>
@@ -441,8 +443,8 @@ void enlarge_yuv8_rows(void* ctx, int first, int last) {
   const Plane& dst = c.d->pl[c.plane];
   // Work in source orientation so sample()'s horizontal rounding always
   // precedes the vertical blend. The pool divides up destination rows.
-  const int x0 = turn ? first : 0, x1 = turn ? last : int(job.x.size());
-  const int y0 = turn ? 0 : first, y1 = turn ? int(job.y.size()) : last;
+  const int x0 = turn ? first : 0, x1 = turn ? last : job.nx;
+  const int y0 = turn ? 0 : first, y1 = turn ? job.ny : last;
   constexpr int tile = 32;
   for (int base = x0; base < x1; base += tile) {
     const int n = std::min(tile, x1 - base);
@@ -507,8 +509,10 @@ bool try_copy_or_enlarge_yuv8(const PlaneCopy& c, int rows, bool turn) {
   // A quarter turn advances along that axis across a destination row.
   const int64_t step = turn ? w.dxy : w.dyy;
   if (std::abs(step) >= one) return false;
-  YuvEnlargement job{c, taps(w.x0, turn ? w.dyx : w.dxx, turn ? rows : width, src.w),
-                     taps(w.y0, step, turn ? width : rows, src.h)};
+  static thread_local std::vector<Tap> tap_x, tap_y;
+  taps_into(tap_x, w.x0, turn ? w.dyx : w.dxx, turn ? rows : width, src.w);
+  taps_into(tap_y, w.y0, step, turn ? width : rows, src.h);
+  YuvEnlargement job{c, tap_x.data(), int(tap_x.size()), tap_y.data(), int(tap_y.size())};
   auto fn = turn ? (c.plane ? enlarge_yuv8_rows<2, true> : enlarge_yuv8_rows<1, true>)
                  : (c.plane ? enlarge_yuv8_rows<2, false> : enlarge_yuv8_rows<1, false>);
   Pool::run(rows, fn, &job);

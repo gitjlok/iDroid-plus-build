@@ -28,11 +28,15 @@ import java.net.SocketTimeoutException;
 final class HostSocket implements Closeable {
     private final LocalSocket socket;
     private final InputStream in;
+    // LocalSocket.getOutputStream() builds a new stream wrapper each call; keep one for the
+    // lifetime of the connection so the writer loop does not allocate per batch.
+    private final OutputStream out;
     private volatile int timeoutMs;
 
     private HostSocket(LocalSocket socket) throws IOException {
         this.socket = socket;
         this.in = new TimedInput(socket.getInputStream(), socket.getFileDescriptor());
+        this.out = socket.getOutputStream();
     }
 
     /** Connects to the socket at path, or throws: none there, nobody listening, or not this app's. */
@@ -54,7 +58,7 @@ final class HostSocket implements Closeable {
     }
 
     OutputStream getOutputStream() throws IOException {
-        return socket.getOutputStream();
+        return out;
     }
 
     /** How long a read waits before SocketTimeoutException, in milliseconds; 0: for ever. */

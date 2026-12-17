@@ -43,6 +43,7 @@
 - [x] 进一步减少触摸滚动卡顿：`DisplayLink` 复用主线程/维护线程同步的显示刷新率缓存，滚动与惯性触发不再每次触摸移动都查询 `Display.getRefreshRate()`；`MainActivity` 维护轮询复用刷新率同步返回值，去除重复显示查询
 - [x] 批量减少高频临时分配：Wi-Fi 扫描/通道/ICMP/辅助控制消息/`net_ctl`/`poll`/`select`/nstat 网络快照/接口枚举/路由写入等内核路径复用线程本地缓冲；GPU 宿主表面写入列表复用线程本地数组；Android 电量广播与上报流去掉 `ByteBuffer` 分配并复用输出流，面板姿态事件复用变换矩阵
 - [x] 继续降低运行期抖动：GPU 宿主 CPU 放置/帧提示扫描改用无 stdio 缓冲的 `open/read` 栈缓冲、线性查找与复用亲和性检查数组，`DisplayOut` 已发送缓冲改用预分配向量；Wi-Fi 扫描打包复用缓冲并用无分配 UTF-8/MAC 解析；`IOSurface` KV、`memobj` 切片与 `net_ctl` 写入复用线程本地缓冲与槽位
+- [x] 进一步减少绘制与链路高频分配：`WatchCase` 缓存表壳/背板/表冠/侧键着色器并复用投影角点数组；`DisplayLink` 缓存面板几何与透明度以跳过重复 JNI 调用；`HostSocket` 缓存输出流；内核缩放器复用 YUV 采样权重缓冲，`PROC_PIDLISTFDS` 复用描述符列表
 
 ## 进行中
 
@@ -85,3 +86,4 @@
 - 2026-12-18：减少触摸滚动时的主线程开销：`DisplayLink` 增加显示刷新率缓存供 `drag`/`fling` 复用，不再每次触摸移动查询 `Display.getRefreshRate()`；`MainActivity.syncDisplayRefreshRate` 返回实时刷新率，维护轮询去除重复查询。验证：Java 全量编译通过（261 个类），`ScrollPacingTest` 通过，Python 主机测试 43 项通过，翻译测试 7 项通过；本轮无 Native 代码改动。
 - 2026-12-18：批量处理高频分配点：内核 Wi-Fi 扫描/通道/`poll`/`select`/ICMP/辅助控制消息/`net_ctl`/nstat 网络快照/接口枚举/路由写入/扫描清洗/通知溢出数组改为线程本地或循环外复用；GPU 宿主 `wait_for_surface_writers` 与 `surface_lock` 的写入列表复用线程本地数组；Android 电量广播改用直接小端写入并复用上报流，面板姿态事件复用变换矩阵。验证：Java 全量编译通过（261 个类），全部 Java 主机测试通过，Python 主机测试 43 项通过，翻译测试 7 项通过，`build/kernel-check` 与 `build/android` 均构建通过，`gpu-host.cpp` NDK `-Werror` 语法检查通过。
 - 2026-12-18：继续降低运行期抖动：GPU 宿主 CPU 放置/帧提示扫描改用 `open/read` 栈缓冲、线性查找与复用亲和性检查数组，`DisplayOut` 已发送缓冲改用预分配向量，完成环回复复用字节向量；Wi-Fi 扫描/报告打包复用缓冲并改用无分配 UTF-8/MAC 解析与直接小端读取命令；`IOSurface` KV 读写与槽位、`memobj` VMA 切片、`net_ctl` `writev` 扁平缓冲改用线程本地复用。验证：Java 全量编译通过（261 个类），全部 Java 主机测试通过，UTF-8/MAC 辅助函数对照校验通过，Python 主机测试 43 项通过，翻译测试 7 项通过，`build/kernel-check` 与 `build/android` 均构建通过，`gpu-host.cpp` NDK `-Werror` 语法检查通过，`gpuperftest` 与 `framehinttest` 主机测试通过。
+- 2026-12-18：优化表壳每帧着色器与角点分配（`WatchCase` 布局时缓存着色器并复用角点数组）、`DisplayLink` 面板几何与透明度缓存跳过重复 JNI、`HostSocket` 输出流复用、内核缩放器 YUV 权重缓冲与 `PROC_PIDLISTFDS` 描述符列表线程本地复用。验证：Java 全量编译通过（263 个类），全部 Java 主机测试通过，Python 主机测试 43 项通过，翻译测试 7 项通过，`display.c` NDK 编译通过，`build/kernel-check` 与 `build/android` 两套 ikernel 构建通过，`scripts/test-host.sh build` 全部主机测试二进制构建通过。

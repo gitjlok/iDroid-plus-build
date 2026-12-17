@@ -86,6 +86,8 @@ final class WatchCase extends View {
     private final RectF crownTouch = new RectF(), buttonTouch = new RectF();
     private final Path ring = new Path(), crownShape = new Path();
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG), line = new Paint(Paint.ANTI_ALIAS_FLAG);
+    // 着色器随表壳几何在布局时重建，避免旋转/动画的每一帧都新建 LinearGradient。
+    private Shader bodyShader, backShader, crownShader, buttonShader, buttonDownShader;
     private int slop;
     private final SharedPreferences kept;
     private float dp;
@@ -95,7 +97,7 @@ final class WatchCase extends View {
     private float yaw, pitch;
     private final Matrix face = new Matrix(), faceBack = new Matrix(), middle = new Matrix(), layer = new Matrix();
     private final Path glass = new Path(), piece = new Path(), screenShape = new Path();
-    private final float[] from = new float[8], to = new float[8], at = new float[3], spot = new float[2];
+    private final float[] corners = new float[8], to = new float[8], at = new float[3], spot = new float[2];
     private final RectF bandButton = new RectF(), colourButton = new RectF();
     private final float[] mesh = new float[(BAND_ALONG + 1) * (BAND_ACROSS + 1) * 2];
     private final int[] meshColours = new int[(BAND_ALONG + 1) * (BAND_ACROSS + 1)];
@@ -149,6 +151,10 @@ final class WatchCase extends View {
         panel.screen(screen);
         float w = screen.width(), h = screen.height(), b = w * BEZEL;
         body.set(screen.left - b, screen.top - b, screen.right + b, screen.bottom + b);
+        corners[0] = body.left; corners[1] = body.top;
+        corners[2] = body.right; corners[3] = body.top;
+        corners[4] = body.right; corners[5] = body.bottom;
+        corners[6] = body.left; corners[7] = body.bottom;
         float crownTop = screen.top + h * (CROWN_AT - CROWN_LONG / 2), buttonTop = screen.top + h * (BUTTON_AT - BUTTON_LONG / 2);
         crown.set(body.right, crownTop, body.right + w * CROWN_OUT, crownTop + h * CROWN_LONG);
         button.set(body.right, buttonTop, body.right + w * BUTTON_OUT, buttonTop + h * BUTTON_LONG);
@@ -170,6 +176,21 @@ final class WatchCase extends View {
         float size = 44 * dp, gap = 12 * dp, left = 20 * dp, bottom = getHeight() - 96 * dp;
         bandButton.set(left, bottom - size, left + size, bottom);
         colourButton.set(left + size + gap, bottom - size, left + 2 * size + gap, bottom);
+        if (w > 0 && h > 0) {
+            bodyShader = new LinearGradient(body.left, body.top, body.right, body.bottom,
+                    new int[] {0xFF4A4A4F, 0xFF2A2A2D, 0xFF1B1B1D}, null, Shader.TileMode.CLAMP);
+            backShader = new LinearGradient(body.right, body.top, body.left, body.bottom,
+                    new int[] {0xFF3C3C40, 0xFF26262A, 0xFF18181A}, null, Shader.TileMode.CLAMP);
+            buttonShader = new LinearGradient(button.left, 0, button.right, 0,
+                    0xFF2E2E31, 0xFF57575C, Shader.TileMode.CLAMP);
+            buttonDownShader = new LinearGradient(button.left, 0, button.right, 0,
+                    0xFF2E2E31, 0xFF2E2E31, Shader.TileMode.CLAMP);
+            crownShader = new LinearGradient(0, crown.top, 0, crown.bottom,
+                    new int[] {0xFF1E1E20, 0xFF6A6A70, 0xFF8A8A90, 0xFF6A6A70, 0xFF1E1E20},
+                    new float[] {0f, 0.3f, 0.5f, 0.7f, 1f}, Shader.TileMode.CLAMP);
+        } else {
+            bodyShader = backShader = crownShader = buttonShader = buttonDownShader = null;
+        }
         see();
     }
 
@@ -193,15 +214,12 @@ final class WatchCase extends View {
 
     /** How the plane `z` behind the case's middle is seen, into `m`: this view's flat picture of it becomes that. */
     private void plane(float z, Matrix m) {
-        float[] corners = {body.left, body.top, body.right, body.top, body.right, body.bottom, body.left, body.bottom};
         for (int i = 0; i < 4; i++) {
-            from[2 * i] = corners[2 * i];
-            from[2 * i + 1] = corners[2 * i + 1];
             project(corners[2 * i] - screen.centerX(), corners[2 * i + 1] - screen.centerY(), z);
             to[2 * i] = spot[0];
             to[2 * i + 1] = spot[1];
         }
-        m.setPolyToPoly(from, 0, to, 0, 4);
+        m.setPolyToPoly(corners, 0, to, 0, 4);
     }
 
     private boolean straight() {
@@ -395,8 +413,7 @@ final class WatchCase extends View {
         plane(w * DEPTH / 2, layer);
         c.save();
         c.concat(layer);
-        fill.setShader(new LinearGradient(body.right, body.top, body.left, body.bottom,
-                new int[] {0xFF3C3C40, 0xFF26262A, 0xFF18181A}, null, Shader.TileMode.CLAMP));
+        fill.setShader(backShader);
         c.drawRoundRect(body, outer, outer, fill);
         fill.setShader(null);
         line.setColor(0xFF55555A);
@@ -425,17 +442,14 @@ final class WatchCase extends View {
         c.save();
         c.concat(middle);
         // The side button: a flat bar.
-        fill.setShader(new LinearGradient(button.left, 0, button.right, 0, 0xFF2E2E31, buttonDown ? 0xFF2E2E31 : 0xFF57575C,
-                Shader.TileMode.CLAMP));
+        fill.setShader(buttonDown ? buttonDownShader : buttonShader);
         float inset = buttonDown ? button.width() * 0.5f : 0;
         float br = button.width() * 0.6f;
         c.drawRoundRect(button.left, button.top, button.right - inset, button.bottom, br, br, fill);
 
         // The crown: a knob with ridges across it, which move with it.
         if (crownDown) c.translate(-crown.width() * 0.25f, 0);
-        fill.setShader(new LinearGradient(0, crown.top, 0, crown.bottom,
-                new int[] {0xFF1E1E20, 0xFF6A6A70, 0xFF8A8A90, 0xFF6A6A70, 0xFF1E1E20},
-                new float[] {0f, 0.3f, 0.5f, 0.7f, 1f}, Shader.TileMode.CLAMP));
+        fill.setShader(crownShader);
         c.drawPath(crownShape, fill);
         c.clipPath(crownShape);
         float gap = crown.height() / 9f, shift = ((turned % gap) + gap) % gap;
@@ -536,8 +550,7 @@ final class WatchCase extends View {
         // The case's front: brushed metal, lighter at the top left.
         c.save();
         c.concat(face);
-        fill.setShader(new LinearGradient(body.left, body.top, body.right, body.bottom,
-                new int[] {0xFF4A4A4F, 0xFF2A2A2D, 0xFF1B1B1D}, null, Shader.TileMode.CLAMP));
+        fill.setShader(bodyShader);
         c.drawPath(ring, fill);
         fill.setShader(null);
         line.setColor(0xFF5E5E63);

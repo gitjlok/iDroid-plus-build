@@ -338,7 +338,8 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           DIR* dir = opendir(dirpath);
           if (!dir) return Sys::ok(0);
           struct FdEnt { int32_t fd; uint32_t type; };
-          std::vector<FdEnt> fds;
+          static thread_local std::vector<FdEnt> fds;
+          fds.clear();
           const int self_dir_fd = (pid == caller) ? dirfd(dir) : -1;
           while (dirent* ent = readdir(dir)) {
             if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
