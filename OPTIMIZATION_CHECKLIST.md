@@ -15,6 +15,7 @@
 - [x] 同步上游 `tiann/iDroid` 最新主线（v0.10 之后更新），保留 fork 的国产手机刷新率、包名与启动优化
 - [x] 项目更名为 `iDroid+ 0.10`，文档与说明改为纯中文
 - [x] 已使用原版一致签名的密钥完成并发布 `v0.10` APK（对应提交 `741c097`）
+- [x] 已构建并发布 `v0.10.2` APK（versionCode 989，新增系统原生灵动岛与 Sileo 运行时优化，SHA-256 `bc1f18647d7b09e08180ee2709c5b87cbe01ca6772bad69e0fa147d0e95bcf37`），已在 GitHub Release 标明新增灵动岛
 - [x] 显示、输入、相机、DNS、音频、IOKit、GPU 热点路径多轮对象池与缓冲复用优化（详见 `OPTIMIZATIONS.md`）
 - [x] 建立每 2 小时自动继续优化的定时任务，持续按本清单推进源码优化
 - [x] 减少启动动画与界面绘制路径的每帧分配：复用启动动画详情文本 `TextPaint` 与 `StaticLayout` 缓存；复用鼠标/触控板事件归一化坐标数组
@@ -73,3 +74,4 @@
 - 2026-12-18：修复 reattach 下四种系统重启事件接收，完善 `switchTo` 代次与进程指针清理；确认上游最新主线仍为 27.2.1，iOS 27.3 尚无适配与 OTA 补丁。验证：Java 全量编译通过，Python 主机测试 43 项通过，翻译测试 7 项通过，`PanelOutboxTest` 通过。
 - 2026-12-18：研究 DynamicCow、Nugget、GestaltX、VisibleIsland 等强开灵动岛方案后，新增 `fwprep island` 写入 MobileGestalt 能力位与 14 Pro 布局值实现系统级原生灵动岛；删除面板 `CutoutView` 外观覆盖及“顶部遮挡”设置与多语言字符串，仅保留 iOS 原生渲染的灵动岛。验证：`fwprep` Go 测试通过，翻译检查通过，Java 全量编译通过。
 - 2026-12-18：优化 `SileoBootstrap.refreshManagedRuntime` 每次启动的托管运行时刷新：`setPosixMode` 权限相同时跳过 `chmod`，包装脚本减少缓冲分配，`dpkg/status` 规范时走快速路径并复用静态常量；补充稳定启动不重写状态数据库与托管脚本的测试。验证：`SileoBootstrapTest` 通过（`-Xlint:all` 无警告），Java 全量编译通过，Python 主机测试 43 项通过，翻译检查通过。
+- 2026-12-18：按用户要求重新打包 `0.10.2`（versionCode 989，包含原生灵动岛、移除面板外观遮挡与 Sileo 优化）并发送到飞书；随后上传 GitHub Release `v0.10.2`，标题与说明标明新增系统原生灵动岛，附 APK 与 SHA-256 校验文件。验证：APK 包名与签名校验通过，`libfwprep.so` 含 `island` 子命令，APK 大小约 29.2 MiB。
