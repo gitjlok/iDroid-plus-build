@@ -3818,6 +3818,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       static thread_local std::vector<uint64_t> t_oscal;
       static thread_local std::string t_inband;
       static thread_local std::vector<uint8_t> t_obytes;
+      static thread_local std::vector<uint8_t> t_so;
       rd.scalars(t_scalars);
       std::vector<uint64_t>& scalars = t_scalars;
       rd.inband(t_inband);
@@ -3902,7 +3903,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // A package's service: its daemon answers (iokit_package.h).
         if (async) { out.ret = kIOReturnUnsupported; return true; }
         const bool ool = ool_addr && ool_out;
-        std::vector<uint8_t> so;
+        std::vector<uint8_t>& so = t_so;
+        so.clear();
         {
           std::lock_guard<std::mutex> hold(package_lock(rq.kobj_data));
           Connection* live = g_conns.at(rq.kobj_data);
@@ -4019,7 +4021,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         iosurface::Props props;
         bool have = selector == 0 && surface_props(inband, &props);
         if (selector == 0 && !have) { out.ret = kIOReturnBadArgument; return true; }
-        std::vector<uint8_t> so;
+        std::vector<uint8_t>& so = t_so;
+        so.clear();
         int32_t r = iosurface::method(selector, scalars, inband, have ? &props : nullptr, oscal, so);
         if (r) {
           if (!frame_call) ILOG(kMissing, "IOSurface method %u -> %#x", selector, r);
