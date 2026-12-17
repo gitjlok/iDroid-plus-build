@@ -1428,6 +1428,18 @@ func TestBackgroundDaemonsLowPriority(t *testing.T) {
 			"/System/Library/LaunchDaemons/com.apple.photoanalysisd.plist": map[string]any{
 				"Label": "com.apple.photoanalysisd", "MachServices": map[string]any{"com.apple.photoanalysisd": true},
 			},
+			"/System/Library/LaunchDaemons/com.apple.searchd.plist": map[string]any{
+				"Label": "com.apple.searchd", "MachServices": map[string]any{"com.apple.searchd": true},
+			},
+			"/System/Library/LaunchDaemons/com.apple.biomed.plist": map[string]any{
+				"Label": "com.apple.biomed", "MachServices": map[string]any{"com.apple.biomed": true},
+			},
+			"/System/Library/LaunchDaemons/com.apple.dasd.plist": map[string]any{
+				"Label": "com.apple.dasd", "MachServices": map[string]any{"com.apple.dasd": true},
+			},
+			"/System/Library/LaunchDaemons/com.apple.duetexpertd.plist": map[string]any{
+				"Label": "com.apple.duetexpertd", "MachServices": map[string]any{"com.apple.duetexpertd": true},
+			},
 			"/System/Library/LaunchDaemons/com.apple.identityservicesd.plist": map[string]any{
 				"Label": "com.apple.identityservicesd", "MachServices": map[string]any{"com.apple.identityservicesd": true},
 			},
@@ -1438,6 +1450,10 @@ func TestBackgroundDaemonsLowPriority(t *testing.T) {
 	for _, key := range []string{
 		"/System/Library/LaunchDaemons/com.apple.backupd.plist",
 		"/System/Library/LaunchDaemons/com.apple.photoanalysisd.plist",
+		"/System/Library/LaunchDaemons/com.apple.searchd.plist",
+		"/System/Library/LaunchDaemons/com.apple.biomed.plist",
+		"/System/Library/LaunchDaemons/com.apple.dasd.plist",
+		"/System/Library/LaunchDaemons/com.apple.duetexpertd.plist",
 	} {
 		job := lds[key].(map[string]any)
 		if job["ProcessType"] != "Background" || job["LowPriorityIO"] != true {

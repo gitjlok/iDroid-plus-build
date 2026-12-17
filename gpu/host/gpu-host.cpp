@@ -994,24 +994,27 @@ class Host {
     apply_placement();
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
+    struct PendingReply {
+      uint64_t seqno = 0;
+      uint32_t type = 0;
+      bool inline_bytes = false;
+      uint32_t length = 0;
+      std::array<uint8_t, sizeof(RgfxComplete)> small{};
+      std::vector<uint8_t> bytes;
+      const uint8_t* data() const { return inline_bytes ? small.data() : bytes.data(); }
+      uint32_t size() const { return length; }
+    };
+    // 复用容量，避免每次控制环中断都分配回复数组与日志数组。
+    std::vector<PendingReply> pending_replies;
+    pending_replies.reserve(64);
+    std::vector<std::string> deferred_logs;
     for (;;) {
       {
         std::unique_lock<std::mutex> hold(irq_lock_);
         irq_changed_.wait(hold, [&] { return raised_ != serviced; });
         serviced = raised_;
       }
-      struct PendingReply {
-        uint64_t seqno = 0;
-        uint32_t type = 0;
-        bool inline_bytes = false;
-        uint32_t length = 0;
-        std::array<uint8_t, sizeof(RgfxComplete)> small{};
-        std::vector<uint8_t> bytes;
-        const uint8_t* data() const { return inline_bytes ? small.data() : bytes.data(); }
-        uint32_t size() const { return length; }
-      };
-      std::vector<PendingReply> pending_replies;
-      pending_replies.reserve(64);
+      pending_replies.clear();
       bool copied = false;
       auto flush_control = [&]() {
         if (copied) {
@@ -1120,7 +1123,7 @@ class Host {
       }
       take_display_ring();
       bool completed = false;
-      std::vector<std::string> deferred_logs;
+      deferred_logs.clear();
       {
         std::lock_guard<std::mutex> hold(lock_);
         for (auto& [id, c] : clients_) {

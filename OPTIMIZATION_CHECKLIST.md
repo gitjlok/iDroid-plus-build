@@ -39,6 +39,7 @@
 - [x] 系统级原生灵动岛：新增 `fwprep island` 在启动前修改客系统 MobileGestalt 缓存（能力位与 iPhone 14 Pro 布局 `2556`），由 SpringBoard 原生渲染并处理交互；移除 Android 面板的仿灵动岛/刘海外观层与“顶部遮挡”设置，不再叠加额外遮挡
 - [x] 优化 `SileoBootstrap` 每次启动刷新托管运行时的重复开销：权限已一致时跳过 `chmod`，包装脚本改用精确长度读取比对，`dpkg/status` 已规范时走快速路径避免整份拆分/重建与正则编译，并复用静态目录、虚拟包、正则与脚本常量
 - [x] 减少卡顿与突然卡顿：`MainActivity` 每秒显示/热状态/帧统计/音量查询移到后台维护线程并复用手势坐标数组；GPU 宿主控制完成环普通回复改用内联存储、显示输出未释放帧由固定槽位保存；后台 `backupd`、`itunescloudd`、`icloudmailagent`、`photoanalysisd` 降低调度与 I/O 优先级，裁剪版本升至 `p1-2-v32`
+- [x] 继续降低卡顿：GPU 宿主服务线程跨中断复用控制回复与延迟日志数组，触觉链路复用 `Os.poll` 描述符数组；iOS/iPadOS 将 `searchd`、`biomed`、`dasd`、`duetexpertd` 标记为 `Background`/`LowPriorityIO`，裁剪版本升至 `p1-2-v33`
 
 ## 进行中
 
@@ -77,3 +78,4 @@
 - 2026-12-18：优化 `SileoBootstrap.refreshManagedRuntime` 每次启动的托管运行时刷新：`setPosixMode` 权限相同时跳过 `chmod`，包装脚本减少缓冲分配，`dpkg/status` 规范时走快速路径并复用静态常量；补充稳定启动不重写状态数据库与托管脚本的测试。验证：`SileoBootstrapTest` 通过（`-Xlint:all` 无警告），Java 全量编译通过，Python 主机测试 43 项通过，翻译检查通过。
 - 2026-12-18：按用户要求重新打包 `0.10.2`（versionCode 989，包含原生灵动岛、移除面板外观遮挡与 Sileo 优化）并发送到飞书；随后上传 GitHub Release `v0.10.2`，标题与说明标明新增系统原生灵动岛，附 APK 与 SHA-256 校验文件。验证：APK 包名与签名校验通过，`libfwprep.so` 含 `island` 子命令，APK 大小约 29.2 MiB。
 - 2026-12-18：针对卡顿与突然卡顿继续优化：`MainActivity` 维护轮询迁至后台线程并复用手势坐标；GPU 宿主完成环内联回复与显示输出固定槽位；后台同步/照片分析服务设置 `Background`/`LowPriorityIO`（裁剪版本 `p1-2-v32`）。验证：`gpu-host.cpp` 使用 NDK 与补丁头文件语法检查通过，`fwprep` 临时副本测试中 `launchd` 相关与新增测试通过（仅临时环境依赖补丁导致既有 setuid 测试失败），Java 全量编译通过，Python 主机测试 43 项通过，翻译测试 7 项通过与翻译资源检查通过。
+- 2026-12-18：继续降低卡顿：GPU 宿主服务线程将 `pending_replies` 与 `deferred_logs` 移出中断循环复用容量，避免每次中断固定分配；`HapticLink` 复用 `StructPollfd` 数组；iOS/iPadOS 将 `searchd`、`biomed`、`dasd`、`duetexpertd` 加入后台低优先级列表并提升裁剪版本到 `p1-2-v33`。验证：`gpu-host.cpp` NDK 语法检查通过，`fwprep` 临时副本 Go 测试通过 `launchd` 相关与新增测试（仅临时环境依赖补丁导致既有 setuid 测试失败），Java 全量编译通过，Python 主机测试 43 项通过，翻译测试 7 项通过。
