@@ -164,6 +164,7 @@ static struct {
 
 namespace hostlink {
 int g_refresh_hz = 60;
+bool g_fixed_refresh = false;
 static InputSink deliver_input;
 void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
