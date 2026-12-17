@@ -1,91 +1,74 @@
-# iDroid+ 0.10
+# iDroid+ 0.10 优化说明
 
-iDroid+ is an optimized build of [iDroid](https://github.com/tiann/iDroid) based on the
-upstream v0.10 (`main`) tree. It keeps the Android application package name
-`com.antutu.ABenchMark`, so it can be installed over an existing build with the same
-signing key, and reports version `0.10` (the `v0.10` git tag or the `build-apk.sh`
-fallback).
+> **本项目是基于上游 [tiann/iDroid](https://github.com/tiann/iDroid) 的优化与轻量修改版本，并非上游官方版本。**
+> 本项目更适用于中国境内的国产手机，针对国产手机修改了包名以激发设备最大性能。
+> 作者时间有限，上游更新同步不及时实属正常，敬请理解。
 
-## Synced from upstream v0.10
+## 版本与适配说明
 
-- Merged upstream iDroid v0.10 / `main` (964 commits since the v0.9 baseline), including
-  the new GPU host, video encoder stream, macOS desktop, privilege helper, network/DNS,
-  installer, and test suites.
-- Upstream changes to the kernel, display, camera, firmware preparation, and host tools
-  are kept as-is; the fork's features below were re-applied on top where they still add
-  something upstream does not have.
+- 当前版本为 **iDroid+ 0.10**，代码基于上游 iDroid v0.10 及之后的 `main` 分支同步合并。
+- 本项目保留了 Android 应用包名 `com.antutu.ABenchMark`，以便在相同签名密钥下覆盖安装旧版本。
+- 针对国产手机环境调整包名，是为了匹配国产系统在性能调度、兼容性判断与资源分配方面的策略，从而尽量激发手机的最大性能。
+- 本项目是上游的优化和轻量修改版本，更适用于中国境内手机；其他机型也可运行，但可能仍需按实际环境微调。
 
-## Optimizations in iDroid+ 0.10
+## 已同步的上游更新
 
-### Startup and firmware preparation
+- 合并上游 iDroid v0.10 / `main` 分支自 v0.9 以来的 964 个提交，包含新的 GPU 宿主、视频编码流、macOS 桌面、权限助手、网络与 DNS、IPA 安装器及测试套件等。
+- 保留上游在内核、显示、相机、固件准备与主机工具方面的最新改动；仅在仍有额外收益的地方叠加本项目的优化。
+- 相机预览确认协议与上游新增的视频编码链路存在冲突，已采用上游更完整的相机与编码器实现。
+- 内核加载器、进程、虚拟内存与内存对象等模块采用上游新版实现（其中已包含同类或更强的优化）。
 
-- Guest bundle installation keeps upstream's stamp fast-skip and adds an APK manifest
-  SHA-256 digest path plus streaming copies with a single reusable 64 KiB buffer. On a
-  stamp miss (upgrade or first boot), unchanged files are verified in place without
-  decompressing their archive copy, and files are replaced by rename so mapped files stay
-  valid.
-- Boot stats record guest-file and GPU-probe milestones; the timings are included in log
-  archives for diagnosing startup.
-- Setup Assistant state is preserved for iOS/iPadOS (fresh volumes run it, later boots
-  keep completed or in-progress setup), and Settings can reopen Setup Assistant later
-  while keeping user data (`fwprep setup`).
+## iDroid+ 0.10 的优化内容
 
-### Display, input, and refresh rate
+### 启动与固件准备
 
-- Reused 16-byte header buffer in the panel reader (no per-packet `ByteBuffer`
-  allocation), bounded touch event pooling, and reset now recycles queued touch buffers.
-- The display path reuses its frame staging buffer, coalesces superseded frames with
-  deadline-aware pacing, skips redundant `ASurfaceTransaction` property writes, and drops
-  no-op `setPanel` transactions.
-- Refresh rate modes are kept from 0.9: Auto, Fixed (one mode up to 120 Hz, or 60 Hz for
-  CPU scanout), 60 Hz, and 30 Hz. The fixed-refresh flag is carried compactly in bit 20 of
-  the `POWER` packet's brightness field, and `IOMFBDisplayRefresh` is set even when the
-  framebuffer has no `TimingElements`.
-- On vivo/iQOO Snapdragon 8 Elite devices, prefer high-refresh modes in the 80–120 Hz
-  range when the panel advertises faster modes, and enable low-latency touch handling.
+- 在保留上游 stamp 快速跳过机制的基础上，访客资源安装增加 APK 清单 SHA-256 摘要校验，并使用单个可复用的 64 KiB 缓冲区进行流式复制。升级或首次启动时，未变化文件可直接在原地校验，无需解压压缩包内的副本；替换文件采用重命名方式，保持已映射文件有效。
+- 启动统计记录访客文件准备完成与 GPU 探测完成时间点，并在日志压缩包中附带启动计时信息，便于分析启动耗时。
+- 保留 iOS/iPadOS 的“设置助手”状态：首次启动的数据卷会进入设置助手，后续准备过程会保留已完成或进行中的设置进度；设置中新增“重新进入设置助手”功能，可在保留用户数据的情况下重新打开设置向导（`fwprep setup`）。
+
+### 显示、输入与刷新率
+
+- 面板读取线程复用 16 字节报文头缓冲区，避免每个数据包都创建新的 `ByteBuffer`。
+- 触控事件采用有界对象池；连接重置时回收队列中的触控缓冲区，减少重复分配。
+- 显示路径复用帧暂存缓冲区，采用带截止时间的帧合并节流策略，跳过不必要的 `ASurfaceTransaction` 属性写入，并在布局未变化时跳过空的 `setPanel` 事务。
+- 保留刷新率模式：自动、固定（最高 120 Hz，CPU 扫描输出时最高 60 Hz）、60 Hz 与 30 Hz。固定刷新标志通过 `POWER` 报文亮度字段的第 20 位紧凑传递；即使帧缓冲没有 `TimingElements`，也会正确设置 `IOMFBDisplayRefresh`。
+- 在 vivo/iQOO 骁龙 8 Elite 机型上，若屏幕存在更高刷新率模式，会优先选择 80–120 Hz 范围内的高刷模式；同时启用低延迟触控处理。
+- 保留固定刷新模式下关闭触控帧率加速与帧率节能平衡的窗口设置，减少帧率波动。
 
 ### GPU
 
-- Turnip keeps Mesa's shader disk cache enabled (`MESA_SHADER_CACHE_DISABLE=false`).
-- The default iOS refresh mode is Fixed; the driver's host is started with production
-  flags (verbose logging stays opt-in through `gpu-host.args`).
-- The Mesa source lock pin is updated for the Turnip/gralloc integration.
+- Turnip 驱动默认开启 Mesa 着色器磁盘缓存（`MESA_SHADER_CACHE_DISABLE=false`），减少重复编译带来的卡顿与耗电。
+- iOS 设备默认使用固定刷新模式；驱动宿主默认以生产参数启动，详细日志仅通过 `gpu-host.args` 按需开启。
+- 更新 Mesa 源码锁定版本，用于适配 Turnip 与 gralloc 集成优化。
 
-### Kernel and network
+### 内核与网络
 
-- Swap-end records keep up to four layers and five events inline (`SwapList` with
-  `unique_ptr`/`SwapSurfaceRelease`), removing heap allocations per decoded frame while
-  preserving upstream's presentable-layer tracking.
-- DNS lookups fall back to the launcher's Android resolver bridge when ikernel cannot
-  connect to `dnsproxyd`; the bridge checks the app UID at both ends and respects the
-  default network's Private DNS policy.
-- Store/network diagnostics remain bounded per process.
+- SwapEnd 记录最多 4 个图层与 5 个事件，采用内联 `SwapList` 与 `unique_ptr<SwapSurfaceRelease>`，消除每帧解码时的堆内存分配，同时保留上游对可呈现图层的跟踪逻辑。
+- 当 ikernel 无法连接 `dnsproxyd` 时，DNS 查询会回退到启动器的 Android 解析器桥接服务；该桥接在两端校验应用 UID，并遵循默认网络的私人 DNS 策略。
+- 网络诊断信息按进程做数量限制，避免日志与请求数据无限增长。
+- 保留 Android DNS 配置注入与访客本机回环服务隔离机制。
 
-### Performance tools
+### 性能分析工具
 
-- `gpu/perf/capture.py` supports matching gesture windows for baseline and candidate
-  captures, excludes idle gaps between gestures from long-frame counts, and fixes the
-  presentation-rate denominator.
+- `gpu/perf/capture.py` 支持为基线与候选采集设置匹配的手势时间窗口，排除手势之间的空闲间隔对长帧统计的影响，并修正呈现帧率的分母计算。
 
-## Build and verification
+## 构建与验证
 
-Build with `scripts/build-apk.sh` (Android SDK Platform 37 / build-tools, NDK for native
-code). Without a git tag the script reports version `0.10`.
+使用 `scripts/build-apk.sh` 构建（需要 Android SDK Platform 37 / build-tools，以及用于原生代码的 NDK）。在没有 git 标签时，脚本默认版本为 `0.10`。
 
-The host-runnable test suites pass in this tree:
+当前代码树中可在主机端运行的测试均已通过：
 
-- `javac --release 8` compilation of the CI host test set, including `BundleAssetsTest`
-  (fresh install, upgrade repair, stamp fast-skip, package manifest digest and fallback),
-  `PanelOutboxTest`, `BootStatsTest`, `MacDesktopTest`, and the rest of the host suite.
-- `python3 -m pytest tests/host/test_*.py gpu/perf/test_*.py` (60 passed, 1 device-only
-  test skipped).
-- `python3 tests/android/test_translations.py` (7 tests passed).
+- 使用 `javac --release 8` 编译 CI 主机测试集并运行全部 Java 测试，包括 `BundleAssetsTest`（全新安装、升级修复、stamp 快速跳过、APK 清单摘要与回退路径）、`PanelOutboxTest`、`BootStatsTest`、`MacDesktopTest` 等。
+- `python3 -m pytest tests/host/test_*.py gpu/perf/test_*.py`：60 项通过，1 项仅限设备的测试跳过。
+- `python3 tests/android/test_translations.py`：7 项测试通过。
 
-Real-device startup latency, camera latency, display mode, and presented FPS still require
-an ADB-connected target. Use the capture tool with paired gesture windows for a repeatable
-comparison:
+真实设备上的启动延迟、相机延迟、显示模式与呈现帧率仍需连接 ADB 的实机验证。可使用采集工具配合成对手势窗口进行可重复对比：
 
 ```sh
 python3 gpu/perf/capture.py candidate.txt --compare baseline.txt \
   --baseline-window 350 1350 --window 420 1420
 ```
+
+## 更新频率说明
+
+作者精力与时间有限，本仓库同步上游更新不及时属于正常情况；本项目会优先保证国内手机环境的可用性与性能体验，再按时间安排合入上游改动。感谢理解与支持。
