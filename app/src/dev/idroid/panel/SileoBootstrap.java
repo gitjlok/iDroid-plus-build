@@ -3,7 +3,6 @@
 package dev.idroid.panel;
 
 import java.io.BufferedInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
@@ -21,6 +20,7 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Opt-in Procursus rootless bootstrap and Sileo runtime management under {@code private/var/jb},
@@ -31,6 +31,40 @@ import java.util.Set;
 final class SileoBootstrap {
     static final String ENABLED = "sileo_enabled_";
     static final String TWEAKS_ENABLED = "tweaks_enabled_";
+    private static final String[] ROOT_OWNED_DIRS = {
+        "var/lib/apt",
+        "var/lib/apt/lists",
+        "var/lib/apt/lists/partial",
+        "var/cache/apt",
+        "var/cache/apt/archives",
+        "var/cache/apt/archives/partial",
+        "var/log/apt",
+        "Library/dpkg",
+        "Library/dpkg/info",
+        "Library/dpkg/updates",
+        "Library/dpkg/triggers",
+    };
+    private static final String[] MOBILE_CACHE_DIRS = {
+        "var/lib/apt/sileolists",
+        "var/lib/apt/sileolists/partial",
+        "tmp",
+    };
+    private static final String[][] VIRTUAL_PACKAGES = {
+        {"firmware", "27.2.1", "Virtual iOS firmware version package"},
+        {"cy+os.ios", "27.2.1", "Virtual iOS operating system package"},
+        {"cy+cpu.arm64", "0", "Virtual arm64 CPU architecture package"},
+        {"org.swift.libswift", "5.0", "Virtual Swift runtime package"},
+        {"libkrw0-plugin", "1.0", "Virtual libkrw plugin placeholder"},
+    };
+    private static final Pattern LAUNCHCTL_VERSION = Pattern.compile(
+            "(?m)(^Package: launchctl\\n(?:[^\\n]+\\n)*?^Version: )(?!99:1\\.2\\.0-idroid$)[^\\n]+");
+    private static final byte[] UICACHE_SHIM = (
+            "#!/var/jb/bin/sh\n"
+            + "if [ -p /private/var/mobile/Media/iDroidInbox/.wake ]; then\n"
+            + "  printf '1' > /private/var/mobile/Media/iDroidInbox/.wake 2>/dev/null || true\n"
+            + "fi\n"
+            + "exit 0\n"
+    ).getBytes(StandardCharsets.UTF_8);
 
     /**
      * Where the first installation comes from: the tar archive of what goes under
@@ -99,30 +133,12 @@ final class SileoBootstrap {
 
     static void refreshManagedRuntime(File root, File jb, ModeSetter modes) throws IOException {
         if (!jb.isDirectory()) return;
-        String[] rootOwnedDirs = {
-            "var/lib/apt",
-            "var/lib/apt/lists",
-            "var/lib/apt/lists/partial",
-            "var/cache/apt",
-            "var/cache/apt/archives",
-            "var/cache/apt/archives/partial",
-            "var/log/apt",
-            "Library/dpkg",
-            "Library/dpkg/info",
-            "Library/dpkg/updates",
-            "Library/dpkg/triggers",
-        };
-        for (String rel : rootOwnedDirs) {
+        for (String rel : ROOT_OWNED_DIRS) {
             File dir = new File(jb, rel);
             if (!dir.isDirectory()) dir.mkdirs();
             if (dir.isDirectory()) modes.setMode(dir, 0755, true);
         }
-        String[] mobileCacheDirs = {
-            "var/lib/apt/sileolists",
-            "var/lib/apt/sileolists/partial",
-            "tmp",
-        };
-        for (String rel : mobileCacheDirs) {
+        for (String rel : MOBILE_CACHE_DIRS) {
             File dir = new File(jb, rel);
             if (!dir.isDirectory()) dir.mkdirs();
             if (dir.isDirectory()) modes.setMode(dir, 0777, true);
@@ -135,20 +151,13 @@ final class SileoBootstrap {
         ensureVirtualPackages(new File(jb, "Library/dpkg/status"));
         normalizeTweakInjectLayout(jb, modes);
 
-        byte[] uicacheShim = (
-            "#!/var/jb/bin/sh\n"
-            + "if [ -p /private/var/mobile/Media/iDroidInbox/.wake ]; then\n"
-            + "  printf '1' > /private/var/mobile/Media/iDroidInbox/.wake 2>/dev/null || true\n"
-            + "fi\n"
-            + "exit 0\n"
-        ).getBytes(StandardCharsets.UTF_8);
         File usrBin = new File(jb, "usr/bin");
         if (!usrBin.isDirectory()) usrBin.mkdirs();
         if (usrBin.isDirectory()) modes.setMode(usrBin, 0755, true);
         File sbin = new File(jb, "sbin");
         if (!sbin.isDirectory()) sbin.mkdirs();
         if (sbin.isDirectory()) modes.setMode(sbin, 0755, true);
-        writeWrapper(new File(usrBin, "uicache"), uicacheShim, modes);
+        writeWrapper(new File(usrBin, "uicache"), UICACHE_SHIM, modes);
 
         File pkgClient = new File(root, "usr/libexec/idroid-pkgclient");
         if (pkgClient.isFile()) {
@@ -225,6 +234,8 @@ final class SileoBootstrap {
     static void ensureVirtualPackages(File statusFile) throws IOException {
         if (!statusFile.isFile()) return;
         String raw = new String(readAll(statusFile), StandardCharsets.UTF_8);
+        if (!needsVirtualPackageRepair(raw)) return;
+
         String[] lines = raw.split("\n", -1);
         StringBuilder repaired = new StringBuilder(raw.length() + 512);
         String prev = "";
@@ -239,15 +250,8 @@ final class SileoBootstrap {
         }
         String txt = repaired.toString();
 
-        String[][] pkgs = {
-            {"firmware", "27.2.1", "Virtual iOS firmware version package"},
-            {"cy+os.ios", "27.2.1", "Virtual iOS operating system package"},
-            {"cy+cpu.arm64", "0", "Virtual arm64 CPU architecture package"},
-            {"org.swift.libswift", "5.0", "Virtual Swift runtime package"},
-            {"libkrw0-plugin", "1.0", "Virtual libkrw plugin placeholder"},
-        };
         StringBuilder add = new StringBuilder();
-        for (String[] pkg : pkgs) {
+        for (String[] pkg : VIRTUAL_PACKAGES) {
             String header = "Package: " + pkg[0] + "\n";
             if (!txt.startsWith(header) && !txt.contains("\n" + header)) {
                 add.append("\nPackage: ").append(pkg[0])
@@ -259,9 +263,7 @@ final class SileoBootstrap {
         String updated = txt.replace(
             "Package: launchctl\nStatus: install ok installed\n",
             "Package: launchctl\nStatus: hold ok installed\n");
-        updated = updated.replaceAll(
-            "(?m)(^Package: launchctl\\n(?:[^\\n]+\\n)*?^Version: )(?!99:1\\.2\\.0-idroid$)[^\\n]+",
-            "$199:1.2.0-idroid");
+        updated = LAUNCHCTL_VERSION.matcher(updated).replaceAll("$199:1.2.0-idroid");
         if (add.length() > 0) {
             if (!updated.isEmpty() && !updated.endsWith("\n")) updated += "\n";
             updated += add.toString();
@@ -277,12 +279,25 @@ final class SileoBootstrap {
         }
     }
 
+    private static boolean needsVirtualPackageRepair(String raw) {
+        if (raw.indexOf("Package: launchctl\nStatus: install ok installed\n") >= 0) return true;
+        if (LAUNCHCTL_VERSION.matcher(raw).find()) return true;
+        for (int i = raw.indexOf("\nPackage: "); i > 0; i = raw.indexOf("\nPackage: ", i + 1)) {
+            if (raw.charAt(i - 1) != '\n') return true;
+        }
+        for (String[] pkg : VIRTUAL_PACKAGES) {
+            String header = "Package: " + pkg[0] + "\n";
+            if (!raw.startsWith(header) && !raw.contains("\n" + header)) return true;
+        }
+        return false;
+    }
+
     private static void writeWrapper(File file, byte[] wrapper, ModeSetter modes) throws IOException {
         File parent = file.getParentFile();
         if (parent == null || !parent.isDirectory()) return;
         Path p = file.toPath();
         if (!Files.isSymbolicLink(p) && file.isFile() && file.length() == wrapper.length) {
-            if (Arrays.equals(readAll(file), wrapper)) {
+            if (Arrays.equals(Files.readAllBytes(p), wrapper)) {
                 modes.setMode(file, 0755, false);
                 return;
             }
@@ -438,7 +453,13 @@ final class SileoBootstrap {
         if ((host & 0004) != 0) perms.add(PosixFilePermission.OTHERS_READ);
         if ((host & 0002) != 0) perms.add(PosixFilePermission.OTHERS_WRITE);
         if ((host & 0001) != 0) perms.add(PosixFilePermission.OTHERS_EXECUTE);
-        Files.setPosixFilePermissions(f.toPath(), perms);
+        Path path = f.toPath();
+        try {
+            if (Files.getPosixFilePermissions(path).equals(perms)) return;
+        } catch (UnsupportedOperationException ignored) {
+            // No POSIX view: let the setter below report what this filesystem supports.
+        }
+        Files.setPosixFilePermissions(path, perms);
     }
 
     private static boolean readFully(InputStream in, byte[] dst) throws IOException {
@@ -539,11 +560,6 @@ final class SileoBootstrap {
     }
 
     static byte[] readAll(File f) throws IOException {
-        try (InputStream in = new FileInputStream(f)) {
-            ByteArrayOutputStream all = new ByteArrayOutputStream();
-            byte[] buf = new byte[65536];
-            for (int n; (n = in.read(buf)) > 0; ) all.write(buf, 0, n);
-            return all.toByteArray();
-        }
+        return Files.readAllBytes(f.toPath());
     }
 }

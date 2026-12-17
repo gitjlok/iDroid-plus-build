@@ -12,6 +12,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.FileTime;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Map;
@@ -257,6 +258,17 @@ public final class SileoBootstrapTest {
             check(SileoBootstrap.isInstalled(root), "bootstrap marked installed");
             SileoBootstrap.installOrRefresh(null, root, true, recorder);
             check(SileoBootstrap.isInstalled(root), "existing install needs no archive");
+            // A steady boot must not rewrite the status database or managed shims.
+            File statusFile = new File(jb, "Library/dpkg/status");
+            File sbreload = new File(jb, "usr/bin/sbreload");
+            FileTime untouched = FileTime.fromMillis(1_000_000_000_000L);
+            Files.setLastModifiedTime(statusFile.toPath(), untouched);
+            Files.setLastModifiedTime(sbreload.toPath(), untouched);
+            SileoBootstrap.installOrRefresh(null, root, true, recorder);
+            check(Files.getLastModifiedTime(statusFile.toPath()).toMillis() == untouched.toMillis(),
+                    "repeat refresh does not rewrite dpkg status");
+            check(Files.getLastModifiedTime(sbreload.toPath()).toMillis() == untouched.toMillis(),
+                    "repeat refresh does not rewrite managed shim");
             check(new File(jb, LONG).isFile(), "UTF-8 PAX path");
             check(LONG.equals(Files.readSymbolicLink(new File(jb, "alias").toPath()).toString()), "PAX linkpath");
             check(!new File(root, "private/var/escape.txt").exists(), "tar traversal blocked");

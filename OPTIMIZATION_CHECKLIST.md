@@ -36,6 +36,7 @@
 - [x] 四种系统统一“重启系统”入口并修复系统重启时界面同步等待启动导致看似卡死的问题；为删除系统、重新解析、重启、切换设备与安全启动补充互斥保护；iPhone 顶部遮挡默认改为灵动岛外观
 - [x] 修复 reattach 场景下收不到系统重启事件：手机、iPad、Watch、Mac 全部监视 `ikernel.reboot` 标记并处理 `restart`/`halt`，缩短轮询到 250 毫秒；`switchTo` 推进启动代次并提前清空进程指针，防止旧监视线程干扰新系统
 - [x] 系统级原生灵动岛：新增 `fwprep island` 在启动前修改客系统 MobileGestalt 缓存（能力位与 iPhone 14 Pro 布局 `2556`），由 SpringBoard 原生渲染并处理交互；移除 Android 面板的仿灵动岛/刘海外观层与“顶部遮挡”设置，不再叠加额外遮挡
+- [x] 优化 `SileoBootstrap` 每次启动刷新托管运行时的重复开销：权限已一致时跳过 `chmod`，包装脚本改用精确长度读取比对，`dpkg/status` 已规范时走快速路径避免整份拆分/重建与正则编译，并复用静态目录、虚拟包、正则与脚本常量
 
 ## 进行中
 
@@ -48,7 +49,6 @@
 - [ ] 真机验证原生灵动岛在 iOS 27.2.1 上的显示、点击展开、实时活动与通知横幅布局，以及首次生成/重建 MobileGestalt 缓存后的生效情况
 - [ ] 真机验证四种系统的重启、抹掉系统、重新解析系统流程
 - [ ] 在真机验证通过后，继续评估基带/短信验证码替代方案与更多 Apple 配套服务的按需启用
-- [ ] 检查 `SileoBootstrap` 每次启动刷新托管运行时（`refreshManagedRuntime`）的重复权限设置与包装脚本写入
 - [ ] 评估蓝牙鼠标/触控板与游戏手柄的 HID 转发协议及 iOS 指针输入兼容性
 - [ ] 评估虚拟蓝牙 HCI 控制器与 Apple 蓝牙传输服务模拟的可行性（工作量与稳定性风险较高，需真机验证）
 
@@ -72,3 +72,4 @@
 - 2026-12-18：设置新增“重新解析系统”和“重启系统”，统一四种系统并修复重启界面阻塞；默认灵动岛外观；记录 iOS 26.3 与当前 27.2.1 的版本关系。验证：Java 全量编译通过，Python 主机测试 43 项通过，翻译测试 7 项通过，`PanelOutboxTest` 通过，翻译资源检查通过；本轮无 Native 代码改动。
 - 2026-12-18：修复 reattach 下四种系统重启事件接收，完善 `switchTo` 代次与进程指针清理；确认上游最新主线仍为 27.2.1，iOS 27.3 尚无适配与 OTA 补丁。验证：Java 全量编译通过，Python 主机测试 43 项通过，翻译测试 7 项通过，`PanelOutboxTest` 通过。
 - 2026-12-18：研究 DynamicCow、Nugget、GestaltX、VisibleIsland 等强开灵动岛方案后，新增 `fwprep island` 写入 MobileGestalt 能力位与 14 Pro 布局值实现系统级原生灵动岛；删除面板 `CutoutView` 外观覆盖及“顶部遮挡”设置与多语言字符串，仅保留 iOS 原生渲染的灵动岛。验证：`fwprep` Go 测试通过，翻译检查通过，Java 全量编译通过。
+- 2026-12-18：优化 `SileoBootstrap.refreshManagedRuntime` 每次启动的托管运行时刷新：`setPosixMode` 权限相同时跳过 `chmod`，包装脚本减少缓冲分配，`dpkg/status` 规范时走快速路径并复用静态常量；补充稳定启动不重写状态数据库与托管脚本的测试。验证：`SileoBootstrapTest` 通过（`-Xlint:all` 无警告），Java 全量编译通过，Python 主机测试 43 项通过，翻译检查通过。
