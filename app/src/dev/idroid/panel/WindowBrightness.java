@@ -61,15 +61,29 @@ final class WindowBrightness {
             p.edit().putBoolean(FOLLOW, checked).apply();
             refresh(a, overlay, follow, bar);
         });
+        // While the seek bar is dragged, coalesce its disk writes to the last value.
+        final int[] pending = {-1};
+        final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+        final Runnable save = () -> {
+            int v = pending[0];
+            if (v < 0) return;
+            pending[0] = -1;
+            p.edit().putInt(KEY, v).apply();
+        };
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             public void onProgressChanged(SeekBar view, int value, boolean user) {
                 if (!user || followsSystem(p)) return;
-                p.edit().putInt(KEY, value).apply();
+                pending[0] = value;
+                handler.removeCallbacks(save);
+                handler.postDelayed(save, 300);
                 set(a.getWindow(), value);
                 if (overlay != null) set(overlay, value);
             }
             public void onStartTrackingTouch(SeekBar view) {}
-            public void onStopTrackingTouch(SeekBar view) {}
+            public void onStopTrackingTouch(SeekBar view) {
+                handler.removeCallbacks(save);
+                save.run();
+            }
         });
         refresh(a, overlay, follow, bar);
         return follow;

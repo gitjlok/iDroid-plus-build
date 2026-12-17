@@ -25,6 +25,7 @@
 - [x] 优化 `VolumeLink` 收发缓冲区复用，并合并 `MainActivity` 音量状态的高频磁盘写入（`onStop` 时刷新）
 - [x] 将软件更新源、源代码仓库与项目网站定向到当前项目 `hmascs/iDroid-plus` 与 `hmascs.github.io/iDroid-plus`，关于页保留上游项目网站 `idroid.run` 与上游仓库 `tiann/iDroid` 并标注为上游项目
 - [x] 关于页与更新提示中的软件名称统一改为 `iDroid+`，同步中英文及多语言资源、更新资产命名与发版工作流
+- [x] 检查设置与状态持久化的无关键值写入：合并窗口亮度滑杆的 `windowBrightness` 高频磁盘写入（松手或停止 300 毫秒后写入）
 
 ## 进行中
 
@@ -34,7 +35,6 @@
 
 - [ ] 检查 GPU 宿主与驱动每帧日志、参数构造和共享事件路径的分配
 - [ ] 检查启动阶段 `BundleAssets`、固件准备与解压路径的 I/O 与校验开销
-- [ ] 检查设置与状态持久化的其余无关键值写入，减少启动与交互阶段磁盘访问
 
 ## 每轮固定验证项
 
@@ -48,4 +48,4 @@
 
 - 2026-12-18：建立清单；本轮完成启动动画文本布局缓存、鼠标坐标数组复用与 `PanelLink` 控制包暂存缓冲复用；Java 全量编译通过，Native 构建无变更，Python 主机测试 43 项通过，翻译测试 7 项通过，`PanelOutboxTest` 通过。
 - 2026-12-18：完成显示锁评估（保留互斥锁）、`hostlink` 光标图像缓冲复用、IOKit 属性查询/序列化线程本地缓冲与零复制 OOL 回复、`VolumeLink` 缓冲区复用及音量状态写入合并；Java 全量编译通过，`display.c` NDK 编译通过，`kernel-check` 与 `android` 两套 ikernel 构建通过，Python 主机测试 43 项通过，翻译测试 7 项通过，`PanelOutboxTest` 通过。
-- 2026-12-18：将更新检查与下载链接改为当前项目 `hmascs/iDroid-plus`（资产名 `iDroid-plus-<版本>.apk`），关于页拆分为当前项目与“上游项目”分组（保留 `idroid.run` 与 `tiann/iDroid`），统一关于/更新文案为 `iDroid+`，建立并发布 `site/` 到 GitHub Pages 项目网站 `https://hmascs.github.io/iDroid-plus/`。
+- 2026-12-18：将更新检查与下载链接改为当前项目 `hmascs/iDroid-plus`（资产名 `iDroid-plus-<版本>.apk`），关于页拆分为当前项目与“上游项目”分组（保留 `idroid.run` 与 `tiann/iDroid`），统一关于/更新文案为 `iDroid+`，建立并发布 `site/` 到 GitHub Pages 项目网站 `https://hmascs.github.io/iDroid-plus/`；同时合并窗口亮度滑杆的配置写入。验证：Java 全量编译通过，更新源与更新源解析测试通过，翻译资源检查通过，翻译测试 7 项通过，Python 主机测试 43 项通过，`PanelOutboxTest` 通过，站点 Pages 部署成功，最新版本与 APK 下载地址可访问。
