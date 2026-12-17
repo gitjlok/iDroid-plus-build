@@ -157,8 +157,8 @@ public final class MainActivity extends Activity {
 
     private volatile android.view.Display pollDisplay;  // 最近一次主线程看到的显示，供后台定时查询
 
-    private void syncDisplayRefreshRate(android.view.Display d) {
-        if (d == null) return;
+    private float syncDisplayRefreshRate(android.view.Display d) {
+        if (d == null) return 0f;
         pollDisplay = d;
         // Pass both active mode and live render rate so native code can accept skin-temperature or
         // vendor thermal caps while ignoring idle LTPO dips when frames are not flowing.
@@ -168,6 +168,7 @@ public final class MainActivity extends Activity {
         if (modeHz > 0f || liveHz > 0f) {
             DisplayLink.displayRefreshRate(d.getDisplayId(), modeHz, liveHz, isDisplayRateCapped());
         }
+        return liveHz > 0f ? liveHz : modeHz;
     }
 
     private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one
@@ -1177,11 +1178,7 @@ public final class MainActivity extends Activity {
     /** The phone's own volume and display refresh: no Binder/display query on the UI thread. */
     private void pollMaintenance() {
         android.view.Display d = pollDisplay;
-        int hz = 0;
-        if (d != null) {
-            syncDisplayRefreshRate(d);
-            hz = Math.round(d.getRefreshRate());
-        }
+        int hz = Math.round(syncDisplayRefreshRate(d));
         PanelView p = panel;
         if (p != null) p.sampleFrames(hz);
         float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;

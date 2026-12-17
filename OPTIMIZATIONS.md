@@ -79,6 +79,7 @@
 - GPU 宿主的服务线程将控制回复数组 `pending_replies` 与延迟日志数组 `deferred_logs` 移到中断循环外复用容量，避免每次控制环中断都重新分配 64 个回复槽；触觉链路复用 `Os.poll` 的 `StructPollfd` 数组，避免每次轮询分配。
 - iOS/iPadOS 后台同步与分析服务（`backupd`、`itunescloudd`、`icloudmailagent`、`photoanalysisd`）在按需启动的基础上标记 `ProcessType=Background` 与 `LowPriorityIO=true`，减少后台备份、媒体云同步、邮件同步与照片分析抢占前台渲染的情况；账户认证、推送与 iMessage/FaceTime 通信服务保持原优先级。裁剪版本提升到 `p1-2-v32`，旧固件根在下次启动执行 `fwprep job` 时自动应用。
 - 继续将 Spotlight 索引、健康数据、后台任务调度与建议服务（`searchd`、`biomed`、`dasd`、`duetexpertd`）标记为 `ProcessType=Background` 与 `LowPriorityIO=true`，降低索引和后台调度突发抢占造成卡顿的概率；账户、推送、通信与 `cloudd` 保持原优先级。裁剪版本提升到 `p1-2-v33`。
+- `DisplayLink` 缓存最近一次从主线程/后台维护线程读到的显示刷新率，滚动手势与惯性触发直接复用缓存值，不再在每次触摸移动时同步查询 `Display.getRefreshRate()`；`MainActivity` 维护轮询复用 `syncDisplayRefreshRate` 的返回值，去掉重复的显示查询。
 
 ### GPU
 

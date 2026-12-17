@@ -100,9 +100,21 @@ final class DisplayLink {
         return LOADED && view == owner && onScreenNative();
     }
 
+    /** 最近一次从主线程或维护线程读到的显示刷新率，用于滚动/惯性触发，避免每次触摸查询显示服务。 */
+    private static volatile float liveDisplayHz;
+
     /** The physical display's live presented refresh rate (bounded by its active mode), for ADPF targets. */
     static void displayRefreshRate(int displayId, float modeHz, float liveHz, boolean capped) {
+        if (liveHz > 0f) liveDisplayHz = liveHz;
+        else if (modeHz > 0f) liveDisplayHz = modeHz;
         if (LOADED && (modeHz > 0f || liveHz > 0f)) setDisplayRefreshRate(displayId, modeHz, liveHz, capped);
+    }
+
+    private static float displayHz(PanelView view) {
+        float hz = liveDisplayHz;
+        if (hz > 0f) return hz;
+        Display d = view.getDisplay();
+        return d == null ? 0 : d.getRefreshRate();
     }
 
     /**
@@ -128,17 +140,15 @@ final class DisplayLink {
     /** Renewed as the finger moves. Only wait for a commit when the two clocks match. */
     static synchronized void drag(PanelView view, int guestHz) {
         if (view != owner || Build.VERSION.SDK_INT < 31) return;
-        Display d = view.getDisplay();
-        float hz = d == null ? 0 : d.getRefreshRate();
+        float hz = displayHz(view);
         setPacing(ScrollPacing.dragWaitNanos(guestHz, hz), ScrollPacing.STOPPED_MS * 1_000_000L, true);
     }
 
     /** No end-of-scroll event on the link. Cover the fast part after a flick. */
     static synchronized void fling(PanelView view, boolean start) {
         if (view != owner || Build.VERSION.SDK_INT < 31) return;
-        Display d = start ? view.getDisplay() : null;
         // Use the screen's rate at lift, not the guest's (which can be higher).
-        long period = d == null ? 0 : Math.round(1e9 / Math.max(60, d.getRefreshRate()));
+        long period = start ? Math.round(1e9 / Math.max(60, displayHz(view))) : 0;
         setPacing(period, 1_250_000_000L, false);
     }
 
