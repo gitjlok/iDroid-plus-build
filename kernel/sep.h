@@ -267,4 +267,369 @@ inline int32_t unseal(const RootKeys& root, uint32_t key_class, const uint8_t* b
   return kOk;
 }
 
+// ---- SEP 端点与 opcode 表（来自公开的 SEP 逆向资料，仅作语义常量）--------------------------------
+// 这些是 SEP 通过 mailbox 暴露的 4CC 端点编号；软件模型用它构造结构正确的发现/查询响应。
+// 来源：apple-knowledge/sep.yaml、Black Hat USA 2016《Demystifying the SEP》。
+
+inline constexpr uint8_t kEndpointSepd = 0;      // 'sepd' 控制端点（AppleSEPControl）
+inline constexpr uint8_t kEndpointDisc = 253;   // 发现端点
+inline constexpr uint8_t kEndpointKrnl = 254;   // L4 信息端点
+inline constexpr uint8_t kEndpointSeprom = 255; // SEP ROM 端点
+
+// AppleSEPControl（sepd）控制端点 opcode。
+enum ControlOp : uint8_t {
+  kOpNop = 0,
+  kOpSetOolInAddr = 2,
+  kOpSetOolOutAddr = 3,
+  kOpSetOolInSize = 4,
+  kOpSetOolOutSize = 5,
+  kOpTtyIn = 10,
+  kOpSleep = 12,
+  kOpNap = 19,
+  kOpSecmodeRequest = 20,  // 取 SEP 当前有效安全模式
+  kOpSelftest = 24,        // 诊断与自检
+  kOpEraseInstall = 37,
+  kOpL4Panic = 38,
+  kOpSeposPanic = 39,
+};
+
+// SEP ROM（seprom, 端点 255）opcode。
+enum RomOp : uint8_t {
+  kRomPing = 1,    // 请求 pong
+  kRomRandom = 10, // 取 SEP 随机字节
+  kRomPanic = 15,
+};
+
+// 发现端点（disc, 253）opcode 与服务描述。app_info 的 name 为 12 字节、hash 为 16 字节。
+enum DiscOp : uint8_t { kDiscAdvertise = 0, kDiscExpose = 1 };
+constexpr size_t kAppInfoSize = 8 + 4 + 4 + 4 + 12 + 16;  // 48 字节，端点名 ihdr 后负载
+
+struct AppDescriptor {
+  uint32_t name;       // Apple 4CC，如 'sks\0' / 'scrd'
+  uint8_t hash[16];    // 由设备根派生的稳定服务指纹
+};
+
+// 软件 SEP 暴露的端点服务表（4CC 以小端整数书写，读回为 4 字符）。
+inline constexpr uint32_t kSvcSks = 0x00736b73;   // "sks\0" Secure Key Storage
+inline constexpr uint32_t kSvcScrd = 0x64726373;  // "scrd" Secure Credential Manager
+inline constexpr uint32_t kSvcSbio = 0x6f696273;  // "sbio" Secure Biometric Services
+inline constexpr uint32_t kSvcArts = 0x73747261;  // "arts" Anti-replay Token Storage
+inline constexpr uint32_t kSvcSars = 0x73726173;  // "sars" Secure Anti-Replay Service
+inline constexpr uint32_t kSvcXart = 0x74726178;  // "xart" xART
+inline constexpr uint32_t kSvcSepd = 0x64657073;  // "sepd" control
+
+// 为某个服务生成稳定的 16 字节指纹：种子绑定设备根 + 4CC，重启后不变。
+inline void service_hash(const RootKeys& root, uint32_t name_4cc, uint8_t out[16]) {
+  uint8_t in[4];
+  memcpy(in, &name_4cc, 4);
+  uint8_t full[kKeySize];
+  hmac_sha256(root.uid.data(), kKeySize, in, sizeof in, full);
+  memcpy(out, full, 16);
+}
+
+// ---- ART（Anti-Replay Ticket）_codec----------------------------------------------------------
+// seputil --art get 打印的 DER 结构（Apple Wiki / seputil 实测）：
+//   SEQUENCE {
+//     INTEGER 0,
+//     SEQUENCE { INTEGER counter, OCTET manifest[20], OCTET sleep[20] 可空,
+//                OCTET restore_nonce[20] 可空, SET { [0] 00 } },
+//     OCTET hmac[32]  // 对前一个 SEQUENCE 的 HMAC-SHA256
+//   }
+// 软件模型用设备 GID 派生密钥计算 HMAC：票据无法被未持有设备根的调用方伪造。
+
+constexpr size_t kDigestSize = 20;  // manifest / sleep / restore nonce 均为 20 字节
+constexpr uint8_t kTagSeq = 0x30, kTagSet = 0x31, kTagInt = 0x02, kTagOctet = 0x04;
+
+inline void der_len(std::vector<uint8_t>& out, size_t n) {
+  if (n < 0x80) {
+    out.push_back(static_cast<uint8_t>(n));
+  } else {
+    uint8_t b[4];
+    int k = 0;
+    for (size_t t = n; t; t >>= 8) b[k++] = static_cast<uint8_t>(t & 0xff);
+    out.push_back(static_cast<uint8_t>(0x80 | k));
+    while (k--) out.push_back(b[k]);
+  }
+}
+
+inline void der_tlv(std::vector<uint8_t>& out, uint8_t tag, const uint8_t* data, size_t n) {
+  out.push_back(tag);
+  der_len(out, n);
+  if (n) out.insert(out.end(), data, data + n);
+}
+
+inline void der_int_u32(std::vector<uint8_t>& out, uint32_t v) {
+  uint8_t b[4] = {static_cast<uint8_t>(v >> 24), static_cast<uint8_t>(v >> 16),
+                  static_cast<uint8_t>(v >> 8), static_cast<uint8_t>(v)};
+  size_t start = 0;
+  while (start < 3 && b[start] == 0) ++start;
+  if (start == 3 && b[3] == 0) { der_tlv(out, kTagInt, b + 3, 1); return; }
+  der_tlv(out, kTagInt, b + start, 4 - start);
+}
+
+struct Art {
+  uint32_t counter = 0;
+  uint8_t manifest[kDigestSize]{};    // 固件 manifest 摘要
+  bool has_sleep = false;
+  uint8_t sleep[kDigestSize]{};
+  bool has_restore = false;
+  uint8_t restore_nonce[kDigestSize]{};
+};
+
+// 计算 ART 内部 SEQUENCE（counter + 三个摘要 + 子计数器 SET）的字节，用于签名与解析共用。
+inline void art_body(const Art& a, std::vector<uint8_t>& out) {
+  out.clear();
+  der_int_u32(out, a.counter);
+  der_tlv(out, kTagOctet, a.manifest, kDigestSize);
+  der_tlv(out, kTagOctet, a.sleep, a.has_sleep ? kDigestSize : 0);
+  der_tlv(out, kTagOctet, a.restore_nonce, a.has_restore ? kDigestSize : 0);
+  // SET { [0] 00 }：子计数器 priv element，实测恒为 c0 01 00。
+  const uint8_t sub[] = {0xc0, 0x01, 0x00};
+  der_tlv(out, kTagSet, sub, sizeof sub);
+}
+
+inline void art_hmac_key(const RootKeys& root, uint8_t key[kKeySize]) {
+  static constexpr char kLabel[] = "idroid-sep-art-v1";
+  hmac_sha256(root.gid.data(), kKeySize, reinterpret_cast<const uint8_t*>(kLabel),
+              sizeof kLabel - 1, key);
+}
+
+// 序列化 ART：内部 SEQUENCE + HMAC，再包一层带整数 0 的顶层 SEQUENCE。
+inline void art_encode(const RootKeys& root, const Art& a, std::vector<uint8_t>& out) {
+  std::vector<uint8_t> body;
+  art_body(a, body);
+  std::vector<uint8_t> inner;
+  der_tlv(inner, kTagSeq, body.data(), body.size());  // 被 HMAC 覆盖的部分
+  uint8_t key[kKeySize], mac[kTagSize];
+  art_hmac_key(root, key);
+  hmac_sha256(key, kKeySize, inner.data(), inner.size(), mac);
+
+  std::vector<uint8_t> top;
+  const uint8_t zero = 0;
+  der_tlv(top, kTagInt, &zero, 1);
+  top.insert(top.end(), inner.begin(), inner.end());
+  der_tlv(top, kTagOctet, mac, kTagSize);
+  out.clear();
+  der_tlv(out, kTagSeq, top.data(), top.size());
+}
+
+// 只读 DER 游标：next 返回元素的 tag、body 指针与长度，并让 entire() 取得含头的完整 TLV 字节范围。
+struct DerCursor {
+  const uint8_t* p;
+  size_t remain;
+  const uint8_t* elem_start = nullptr;
+
+  bool next(uint8_t& tag, const uint8_t*& val, size_t& n) {
+    if (remain < 2) return false;
+    elem_start = p;
+    tag = p[0];
+    size_t off = 2, body = p[1];
+    if (body & 0x80) {
+      const size_t k = body & 0x7f;
+      if (k == 0 || k > 4 || remain < 2 + k) return false;
+      body = 0;
+      for (size_t i = 0; i < k; ++i) body = (body << 8) | p[2 + i];
+      off = 2 + k;
+    }
+    if (body > remain - off) return false;
+    val = p + off; n = body;
+    p += off + body; remain -= off + body;
+    return true;
+  }
+  size_t entire_len() const { return static_cast<size_t>(p - elem_start); }
+};
+
+// 解析并校验 ART。返回 kBadArgument 表示结构错误或 HMAC 不匹配（防重放票据被篡改）。
+inline int32_t art_decode(const RootKeys& root, const uint8_t* data, size_t len, Art& out) {
+  uint8_t tag = 0;
+  const uint8_t* val = nullptr;
+  size_t n = 0;
+  DerCursor top{data, len};
+  if (!top.next(tag, val, n) || tag != kTagSeq) return kBadArgument;
+
+  DerCursor c{val, n};
+  const uint8_t* zero; size_t zero_n;
+  if (!c.next(tag, zero, zero_n) || tag != kTagInt || zero_n != 1 || zero[0] != 0)
+    return kBadArgument;
+  const uint8_t* inner; size_t inner_n;
+  if (!c.next(tag, inner, inner_n) || tag != kTagSeq) return kBadArgument;
+  // HMAC 覆盖内层 SEQUENCE 的完整 TLV（tag+长度+body），与 art_encode 一致。
+  const uint8_t* inner_tlv = c.elem_start;
+  const size_t inner_tlv_len = c.entire_len();
+  const uint8_t* mac; size_t mac_n;
+  if (!c.next(tag, mac, mac_n) || tag != kTagOctet || mac_n != kTagSize) return kBadArgument;
+
+  uint8_t key[kKeySize], expect[kTagSize];
+  art_hmac_key(root, key);
+  hmac_sha256(key, kKeySize, inner_tlv, inner_tlv_len, expect);
+  if (memcmp(mac, expect, kTagSize) != 0) return kBadArgument;
+
+  DerCursor ic{inner, inner_n};
+  const uint8_t* cb; size_t cn;
+  if (!ic.next(tag, cb, cn) || tag != kTagInt || cn == 0 || cn > 4) return kBadArgument;
+  out.counter = 0;
+  for (size_t i = 0; i < cn; ++i) out.counter = (out.counter << 8) | cb[i];
+  const uint8_t* d; size_t dn;
+  if (!ic.next(tag, d, dn) || tag != kTagOctet || dn != kDigestSize) return kBadArgument;
+  memcpy(out.manifest, d, kDigestSize);
+  if (!ic.next(tag, d, dn) || tag != kTagOctet || (dn != 0 && dn != kDigestSize)) return kBadArgument;
+  out.has_sleep = dn == kDigestSize;
+  if (out.has_sleep) memcpy(out.sleep, d, kDigestSize);
+  if (!ic.next(tag, d, dn) || tag != kTagOctet || (dn != 0 && dn != kDigestSize)) return kBadArgument;
+  out.has_restore = dn == kDigestSize;
+  if (out.has_restore) memcpy(out.restore_nonce, d, kDigestSize);
+  return kOk;
+}
+
+// 防重放：票据计数器必须单调递增，且 manifest 摘要与期望值绑定。
+inline bool art_replay_ok(const Art& seen, const Art& presented, const uint8_t expect_manifest[kDigestSize]) {
+  return presented.counter > seen.counter &&
+         memcmp(presented.manifest, expect_manifest, kDigestSize) == 0;
+}
+
+// ---- 软件 Enclave：mailbox 事务模型与端点分发（本项目原创设计）--------------------------------
+// 真实 SEP 是与 AP 通过 mailbox 通信的独立协处理器：AP 写「端点 + opcode + 参数」到邮箱，
+// SEP 的固件循环按端点号分发给不同服务（sepd/disc/seprom/sks...），大块数据经 OOL 共享缓冲
+// 传递。这里在纯软件里复刻这套**交互结构**（不是固件本身）：一个 Enclave 持有设备根、随机源、
+// nonce 与 ART 状态，transact() 模拟一次 mailbox 往返，让 guest 侧看到与硬件一致的分发语义。
+// 目的：让按真实 SEP 协议写代码的 guest 组件拿到结构正确、跨调用一致的响应。
+
+// AP 有效安全模式：0 = 生产且安全（与 fwprep 的 certificate-production/security mode 一致）。
+inline constexpr uint32_t kSecModeProductionSecure = 1;
+
+class Enclave {
+ public:
+  explicit Enclave(const RootKeys& root) : root_(root), art_seen_{} {
+    uint8_t seed[kKeySize];
+    hmac_sha256(root_.uid.data(), kKeySize, reinterpret_cast<const uint8_t*>("idroid-sep-rng-v1"), 15,
+                seed);
+    // 混入宿主真机熵：真实 SEP TRNG 源自物理噪声，而非仅由设备根决定的确定性序列。
+    uint8_t entropy[kKeySize];
+    if (system_random(entropy, kKeySize))
+      for (size_t i = 0; i < kKeySize; ++i) seed[i] = static_cast<uint8_t>(seed[i] ^ entropy[i]);
+    rng_.reseed(seed, kKeySize);
+  }
+
+  // 一次 mailbox 事务：endpoint 选服务，op 选方法，in 为请求体，out 收响应体。
+  // 返回 kOk 表示被某个端点处理；kBadArgument 表示端点/操作不支持或参数不合法。
+  int32_t transact(uint8_t endpoint, uint8_t op, const uint8_t* in, size_t in_len,
+                   std::vector<uint8_t>& out) {
+    out.clear();
+    switch (endpoint) {
+      case kEndpointSepd:    return control(op, in, in_len, out);
+      case kEndpointSeprom:  return seprom(op, in, in_len, out);
+      case kEndpointDisc:    return discover(op, in, in_len, out);
+      default:               return kBadArgument;  // 未建模的业务端点（sks/scrd 走各自驱动）
+    }
+  }
+
+  Nonces& nonces() { return nonces_; }
+  Drbg& rng() { return rng_; }
+  const RootKeys& root() const { return root_; }
+
+  // ART 状态：提交新票据（递增计数器）与取当前票据。
+  void art_install(const Art& a) { art_current_ = a; }
+  const Art& art_current() const { return art_current_; }
+  void art_encode_current(std::vector<uint8_t>& out) const { art_encode(root_, art_current_, out); }
+  // 校验并推进防重放状态：成功时把 presented 记为已见。
+  bool art_accept(const Art& presented, const uint8_t expect_manifest[kDigestSize]) {
+    if (!art_replay_ok(art_seen_, presented, expect_manifest)) return false;
+    art_seen_ = presented;
+    return true;
+  }
+
+ private:
+  // sepd 控制端点：无副作用的查询直接答，破坏性 opcode（擦除/panic）显式拒绝，
+  // 避免误伤 guest；SET_OOL_* 只登记尺寸，数据留在请求里，兼容真实 OOL 语义。
+  int32_t control(uint8_t op, const uint8_t* in, size_t in_len, std::vector<uint8_t>& out) {
+    switch (op) {
+      case kOpNop:
+        return kOk;
+      case kOpSecmodeRequest:
+        out.resize(4);
+        memcpy(out.data(), &kSecModeProductionSecure, 4);
+        return kOk;
+      case kOpSelftest: {
+        // 自检：回一个由设备根派生的稳定摘要，证明 SEP 在线且状态一致。
+        uint8_t digest[kKeySize];
+        hmac_sha256(root_.gid.data(), kKeySize, reinterpret_cast<const uint8_t*>("idroid-sep-selftest"), 18,
+                    digest);
+        out.assign(digest, digest + kKeySize);
+        return kOk;
+      }
+      case kOpSetOolInAddr: case kOpSetOolOutAddr:
+      case kOpSetOolInSize: case kOpSetOolOutSize:
+        // 软件模型：OOL 缓冲已在请求尾部给出，登记类 opcode 无需额外状态。
+        return in ? kOk : kBadArgument;
+      case kOpSleep: case kOpNap: case kOpTtyIn:
+        return kOk;  // 低功耗/控制台：软件模型立即返回。
+      case kOpEraseInstall: case kOpL4Panic: case kOpSeposPanic:
+      default:
+        return kBadArgument;  // 破坏性/未建模操作不执行。
+    }
+  }
+
+  // SEP ROM 固定端点 255：ping 回 pong，random 用 DRBG 出数，panic 拒绝。
+  int32_t seprom(uint8_t op, const uint8_t* in, size_t in_len, std::vector<uint8_t>& out) {
+    (void)in;
+    switch (op) {
+      case kRomPing: {
+        const uint8_t pong[] = {'p', 'o', 'n', 'g'};
+        out.assign(pong, pong + sizeof pong);
+        return kOk;
+      }
+      case kRomRandom: {
+        size_t want = kKeySize;
+        if (in_len >= 4) {
+          uint32_t n = 0;
+          memcpy(&n, in, 4);
+          if (n && n <= 4096) want = n;
+        }
+        out.resize(want);
+        rng_.generate(out.data(), want);
+        return kOk;
+      }
+      case kRomPanic:
+      default:
+        return kBadArgument;
+    }
+  }
+
+  // 发现端点 253：advertise 返回 4CC→端点映射，expose 返回 app_info（含稳定服务指纹）。
+  int32_t discover(uint8_t op, const uint8_t* in, size_t in_len, std::vector<uint8_t>& out) {
+    (void)in_len;
+    if (op == kDiscAdvertise) {
+      // 每条：id(1) + 4CC(4)。列出本模型实现的固定端点。
+      const uint32_t names[] = {kSvcSepd, kSvcArts, kSvcSars, kSvcSbio, kSvcSks, kSvcScrd, kSvcXart};
+      uint8_t index = 1;
+      for (uint32_t name : names) {
+        out.push_back(index++);
+        const uint8_t nb[4] = {static_cast<uint8_t>(name), static_cast<uint8_t>(name >> 8),
+                               static_cast<uint8_t>(name >> 16), static_cast<uint8_t>(name >> 24)};
+        out.insert(out.end(), nb, nb + 4);
+      }
+      return kOk;
+    }
+    if (op == kDiscExpose) {
+      // 请求首字节为端点号；返回 app_info：physical_addr(8), virtual_base(4), size(4),
+      // entry(4), name[12], hash[16]。软件模型用全零地址 + 稳定的 name/hash。
+      uint8_t endpoint = in && in_len ? in[0] : 0;
+      uint8_t info[kAppInfoSize] = {};
+      info[11] = endpoint;  // name 末字节放端点号，便于调用方核对
+      uint8_t hash[16] = {};
+      service_hash(root_, static_cast<uint32_t>(endpoint), hash);
+      memcpy(info + 32, hash, 16);
+      out.assign(info, info + sizeof info);
+      return kOk;
+    }
+    return kBadArgument;
+  }
+
+  RootKeys root_;
+  Drbg rng_;
+  Nonces nonces_;
+  Art art_current_{};  // 当前装载的 ART（由固件加载路径安装）
+  Art art_seen_{};     // 已接受的最高票据（防重放水位）
+};
+
 }  // namespace idroid::sep

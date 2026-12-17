@@ -517,6 +517,18 @@ const sep::RootKeys& sep_device_root() {
   return keys;
 }
 
+// 全系统唯一的软件 Enclave：真实 SEP 只有一个 TRNG 与一套 nonce/防重放状态，
+// 所有 SEP 可见的随机数都从它流出。函数内 static 初始化线程安全；随机源访问另加锁。
+static sep::Enclave& sep_enclave() {
+  static sep::Enclave e(sep_device_root());
+  return e;
+}
+static std::mutex g_sep_rng_lock;
+static void sep_random(uint8_t* dst, size_t len) {
+  std::lock_guard<std::mutex> hold(g_sep_rng_lock);
+  sep_enclave().rng().generate(dst, len);
+}
+
 int add_node(const Value& v, int parent) {
   int idx = static_cast<int>(g_nodes.size());
   g_nodes.emplace_back();
@@ -4244,7 +4256,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // 且封包未被篡改时才能解封（selector 11）。旧的纯标记 'IDKW' 格式仍可读以保持兼容。
         const uint32_t key_class = scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0;
         uint8_t entropy[sep::kKeySize];
-        if (!sep::system_random(entropy, sizeof entropy)) { out.ret = kIOReturnNoResources; return true; }
+        sep_random(entropy, sizeof entropy);  // 统一走 SEP 的 TRNG（与真实单 TRNG 一致）
         sep::Drbg rng;
         rng.reseed(entropy, sizeof entropy);
         std::vector<uint8_t> sealed;
@@ -4446,7 +4458,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (inband_out < 21) { out.ret = kIOReturnBadArgument; return true; }
           inband_out = 21;
           obytes.assign(21, 0);
-          if (getrandom(obytes.data(), 16, 0) != 16) { out.ret = kIOReturnNoResources; return true; }
+          sep_random(obytes.data(), 16);  // 上下文标识来自 SEP TRNG
         } else if (selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4)) {
           // The commands of the client library (ACMLib's LibCall_*, by the id at +4; the
           // library's own code says which reply it reads). No passcode is set, so no

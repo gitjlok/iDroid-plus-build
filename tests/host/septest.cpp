@@ -156,6 +156,156 @@ int main() {
     check(unseal(root2, 7, blob.data(), blob.size(), out) != kOk, "不同设备根密钥无法解封");
   }
 
+  // 4CC 服务常量与端点编号：按公开 SEP 端点表核对字符序。
+  {
+    char s[5] = {};
+    uint32_t v = kSvcSks;
+    memcpy(s, &v, 4);
+    check(memcmp(s, "sks\0", 4) == 0, "sks 服务 4CC 正确");
+    v = kSvcScrd; memcpy(s, &v, 4);
+    check(memcmp(s, "scrd", 4) == 0, "scrd 服务 4CC 正确");
+    v = kSvcArts; memcpy(s, &v, 4);
+    check(memcmp(s, "arts", 4) == 0, "arts 服务 4CC 正确");
+    check(kEndpointSepd == 0 && kEndpointDisc == 253 && kEndpointSeprom == 255,
+          "固定端点编号正确");
+
+    uint8_t seed[kKeySize];
+    fixed_seed(seed);
+    RootKeys root;
+    derive_root(seed, root);
+    uint8_t h1[16], h2[16];
+    service_hash(root, kSvcSks, h1);
+    service_hash(root, kSvcScrd, h2);
+    check(memcmp(h1, h2, 16) != 0, "不同服务指纹不同");
+    uint8_t h1b[16];
+    service_hash(root, kSvcSks, h1b);
+    check(memcmp(h1, h1b, 16) == 0, "服务指纹稳定");
+  }
+
+  // ART：编解码往返、HMAC 校验、篡改检测、防重放单调递增、可选字段。
+  {
+    uint8_t seed[kKeySize];
+    fixed_seed(seed);
+    RootKeys root;
+    derive_root(seed, root);
+
+    Art a;
+    a.counter = 6196;
+    for (size_t i = 0; i < kDigestSize; ++i) a.manifest[i] = static_cast<uint8_t>(0x51 + i);
+    a.has_sleep = false;
+    a.has_restore = true;
+    for (size_t i = 0; i < kDigestSize; ++i) a.restore_nonce[i] = static_cast<uint8_t>(0x67 + i);
+
+    std::vector<uint8_t> der;
+    art_encode(root, a, der);
+    Art b;
+    check(art_decode(root, der.data(), der.size(), b) == kOk, "ART 解码成功");
+    check(b.counter == a.counter && memcmp(b.manifest, a.manifest, kDigestSize) == 0 &&
+              b.has_sleep == a.has_sleep && b.has_restore == a.has_restore &&
+              memcmp(b.restore_nonce, a.restore_nonce, kDigestSize) == 0,
+          "ART 往返字段一致");
+
+    // 带 sleep 字段的 ART（seputil 示例 2）。
+    a.has_sleep = true;
+    for (size_t i = 0; i < kDigestSize; ++i) a.sleep[i] = static_cast<uint8_t>(0x7f + i);
+    der.clear();
+    art_encode(root, a, der);
+    check(art_decode(root, der.data(), der.size(), b) == kOk && b.has_sleep &&
+              memcmp(b.sleep, a.sleep, kDigestSize) == 0,
+          "ART 含 sleep 字段往返一致");
+
+    // 篡改 manifest 后 HMAC 校验失败。
+    std::vector<uint8_t> bad = der;
+    for (size_t i = 0; i < bad.size(); ++i) {
+      if (bad[i] == 0x51) { bad[i] ^= 1; break; }
+    }
+    check(art_decode(root, bad.data(), bad.size(), b) != kOk, "ART 篡改被 HMAC 检出");
+
+    // 不同设备根无法解码。
+    uint8_t other[kKeySize];
+    memcpy(other, seed, kKeySize);
+    other[0] ^= 0xff;
+    RootKeys root2;
+    derive_root(other, root2);
+    check(art_decode(root2, der.data(), der.size(), b) != kOk, "不同设备根无法解码 ART");
+
+    // 防重放：计数器必须递增且 manifest 匹配。
+    Art presented = a;
+    presented.counter = a.counter + 1;
+    check(art_replay_ok(a, presented, a.manifest), "计数器递增且摘要匹配通过防重放");
+    presented.counter = a.counter;
+    check(!art_replay_ok(a, presented, a.manifest), "计数器未递增被拒绝");
+    presented.counter = a.counter + 1;
+    uint8_t wrong[kDigestSize] = {};
+    check(!art_replay_ok(a, presented, wrong), "manifest 不匹配被拒绝");
+  }
+
+  // 软件 Enclave：mailbox 端点分发（原创交互模型）。
+  {
+    uint8_t seed[kKeySize];
+    fixed_seed(seed);
+    RootKeys root;
+    derive_root(seed, root);
+    Enclave sep(root);
+    std::vector<uint8_t> out;
+
+    // sepd 控制端点：NOP / 安全模式 / 自检。
+    check(sep.transact(kEndpointSepd, kOpNop, nullptr, 0, out) == kOk && out.empty(),
+          "控制端点 NOP 成功");
+    check(sep.transact(kEndpointSepd, kOpSecmodeRequest, nullptr, 0, out) == kOk &&
+              out.size() == 4 && memcmp(out.data(), &kSecModeProductionSecure, 4) == 0,
+          "控制端点返回有效安全模式");
+    std::vector<uint8_t> self1;
+    check(sep.transact(kEndpointSepd, kOpSelftest, nullptr, 0, self1) == kOk &&
+              self1.size() == kKeySize,
+          "控制端点自检返回 32 字节摘要");
+    // 破坏性操作被拒绝；未知端点被拒绝。
+    check(sep.transact(kEndpointSepd, kOpSeposPanic, nullptr, 0, out) != kOk,
+          "破坏性 opcode 被拒绝");
+    check(sep.transact(42, kOpNop, nullptr, 0, out) != kOk, "未知端点被拒绝");
+    // 同一查询跨调用稳定。
+    std::vector<uint8_t> self2;
+    sep.transact(kEndpointSepd, kOpSelftest, nullptr, 0, self2);
+    check(self1 == self2, "自检响应跨调用稳定");
+
+    // SEPROM：ping 回 pong，random 出请求长度的字节且不重复。
+    check(sep.transact(kEndpointSeprom, kRomPing, nullptr, 0, out) == kOk &&
+              out.size() == 4 && memcmp(out.data(), "pong", 4) == 0,
+          "SEPROM ping 返回 pong");
+    uint32_t want = 64;
+    check(sep.transact(kEndpointSeprom, kRomRandom, reinterpret_cast<const uint8_t*>(&want), 4, out) ==
+                  kOk && out.size() == want,
+          "SEPROM random 返回请求长度");
+    std::vector<uint8_t> out3;
+    sep.transact(kEndpointSeprom, kRomRandom, reinterpret_cast<const uint8_t*>(&want), 4, out3);
+    check(out != out3, "SEPROM random 两次输出不同");
+
+    // 发现端点：advertise 至少列 7 个服务，每条 5 字节；expose 返回 app_info。
+    check(sep.transact(kEndpointDisc, kDiscAdvertise, nullptr, 0, out) == kOk &&
+              out.size() >= 7 * 5 && out.size() % 5 == 0,
+          "发现端点 advertise 返回服务表");
+    uint8_t ep = kEndpointSepd;
+    check(sep.transact(kEndpointDisc, kDiscExpose, &ep, 1, out) == kOk &&
+              out.size() == kAppInfoSize && out[11] == ep,
+          "发现端点 expose 返回 app_info");
+
+    // ART：经 Enclave 安装并编码，防重放状态推进。
+    Art a;
+    a.counter = 10;
+    for (size_t i = 0; i < kDigestSize; ++i) a.manifest[i] = static_cast<uint8_t>(i);
+    sep.art_install(a);
+    std::vector<uint8_t> art_der;
+    sep.art_encode_current(art_der);
+    Art decoded;
+    check(art_decode(root, art_der.data(), art_der.size(), decoded) == kOk &&
+              decoded.counter == 10,
+          "Enclave 安装并编码 ART 可解码");
+    Art next = a;
+    next.counter = 11;
+    check(sep.art_accept(next, a.manifest), "Enclave 接受递增 ART");
+    check(!sep.art_accept(next, a.manifest), "Enclave 拒绝重复 ART（防重放）");
+  }
+
   printf("SEP_TESTS_DONE failures=%d\n", failures);
   return failures ? 1 : 0;
 }

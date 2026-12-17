@@ -125,7 +125,11 @@
 - nonce 生命周期：实现 `getOrGenerateNonce`、`generate`、`invalidate` 与提交摘要（`CommitHash`），对应 `seputil --new-nonce` / `--kill-nonce` 的 20 字节语义。
 - 带认证的密钥封装：`encrypt-then-MAC` 替换 AppleKeyStore `aks_wrap_key` / `aks_unwrap_key`（selector 10/11）原有的纯标记格式；封包含保护类、密钥标识与 MAC，只有同设备、同保护类且未被篡改时可解封，同时保留对旧 `IDKW` 纯标记封包的读取兼容；当调用方缓冲只够旧格式时自动回退，避免破坏按旧大小分配的 guest。
 - `AppleSEPManager` 由通配零填充改为专属分支：每个调用的 selector 与输入输出形状记入 missing 日志便于按真机日志收敛，返回语义与零填充保持一致，不改变既有 guest 行为。iOS 27 精确 selector 表属未公开逆向数据，不臆造编号。
-- 新增主机测试 `tests/host/septest.cpp`（24 项）：HMAC、根密钥稳定性与域分隔、DRBG 确定性与流式一致性、nonce 生命周期、认证封装往返/篡改检测/跨类与跨设备隔离。
+- 借鉴公开的 SEP 端点逆向资料（apple-knowledge 的 `sep.yaml`、seputil 行为、Black Hat《Demystifying the SEP》）补全端点语义：常量化固定端点（`sepd`=0、`disc`=253、`krnl`=254、`seprom`=255）、控制端点 opcode（NOP、安全模式请求、自检、OOL 地址/尺寸登记、低功耗等）、SEPROM opcode（ping、random、panic）与发现端点服务表（`sks`/`scrd`/`sbio`/`arts`/`sars`/`xart` 等 4CC）。破坏性 opcode（擦除、panic）显式拒绝，避免误伤 guest。
+- 实现 ART（Anti-Replay Ticket）的 DER 编解码：`seputil --art get` 的结构（计数器、manifest 摘要、可选 sleep 摘要、可选恢复 nonce、子计数器 SET）与 HMAC-SHA256 绑定；票据由设备 GID 派生密钥签名，未持有设备根者无法伪造，并提供计数器单调递增 + manifest 匹配的防重放校验。这部分是对公开结构的完整软件实现，不涉及 Apple 固件或证明链。
+- **原创的 mailbox 交互模型**（公开资料只有 opcode 常量、没有可搬的实现）：`Enclave` 类模拟真实 SEP 作为独立协处理器的「信箱事务 → 按端点分发 → 结构化响应」流程，持有单一设备根、TRNG、nonce 与 ART 状态；`transact(endpoint, op, in, out)` 复刻 sepd/seprom/disc 三个端点的分发语义，服务指纹由设备根稳定派生。
+- 统一随机源：全系统一个软件 Enclave 实例，其 TRNG（DRBG 种子混入真机熵）作为唯一 SEP 随机出口；AppleKeyStore 密钥封装熵与 AppleCredentialManager 上下文标识统一从它取值，与真实 SEP「单一 TRNG」的硬件结构一致。
+- 新增主机测试 `tests/host/septest.cpp`（约 45 项）：HMAC、根密钥稳定性与域分隔、DRBG 确定性与流式一致性、nonce 生命周期、认证封装往返/篡改检测/跨类与跨设备隔离、4CC 与端点编号、服务指纹稳定性、ART 编解码往返/篡改检测/跨设备隔离/防重放、mailbox 端点分发（NOP、安全模式、自检稳定性、SEPROM ping/random、发现 advertise/expose、ART 安装与防重放推进）。
 
 ### Apple ID 与苹果配套服务（实验性）
 
