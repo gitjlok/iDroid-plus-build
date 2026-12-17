@@ -389,8 +389,12 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	for _, label := range onDemand {
 		want := map[string]any{"Label": label, "MachServices": map[string]any{label + ".example": true}}
+		if launchdBackgroundLabels[label] {
+			want["ProcessType"] = "Background"
+			want["LowPriorityIO"] = true
+		}
 		if got := jobs[jobKey(label)]; !reflect.DeepEqual(got, want) {
-			t.Errorf("%s job = %#v, want its Mach services only on demand", label, got)
+			t.Errorf("%s job = %#v, want its Mach services on demand with matching background priority", label, got)
 		}
 	}
 	for _, label := range alertDaemons {
@@ -1412,6 +1416,36 @@ func TestSearchdAndRapportdReenabled(t *testing.T) {
 	pruneLaunchdDocFor(watchDoc, true)
 	if len(watchDoc["LaunchDaemons"].(map[string]any)) != 0 {
 		t.Errorf("watchOS kept searchd/rapportd in launchd.plist: %#v", watchDoc["LaunchDaemons"])
+	}
+}
+
+func TestBackgroundDaemonsLowPriority(t *testing.T) {
+	doc := map[string]any{
+		"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchDaemons/com.apple.backupd.plist": map[string]any{
+				"Label": "com.apple.backupd", "MachServices": map[string]any{"com.apple.backupd": true},
+			},
+			"/System/Library/LaunchDaemons/com.apple.photoanalysisd.plist": map[string]any{
+				"Label": "com.apple.photoanalysisd", "MachServices": map[string]any{"com.apple.photoanalysisd": true},
+			},
+			"/System/Library/LaunchDaemons/com.apple.identityservicesd.plist": map[string]any{
+				"Label": "com.apple.identityservicesd", "MachServices": map[string]any{"com.apple.identityservicesd": true},
+			},
+		},
+	}
+	pruneLaunchdDoc(doc)
+	lds := doc["LaunchDaemons"].(map[string]any)
+	for _, key := range []string{
+		"/System/Library/LaunchDaemons/com.apple.backupd.plist",
+		"/System/Library/LaunchDaemons/com.apple.photoanalysisd.plist",
+	} {
+		job := lds[key].(map[string]any)
+		if job["ProcessType"] != "Background" || job["LowPriorityIO"] != true {
+			t.Errorf("%v 未降低后台优先级: %#v", key, job)
+		}
+	}
+	if job := lds["/System/Library/LaunchDaemons/com.apple.identityservicesd.plist"].(map[string]any); job["ProcessType"] != nil || job["LowPriorityIO"] != nil {
+		t.Errorf("账户通信服务不应被降低优先级: %#v", job)
 	}
 }
 

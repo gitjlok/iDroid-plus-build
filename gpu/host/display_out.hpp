@@ -29,6 +29,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -151,7 +152,7 @@ class DisplayOut {
       if (replaced) {
         discard = reader_;
         reader_ = next;
-        held_.clear();  // AImageReader_delete also deletes each acquired image.
+        held_count_ = 0;  // AImageReader_delete also deletes each acquired image.
         retired_ = false;
         sync_gate_locked();
       }
@@ -170,6 +171,26 @@ class DisplayOut {
   void reset_counts_locked(double since) {
     since_ = since;
     frames_ = presented_ = released_ = dropped_ = waited_ = 0;
+  }
+
+  // 固定槽位保存尚未释放的 AImage，避免每帧在 std::map 中分配/释放节点。
+  // 两个 reader 交替时最多同时存在 2×kImages 张旧/新图。
+  static constexpr size_t kHeldSlots = static_cast<size_t>(kImages) * 2;
+  struct HeldImage {
+    uint32_t seq;
+    AImage* image;
+  };
+  std::array<HeldImage, kHeldSlots> held_{};
+  size_t held_count_ = 0;
+
+  AImage* take_held_locked(uint32_t seq) {
+    for (size_t i = 0; i < held_count_; ++i) {
+      if (held_[i].seq != seq) continue;
+      AImage* image = held_[i].image;
+      held_[i] = held_[--held_count_];
+      return image;
+    }
+    return nullptr;
   }
 
   static void release_buffers(const std::vector<AHardwareBuffer*>& buffers) {
@@ -222,10 +243,11 @@ class DisplayOut {
   // The reader's thread: a frame the library presented.
   void image_available(AImageReader* source) {
     std::unique_lock<std::mutex> hold(lock_);
-    if (source == reader_ && held_.size() == kImages) {
+    if (source == reader_ && held_count_ == static_cast<size_t>(kImages)) {
       // SurfaceFlinger may still be scanning out the oldest image.
       ++waited_;
-      image_released_.wait(hold, [&] { return held_.size() < kImages || retired_ || source != reader_; });
+      image_released_.wait(hold,
+                           [&] { return held_count_ < static_cast<size_t>(kImages) || retired_ || source != reader_; });
     }
     // The new producer may draw before the replacement call returns. Drain its
     // frames while there is no link. Never acquire from the retired reader.
@@ -307,15 +329,23 @@ class DisplayOut {
       ++dropped_;
       return;
     }
-    if (fence >= 0) close(fence);
-    held_[seq] = image;
+    if (fence >= 0) {
+      close(fence);
+      fence = -1;
+    }
+    if (held_count_ >= kHeldSlots) {
+      AImage_deleteAsync(image, -1);
+      ++dropped_;
+      return;
+    }
+    held_[held_count_++] = {seq, image};
     ++frames_;
     const double t = now();
     if (!since_) since_ = t;
     if (t - since_ >= 1.0) {
       say_("the display: %u frames to the app in %.2f s (%u presents asked, %u released, %u dropped, %u waits "
           "for release, %zu held)",
-          frames_, t - since_, presented_, released_, dropped_, waited_, held_.size());
+          frames_, t - since_, presented_, released_, dropped_, waited_, held_count_);
       reset_counts_locked(t);
     }
   }
@@ -388,11 +418,9 @@ class DisplayOut {
         }
         std::lock_guard<std::mutex> hold(lock_);
         if (released) {
-          auto it = held_.find(p.a);
-          if (it != held_.end()) {
-            AImage_deleteAsync(it->second, fence);
+          if (AImage* image = take_held_locked(p.a)) {
+            AImage_deleteAsync(image, fence);
             fence = -1;
-            held_.erase(it);
             image_released_.notify_one();
             ++released_;
           }
@@ -433,7 +461,7 @@ class DisplayOut {
         sent_.clear();
         drop = take_fallback_buffers_locked(nullptr);
         // Keep unresolved images acquired while this producer still owns the queue.
-        retired = retired_ = !held_.empty();
+        retired = retired_ = held_count_ != 0;
         sync_gate_locked();
         image_released_.notify_one();
       }
@@ -483,7 +511,7 @@ class DisplayOut {
   std::set<uint64_t> sent_;          // the buffers this link's app knows
   std::map<std::pair<AImageReader*, AHardwareBuffer*>, uint64_t> fallback_ids_;
   uint64_t next_fallback_id_ = 1;
-  std::map<uint32_t, AImage*> held_;  // the frames the app has, by sequence
+  // 未释放帧由 fixed slots 保存；seq 与 image 的对应关系见 take_held_locked。
   uint32_t seq_ = 0;
   double since_ = 0;
   uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, waited_ = 0, failures_ = 0;

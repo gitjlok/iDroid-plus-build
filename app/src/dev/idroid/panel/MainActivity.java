@@ -155,8 +155,11 @@ public final class MainActivity extends Activity {
         syncDisplayRefreshRate(currentDisplay());
     }
 
+    private volatile android.view.Display pollDisplay;  // 最近一次主线程看到的显示，供后台定时查询
+
     private void syncDisplayRefreshRate(android.view.Display d) {
         if (d == null) return;
+        pollDisplay = d;
         // Pass both active mode and live render rate so native code can accept skin-temperature or
         // vendor thermal caps while ignoring idle LTPO dips when frames are not flowing.
         android.view.Display.Mode mode = d.getMode();
@@ -451,11 +454,15 @@ public final class MainActivity extends Activity {
      * the panel need not sit at the window's origin (below the strip left to Android's status
      * bar, say, or beside a navigation bar kept shown).
      */
+    private final int[] backLocation = new int[2];
+    private final float[] backPoint = new float[2];
+
     @android.annotation.TargetApi(34)
     private float[] inPanel(BackEvent e) {
-        int[] at = new int[2];
-        panel.getLocationInWindow(at);
-        return new float[] {e.getTouchX() - at[0], e.getTouchY() - at[1]};
+        panel.getLocationInWindow(backLocation);
+        backPoint[0] = e.getTouchX() - backLocation[0];
+        backPoint[1] = e.getTouchY() - backLocation[1];
+        return backPoint;
     }
 
     /**
@@ -1034,6 +1041,7 @@ public final class MainActivity extends Activity {
         // the new level instead of copying the speaker level to a headset.
         if (mac || watch) audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
         volumeHandler.postDelayed(volumePoll, 1000);
+        startMaintenance();
         android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
@@ -1126,30 +1134,71 @@ public final class MainActivity extends Activity {
     }
 
     private final android.os.Handler volumeHandler = new android.os.Handler(android.os.Looper.getMainLooper());
-    /** The phone's own volume, to iOS: only a change, and not while iOS's is landing. */
+    /** 每秒一次的界面轮询只做轻量 UI 更新，Binder/显示查询放到后台维护线程。 */
     private final Runnable volumePoll = new Runnable() {
         @Override
         public void run() {
-            panel.sampleFrames();
-            syncDisplayRefreshRate();
             if (bootHelp != null && resumed && !isInPictureInPictureMode()) bootHelp.update();
-            float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
-            boolean landing = android.os.SystemClock.uptimeMillis() - guestAt < 1500;
-            // Not before the answer to whose volume is newer: until then the phone's step is
-            // not the one iOS is to get.
-            if (linkDecided && volumeAtHide < 0 && !landing
-                    && (sentVolume < 0 || Math.abs(v - sentVolume) > 0.5f / maxVolume)) {
-                sentVolume = v;
-                saveSentVolume(v);
-                // What the Mac's volume now is: a route change reapplying the level from before
-                // would restore it, not this one.
-                if (mac) guestVolume = v;
-                VolumeLink l = volume;
-                if (l != null) l.set(v);
-            }
             volumeHandler.postDelayed(this, 1000);
         }
     };
+
+    private static final long MAINTENANCE_MS = 1000;
+    private volatile boolean maintenanceRunning;
+    private android.os.HandlerThread maintenanceThread;
+    private volatile android.os.Handler maintenanceHandler;
+
+    private void startMaintenance() {
+        stopMaintenance();
+        android.os.HandlerThread t = new android.os.HandlerThread("panel-maintenance");
+        t.start();
+        final android.os.Handler h = new android.os.Handler(t.getLooper());
+        maintenanceThread = t;
+        maintenanceHandler = h;
+        maintenanceRunning = true;
+        final Runnable poll = new Runnable() {
+            @Override public void run() {
+                if (!maintenanceRunning || maintenanceHandler != h) return;
+                pollMaintenance();
+                if (maintenanceRunning && maintenanceHandler == h) h.postDelayed(this, MAINTENANCE_MS);
+            }
+        };
+        h.post(poll);
+    }
+
+    private void stopMaintenance() {
+        maintenanceRunning = false;
+        maintenanceHandler = null;
+        android.os.HandlerThread t = maintenanceThread;
+        maintenanceThread = null;
+        if (t != null) t.quitSafely();
+    }
+
+    /** The phone's own volume and display refresh: no Binder/display query on the UI thread. */
+    private void pollMaintenance() {
+        android.view.Display d = pollDisplay;
+        int hz = 0;
+        if (d != null) {
+            syncDisplayRefreshRate(d);
+            hz = Math.round(d.getRefreshRate());
+        }
+        PanelView p = panel;
+        if (p != null) p.sampleFrames(hz);
+        float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
+        boolean landing = android.os.SystemClock.uptimeMillis() - guestAt < 1500;
+        // Not before the answer to whose volume is newer: until then the phone's step is
+        // not the one iOS is to get.
+        if (linkDecided && volumeAtHide < 0 && !landing
+                && (sentVolume < 0 || Math.abs(v - sentVolume) > 0.5f / maxVolume)) {
+            sentVolume = v;
+            saveSentVolume(v);
+            // What the Mac's volume now is: a route change reapplying the level from before
+            // would restore it, not this one.
+            if (mac) guestVolume = v;
+            VolumeLink l = volume;
+            if (l != null) l.set(v);
+        }
+    }
 
     /** Retain the existing route-change policy on macOS and watchOS. */
     private final android.media.AudioDeviceCallback deviceCallback = new android.media.AudioDeviceCallback() {
@@ -1273,6 +1322,7 @@ public final class MainActivity extends Activity {
         if (camera != null) camera.pause();
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
+        stopMaintenance();
         volumeAtHide = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
         panel.sampleFrames();
         if (mac || watch) audio.unregisterAudioDeviceCallback(deviceCallback);
@@ -1291,6 +1341,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        stopMaintenance();
         if (visible == self) visible = null;
         self.clear();
         if (Kernel.onEnd == end) Kernel.onEnd = null;

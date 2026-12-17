@@ -1001,11 +1001,17 @@ class Host {
         serviced = raised_;
       }
       struct PendingReply {
-        uint64_t seqno;
-        uint32_t type;
+        uint64_t seqno = 0;
+        uint32_t type = 0;
+        bool inline_bytes = false;
+        uint32_t length = 0;
+        std::array<uint8_t, sizeof(RgfxComplete)> small{};
         std::vector<uint8_t> bytes;
+        const uint8_t* data() const { return inline_bytes ? small.data() : bytes.data(); }
+        uint32_t size() const { return length; }
       };
       std::vector<PendingReply> pending_replies;
+      pending_replies.reserve(64);
       bool copied = false;
       auto flush_control = [&]() {
         if (copied) {
@@ -1021,28 +1027,26 @@ class Host {
               if (it != waiters_.end()) {
                 if (it->second.seed && msg.type == RGFX_EVT_PIPELINE_REFLECTION) {
                   if (shared_pipelines_)
-                    shared_pipelines_->seed(msg.bytes.data(), static_cast<uint32_t>(msg.bytes.size()),
-                                            it->second.seed_order++);
+                    shared_pipelines_->seed(msg.data(), msg.size(), it->second.seed_order++);
                   continue;
                 }
                 if (it->second.type == msg.type) {
-                  it->second.reply = std::move(msg.bytes);
+                  it->second.reply.assign(msg.data(), msg.data() + msg.size());
                   it->second.done = true;
                   it->second.changed.notify_one();
                 }
                 continue;
               }
+              if (msg.size() < sizeof(RgfxMsgHeader)) continue;
               RgfxMsgHeader mh = {};
-              memcpy(&mh, msg.bytes.data(), sizeof mh);
+              memcpy(&mh, msg.data(), sizeof mh);
               bool refused = false;
               uint8_t refused_key[DeferredAnswers::kKeyBytes] = {};
-              if (msg.bytes.size() >= sizeof(RgfxMsgHeader) &&
-                  deferred_answers_.answer(mh, msg.bytes.data() + sizeof(RgfxMsgHeader),
-                                           static_cast<uint32_t>(msg.bytes.size() - sizeof(RgfxMsgHeader)),
+              if (deferred_answers_.answer(mh, msg.data() + sizeof(RgfxMsgHeader),
+                                           msg.size() - static_cast<uint32_t>(sizeof(RgfxMsgHeader)),
                                            &refused, refused_key)) {
                 if (shared_pipelines_)
-                  shared_pipelines_->answered(msg.bytes.data(), static_cast<uint32_t>(msg.bytes.size()),
-                                              refused ? refused_key : nullptr);
+                  shared_pipelines_->answered(msg.data(), msg.size(), refused ? refused_key : nullptr);
                 deferred_answered = true;
               }
             }
@@ -1095,12 +1099,19 @@ class Host {
           }
           if (h.type == RGFX_EVT_COMPLETE) {
             if (present_answered(h.seqno, plain ? complete.status : status_of(bytes))) continue;
-            if (plain) {
-              bytes.resize(sizeof complete);
-              memcpy(bytes.data(), &complete, sizeof complete);
-            }
           }
-          pending_replies.push_back({h.seqno, h.type, std::move(bytes)});
+          pending_replies.emplace_back();
+          PendingReply& msg = pending_replies.back();
+          msg.seqno = h.seqno;
+          msg.type = h.type;
+          if (plain) {
+            msg.inline_bytes = true;
+            msg.length = static_cast<uint32_t>(sizeof complete);
+            memcpy(msg.small.data(), &complete, sizeof complete);
+          } else {
+            msg.bytes = std::move(bytes);
+            msg.length = static_cast<uint32_t>(msg.bytes.size());
+          }
           if (pending_replies.size() >= 64) flush_control();
         }
         flush_control();

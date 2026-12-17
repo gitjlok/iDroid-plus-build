@@ -18,7 +18,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v31\n"
+const launchdPruneVersion = "p1-2-v32\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -270,6 +270,15 @@ var accountServiceLabels = []string{
 	"com.apple.sociallayerd",
 	"com.apple.cmfsyncagent",
 	"com.apple.devicecheckd",
+}
+
+// 后台同步与分析类服务只在需要时启动，并降低调度与 I/O 优先级，减少它们工作时的前台卡顿；
+// 账户认证、推送与通信服务保持原有优先级，避免影响登录与消息到达。
+var launchdBackgroundLabels = map[string]bool{
+	"com.apple.backupd":         true,
+	"com.apple.itunescloudd":    true,
+	"com.apple.icloudmailagent": true,
+	"com.apple.photoanalysisd":  true,
 }
 
 // Daemons an earlier prune disabled that apps turned out to need: disableDaemons takes them
@@ -694,6 +703,10 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 			// URL session events to wake before Weather opens.
 			if watch || label != "com.apple.weatherd" {
 				delete(job, "LaunchEvents")
+			}
+			if !watch && launchdBackgroundLabels[label] {
+				job["ProcessType"] = "Background"
+				job["LowPriorityIO"] = true
 			}
 		}
 	}

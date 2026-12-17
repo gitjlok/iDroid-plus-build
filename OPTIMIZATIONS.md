@@ -72,6 +72,12 @@
 - 移除 Android 面板上的仿灵动岛/刘海外观层（`PanelView.CutoutView`）与“设置 → 显示 → 顶部遮挡”选项，不再叠加额外胶囊或刘海；原生灵动岛直接显示在客系统画面内。首次安装、修改显示分辨率/缩放或序列号会清空 MobileGestalt 缓存，由客系统重新生成，下一次启动前会自动重新写入上述键；若当次启动未立即出现，重启一次系统即可生效。
 - 当前固件版本为 iOS/iPadOS 27.2.1（24B156）、watchOS 27.2、macOS 27.2.1，已高于 iOS 26.3，因此不做降级；如需特定 26.3 固件需单独提供对应 IPSW 并验证补丁兼容性。
 
+### 流畅度与卡顿
+
+- `MainActivity` 每秒一次的显示刷新率/热状态查询、帧统计采样与音量读取已移入后台 `panel-maintenance` 线程，主线程仅保留轻量的启动帮助文案更新；返回手势坐标改用复用的成员数组，避免手势回调分配对象。
+- GPU 宿主的控制完成环回复改用内联固定存储，普通 `RGFX_EVT_COMPLETE` 完成消息不再每条构造和分配 `std::vector`；显示输出（`gpu/host/display_out.hpp`）用固定槽位保存未释放的 `AImage`，替代每帧 `std::map` 节点分配与释放。
+- iOS/iPadOS 后台同步与分析服务（`backupd`、`itunescloudd`、`icloudmailagent`、`photoanalysisd`）在按需启动的基础上标记 `ProcessType=Background` 与 `LowPriorityIO=true`，减少后台备份、媒体云同步、邮件同步与照片分析抢占前台渲染的情况；账户认证、推送与 iMessage/FaceTime 通信服务保持原优先级。裁剪版本提升到 `p1-2-v32`，旧固件根在下次启动执行 `fwprep job` 时自动应用。
+
 ### GPU
 
 - Turnip 驱动默认开启 Mesa 着色器磁盘缓存（`MESA_SHADER_CACHE_DISABLE=false`），减少重复编译带来的卡顿与耗电。
@@ -98,6 +104,7 @@
 - 上游已让 iOS / iPadOS 的 Apple 账户与 iCloud 核心服务按需启动（`cloudd`、`apsd`、`appleaccountd`、`appleidsetupd`、`akd`、`cdpd`、`identityservicesd`、`syncdefaultsd`、查找网络等）；继续把 `backupd`（iCloud 备份）、`itunescloudd`（iCloud 媒体库/媒体云）与 `icloudmailagent`（iCloud 邮件）移入 `accountServiceLabels`，在 iOS / iPadOS 上仅按需启动，watchOS 仍保持原有禁用策略。
 - 进一步把 iMessage / FaceTime 账户与通信服务（`imagent`、`communicationtrustd`、`transparencyd`、`StatusKitAgent`、`sociallayerd`、`cmfsyncagent`）与 `devicecheckd` 移入 `accountServiceLabels` 按需启动；基带、电话与紧急服务（`CommCenter`、`callservicesd`、`sosd` 等）继续保持禁用。
 - 启动项裁剪版本提升到 `p1-2-v31`：已经准备过固件的旧设备在再次执行 `fwprep data` 或 `fwprep job` 后会自动恢复这些服务，无需重新下载固件；`launchd` 相关测试已同步覆盖。
+- 启动项裁剪版本进一步提升到 `p1-2-v32`：`backupd`、`itunescloudd`、`icloudmailagent` 与 `photoanalysisd` 保留按需启动并设置 `ProcessType=Background`、`LowPriorityIO=true`，降低后台同步与照片分析造成的突发卡顿；身份认证、推送、iMessage/FaceTime 通信服务不受影响，`launchd` 测试同步覆盖。
 - “设置 → 设备 → 序列号”的说明新增登录前提示：登录 Apple ID 或 iCloud 前建议生成随机序列号并重启，避免多台设备共用默认序列号造成设备标识冲突。
 - 已知限制：项目没有蜂窝基带与短信收发能力，Apple ID 双重认证请使用已信任的 Apple 设备确认；没有安全隔区与 FairPlay，`fairplayd`、`lskdd` 仍保持禁用，App Store 下载的加密 IPA 仍不能安装或运行；iMessage、FaceTime 虽已按需启用相关账户与通信服务，但没有基带、短信与真机验证，实际可用性待确认。以上属于实验性尝试，实际登录结果取决于账号风控、双重认证方式与设备环境，请在遵守 Apple 服务条款的前提下使用自己的账号。
 
