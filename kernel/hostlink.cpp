@@ -956,11 +956,14 @@ void* audio_main(void* arg) {
   size_t may_lag = 0;           // bytes a client may be behind before it loses cycles (200 ms)
   int client = -1;
   std::vector<uint8_t> out;     // what the client's socket has not taken yet
+  out.reserve(1 << 16);
+  size_t out_off = 0;           // already sent prefix of out, compacted lazily
   std::vector<uint8_t> record(1 << 16);
   auto drop_client = [&] {
     if (client >= 0) close(client);
     client = -1;
     out.clear();
+    out_off = 0;
   };
   // Queue the header as soon as both sides are ready. accept and a short
   // sound's only PCM record can arrive in the same poll result.
@@ -970,10 +973,10 @@ void* audio_main(void* arg) {
     out.insert(out.end(), f, f + sizeof format);
   };
   while (true) {
-    while (client >= 0 && !out.empty()) {
-      ssize_t w = send(client, out.data(), out.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+    while (client >= 0 && out_off < out.size()) {
+      ssize_t w = send(client, out.data() + out_off, out.size() - out_off, MSG_NOSIGNAL | MSG_DONTWAIT);
       if (w > 0) {
-        out.erase(out.begin(), out.begin() + w);
+        out_off += static_cast<size_t>(w);
       } else if (w < 0 && errno == EINTR) {
         continue;
       } else {
@@ -981,10 +984,17 @@ void* audio_main(void* arg) {
         break;
       }
     }
+    if (out_off == out.size()) {
+      out.clear();
+      out_off = 0;
+    } else if (out_off >= (1 << 16) && out_off * 2 >= out.size()) {
+      out.erase(out.begin(), out.begin() + static_cast<ptrdiff_t>(out_off));
+      out_off = 0;
+    }
     pollfd fds[4] = {{in, POLLIN, 0},
                      {ls_unix, POLLIN, 0},
                      {ls_tcp, POLLIN, 0},
-                     {client, static_cast<short>(POLLIN | (out.empty() ? 0 : POLLOUT)), 0}};
+                     {client, static_cast<short>(POLLIN | (out_off == out.size() ? 0 : POLLOUT)), 0}};
     if (poll(fds, 4, -1) < 0) {
       if (errno == EINTR) continue;
       break;

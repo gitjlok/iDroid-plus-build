@@ -2003,7 +2003,8 @@ void release_swaps(std::vector<Swap>& swaps) {
 // The panel is turned off: queued eventless swaps are dropped (nothing would see them),
 // evented ones still run, then it shows no surface.
 void swaps_blank() {
-  std::vector<Swap> dropped;
+  static thread_local std::vector<Swap> dropped;
+  dropped.clear();
   bool pushed = false;
   {
     std::lock_guard<std::mutex> hold(g_swaps_lock);
@@ -2075,7 +2076,8 @@ void swap_end(Swap swap) {
   // Only coalesce when the incoming swap is also eventless so an evented swap's
   // waits cannot overtake an earlier swap that was about to release previous signals,
   // and only displace a queued frame with a valid presentable replacement.
-  std::vector<Swap> dropped;
+  static thread_local std::vector<Swap> dropped;
+  dropped.clear();
   if (is_eventless_swap(swap)) {
     const bool replaces_frame = presentable_surface || Composer::composes(swap);
     while (!g_swaps.empty() && is_eventless_swap(g_swaps.back()) &&
@@ -2129,7 +2131,9 @@ void update_cursor_layer(const std::string& inband, uint32_t sid) {
       }
     }
     if (hash != g_cursor_hash || w != g_cursor_hash_w || h != g_cursor_hash_h) {
-      std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4);
+      static thread_local std::vector<uint8_t> t_rgba;
+      std::vector<uint8_t>& rgba = t_rgba;
+      rgba.resize(static_cast<size_t>(w) * h * 4);
       const bool bgra = lay.pixel_format != 0x52474241u;
       for (uint32_t y = 0; y < h; ++y) {
         const uint8_t* src = pixels + static_cast<size_t>(y) * lay.bytes_per_row;

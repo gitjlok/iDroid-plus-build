@@ -79,11 +79,13 @@ static ARect g_cursor_src, g_cursor_dst;      // last applied cursor geometry
 static float g_cursor_alpha = -1.0f;          // last applied buffer alpha on g_cursor_control
 static int g_has_surface;                     // Android currently gave us a Surface (even if layer setup failed)
 static float g_alpha = 0;                     // how much the layer shows (Java's boot animation is under it)
-static int64_t g_frames;                      // frames the host has sent, all told
+static int64_t g_frames;                      // frames the host has sent, all told (atomic)
 static int g_client = -1;                     // the host's connection
 static uint32_t g_generation;                 // of g_client
 static int g_on_screen;                       // a frame of this client's is the layer's buffer
-static int g_layer_shown;                     // the layer's buffer has completed its first transaction
+// The layer's buffer has completed its first transaction. Read on the panel link's
+// frame path through onScreenNative, so all accesses use atomics.
+static int g_layer_shown;
                                               // (since the host last hid it)
 static int g_hidden;                          // the host hid the layer until its next frame
 static uint32_t g_on_screen_seq;
@@ -539,8 +541,9 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   }
   int notify_shown = 0;
   pthread_mutex_lock(&g_lock);
-  if (shown->layer == g_layer && shown->generation == g_generation && g_on_screen && !g_hidden && !g_layer_shown) {
-    g_layer_shown = 1;
+  if (shown->layer == g_layer && shown->generation == g_generation && g_on_screen && !g_hidden &&
+      !__atomic_load_n(&g_layer_shown, __ATOMIC_ACQUIRE)) {
+    __atomic_store_n(&g_layer_shown, 1, __ATOMIC_RELEASE);
     notify_shown = 1;
   }
   layer_drop(shown->layer);
@@ -825,7 +828,7 @@ static void serve(int fd) {
   g_frame_idx = 0;
   pthread_mutex_unlock(&g_client_lock);
   g_on_screen = 0;
-  g_layer_shown = 0;
+  __atomic_store_n(&g_layer_shown, 0, __ATOMIC_RELEASE);
   g_hidden = 0;
   send_showing();
   send_display_refresh();
@@ -895,7 +898,7 @@ static void serve(int fd) {
         if (fence >= 0) close(fence);
         pthread_mutex_lock(&g_lock);
         g_hidden = 1;
-        g_layer_shown = 0;
+        __atomic_store_n(&g_layer_shown, 0, __ATOMIC_RELEASE);
         apply(NULL, 0, 0, -1, 0, 0);
         pthread_mutex_unlock(&g_lock);
         continue;
@@ -909,7 +912,7 @@ static void serve(int fd) {
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       int resized = 0;
       const int had_frame = b && g_layer;
-      if (had_frame) ++g_frames;
+      if (had_frame) __atomic_add_fetch(&g_frames, 1, __ATOMIC_RELAXED);
       if (had_frame && !skip) {
         apply(b->buffer, b->width, b->height, fence, p.c, p.d);
         resized = g_size_changed;
@@ -973,7 +976,7 @@ static void serve(int fd) {
     }
   }
   g_on_screen = 0;
-  g_layer_shown = 0;
+  __atomic_store_n(&g_layer_shown, 0, __ATOMIC_RELEASE);
   g_hidden = 0;
   // The size stays: it is the guest's panel, which a new host draws the same, and a panel laid
   // out while no frame is coming (the app coming back to the front) reads it. The next frame is
@@ -1174,7 +1177,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     }
     g_parent_owned = 0;
     g_on_screen = 0;
-    g_layer_shown = 0;
+    __atomic_store_n(&g_layer_shown, 0, __ATOMIC_RELEASE);
     g_hidden = 0;
     if (new_parent) {
       ASurfaceControl* control = ASurfaceControl_create(new_parent, "iDroid panel");
@@ -1299,10 +1302,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setAlpha(JNIEnv* env, j
 JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameCount(JNIEnv* env, jclass cls) {
   (void)env;
   (void)cls;
-  pthread_mutex_lock(&g_lock);
-  int64_t n = g_frames;
-  pthread_mutex_unlock(&g_lock);
-  return n;
+  return __atomic_load_n(&g_frames, __ATOMIC_RELAXED);
 }
 
 // The size of the picture the host's frames carry, as the last one said it, in one read: width
@@ -1321,10 +1321,7 @@ JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameSizeNative(JNIEnv
 JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_onScreenNative(JNIEnv* env, jclass cls) {
   (void)env;
   (void)cls;
-  pthread_mutex_lock(&g_lock);
-  jboolean shown = g_layer_shown ? JNI_TRUE : JNI_FALSE;
-  pthread_mutex_unlock(&g_lock);
-  return shown;
+  return __atomic_load_n(&g_layer_shown, __ATOMIC_ACQUIRE) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorImage(

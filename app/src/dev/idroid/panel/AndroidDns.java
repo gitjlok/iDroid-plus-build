@@ -10,8 +10,8 @@ import android.net.Network;
 import android.os.Process;
 import android.util.Log;
 
-import java.io.DataInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -28,6 +28,7 @@ final class AndroidDns {
     private static final ThreadLocal<byte[]> NAME = ThreadLocal.withInitial(() -> new byte[254]);
     private static final ThreadLocal<byte[]> REPLY =
             ThreadLocal.withInitial(() -> new byte[1 + 4 * MAX_ADDRESSES]);
+    private static volatile Network activeNetwork;
     private static boolean running;
 
     static synchronized void start(Context context) {
@@ -37,6 +38,14 @@ final class AndroidDns {
         try {
             LocalServerSocket listener = new LocalServerSocket("idroid.dns." + Process.myUid());
             running = true;
+            try {
+                manager.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
+                    @Override public void onAvailable(Network network) { activeNetwork = network; }
+                    @Override public void onLost(Network network) {
+                        if (activeNetwork == network) activeNetwork = null;
+                    }
+                });
+            } catch (RuntimeException ignored) { }
             new Thread(() -> serve(listener, manager), "guest-dns").start();
         } catch (IOException e) {
             Log.w("iDroid", "Cannot open Android DNS bridge", e);
@@ -68,14 +77,23 @@ final class AndroidDns {
     private static void resolve(LocalSocket client, ConnectivityManager manager) {
         try (LocalSocket socket = client) {
             socket.setSoTimeout(1000);
-            DataInputStream request = new DataInputStream(socket.getInputStream());
-            int length = request.readUnsignedByte();
-            if (length == 0 || length > 254) return;
+            InputStream request = socket.getInputStream();
+            int length = request.read();
+            if (length <= 0 || length > 254) return;
             byte[] name = NAME.get();
-            request.readFully(name, 0, length);
+            int have = 0;
+            while (have < length) {
+                int n = request.read(name, have, length - have);
+                if (n < 0) return;
+                have += n;
+            }
             byte[] reply = REPLY.get();
             reply[0] = 0;
-            Network network = manager.getActiveNetwork();
+            Network network = activeNetwork;
+            if (network == null) {
+                network = manager.getActiveNetwork();
+                activeNetwork = network;
+            }
             if (network != null) {
                 try {
                     InetAddress[] answers = network.getAllByName(
