@@ -26,15 +26,18 @@
 - [x] 将软件更新源、源代码仓库与项目网站定向到当前项目 `hmascs/iDroid-plus` 与 `hmascs.github.io/iDroid-plus`，关于页保留上游项目网站 `idroid.run` 与上游仓库 `tiann/iDroid` 并标注为上游项目
 - [x] 关于页与更新提示中的软件名称统一改为 `iDroid+`，同步中英文及多语言资源、更新资产命名与发版工作流
 - [x] 检查设置与状态持久化的无关键值写入：合并窗口亮度滑杆的 `windowBrightness` 高频磁盘写入（松手或停止 300 毫秒后写入）
+- [x] 检查 GPU 宿主与驱动每帧分配：内核 Surface Block 参数改用栈数组 span；GPU 宿主 present 等待表与未答复 present 表由 `std::map` 改为保留容量的 `std::vector`，消除每帧分配
+- [x] 探索 Apple ID 与苹果配套服务：在 iOS/iPadOS 将 iCloud 备份（`backupd`）、媒体云（`itunescloudd`）与 iCloud 邮件（`icloudmailagent`）改为按需启动，提升裁剪版本到 `p1-2-v30`，watchOS 保持禁用；文档补充实验性说明与限制
 
 ## 进行中
 
-- （本轮暂无；下一轮从“待办”第一项继续）
+- [ ] Apple ID 与配套服务的真机验证与后续推进（需连接真机确认登录流程；iMessage/FaceTime 仍需 `imagent` 等通信服务与短信/基带能力，FairPlay/加密 IPA 仍受限）
 
 ## 待办
 
-- [ ] 检查 GPU 宿主与驱动每帧日志、参数构造和共享事件路径的分配
 - [ ] 检查启动阶段 `BundleAssets`、固件准备与解压路径的 I/O 与校验开销
+- [ ] 在真机验证通过后，评估 iMessage/FaceTime 相关按需守护进程（`imagent`、`communicationtrustd`、`transparencyd` 等）的启用方案
+- [ ] 评估 Apple ID 登录前的序列号随机化提示与设置页引导（避免多设备共用默认序列号）
 
 ## 每轮固定验证项
 
@@ -49,3 +52,4 @@
 - 2026-12-18：建立清单；本轮完成启动动画文本布局缓存、鼠标坐标数组复用与 `PanelLink` 控制包暂存缓冲复用；Java 全量编译通过，Native 构建无变更，Python 主机测试 43 项通过，翻译测试 7 项通过，`PanelOutboxTest` 通过。
 - 2026-12-18：完成显示锁评估（保留互斥锁）、`hostlink` 光标图像缓冲复用、IOKit 属性查询/序列化线程本地缓冲与零复制 OOL 回复、`VolumeLink` 缓冲区复用及音量状态写入合并；Java 全量编译通过，`display.c` NDK 编译通过，`kernel-check` 与 `android` 两套 ikernel 构建通过，Python 主机测试 43 项通过，翻译测试 7 项通过，`PanelOutboxTest` 通过。
 - 2026-12-18：将更新检查与下载链接改为当前项目 `hmascs/iDroid-plus`（资产名 `iDroid-plus-<版本>.apk`），关于页拆分为当前项目与“上游项目”分组（保留 `idroid.run` 与 `tiann/iDroid`），统一关于/更新文案为 `iDroid+`，建立并发布 `site/` 到 GitHub Pages 项目网站 `https://hmascs.github.io/iDroid-plus/`；同时合并窗口亮度滑杆的配置写入。验证：Java 全量编译通过，更新源与更新源解析测试通过，翻译资源检查通过，翻译测试 7 项通过，Python 主机测试 43 项通过，`PanelOutboxTest` 通过，站点 Pages 部署成功，最新版本与 APK 下载地址可访问。
+- 2026-12-18：完成 GPU 每帧分配优化（Surface Block 栈数组、GPU 宿主 present 表改复用向量）与 Apple ID/配套服务实验性恢复（iCloud 备份、媒体云、iCloud 邮件按需启动，裁剪版本 `p1-2-v30`）。验证：Java 全量编译通过，`display.c` NDK 编译通过，`kernel-check` 与 `android` 两套 ikernel 构建通过，`gpu-host.cpp` 使用 NDK 与补丁头文件语法检查通过，Python 主机测试 43 项通过，`PanelOutboxTest` 通过，翻译测试 7 项通过；`tools/fwprep` 完整 Go 测试仍因环境缺少匹配的 `go-apfs`（`File.UID/GID`）而无法编译，已用 `gofmt` 检查语法格式并人工核对测试。

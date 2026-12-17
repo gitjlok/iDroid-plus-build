@@ -18,7 +18,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v29\n"
+const launchdPruneVersion = "p1-2-v30\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -175,15 +175,13 @@ var launchdDisabledLabels = []string{
 	"com.apple.cmfsyncagent",
 
 	// iCloud / Push / Apple ID / Store / TV / GameCenter / Wallet / Finance.
-	"com.apple.backupd",
+	// iCloud 备份、媒体云与 iCloud 邮件放在 accountServiceLabels 中按需启动。
 	"com.apple.ind",
 	"com.apple.ndoagent",
 	"com.apple.devicecheckd",
 	"com.apple.amsengagementd",
 	"com.apple.watchlistd",
 	"com.apple.sportsd",
-	"com.apple.itunescloudd",
-	"com.apple.icloudmailagent",
 	"com.apple.atc",
 	"com.apple.biomesyncd",
 	"com.apple.videosubscriptionsd",
@@ -249,7 +247,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.assetsd.nebulad",
 }
 
-// iOS 和 iPadOS 按需启动账户相关服务，手表仍沿用原有的禁用策略。
+// iOS 和 iPadOS 按需启动账户与 iCloud 配套服务，手表仍沿用原有的禁用策略。
 var accountServiceLabels = []string{
 	"com.apple.cloudd",
 	"com.apple.apsd",
@@ -265,6 +263,10 @@ var accountServiceLabels = []string{
 	"com.apple.findmy.findmylocated",
 	"com.apple.icloud.findmydeviced",
 	"com.apple.icloud.searchpartyd",
+	// iCloud 备份、iCloud 媒体库/媒体云与 iCloud 邮件。
+	"com.apple.backupd",
+	"com.apple.itunescloudd",
+	"com.apple.icloudmailagent",
 }
 
 // Daemons an earlier prune disabled that apps turned out to need: disableDaemons takes them
