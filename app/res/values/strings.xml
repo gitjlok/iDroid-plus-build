@@ -269,6 +269,16 @@
     <string name="settings_guest_setup_confirm">Restart %1$s into Setup Assistant? Your apps and files will be kept.</string>
     <string name="settings_guest_setup_restart">Restart into setup</string>
     <string name="settings_guest_setup_failed">Could not reopen Setup Assistant.</string>
+    <string name="settings_reparse_system">Reparse system</string>
+    <string name="settings_reparse_system_detail">Rebuild launch jobs, cache patches and the registry, then restart, to apply the latest patches</string>
+    <string name="settings_reparse_system_confirm">Reparse the system of %1$s? Apps and data are kept.</string>
+    <string name="settings_reparse_system_action">Reparse</string>
+    <string name="settings_reparse_system_failed">Cannot reparse the system.</string>
+    <string name="settings_restart_system">Restart system</string>
+    <string name="settings_restart_system_detail">Power the current system off and start it again</string>
+    <string name="settings_restart_system_confirm">Restart %1$s now?</string>
+    <string name="settings_restart_system_action">Restart</string>
+    <string name="settings_restart_system_failed">Cannot restart the system.</string>
     <string name="settings_delete_system">Delete a system</string>
     <string name="settings_delete_system_detail">Free the storage an installed system takes</string>
     <string name="settings_delete_system_choose">Delete which system?</string>

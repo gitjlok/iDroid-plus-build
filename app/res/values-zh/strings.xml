@@ -267,6 +267,16 @@
     <string name="settings_serial_restart_detail">新的序列号会在下次启动时生效。重启会关闭当前运行中的 %1$s。</string>
     <string name="settings_serial_restart_now">立即重启</string>
     <string name="settings_device_busy">正在下载或安装固件，请先暂停或等它完成。</string>
+    <string name="settings_reparse_system">重新解析系统</string>
+    <string name="settings_reparse_system_detail">重新生成启动项、缓存补丁与注册表并重启，以应用最新补丁</string>
+    <string name="settings_reparse_system_confirm">重新解析 %1$s 的系统？应用和数据会保留。</string>
+    <string name="settings_reparse_system_action">重新解析</string>
+    <string name="settings_reparse_system_failed">无法重新解析系统。</string>
+    <string name="settings_restart_system">重启系统</string>
+    <string name="settings_restart_system_detail">关闭并重新启动当前系统</string>
+    <string name="settings_restart_system_confirm">立即重启 %1$s？</string>
+    <string name="settings_restart_system_action">重启</string>
+    <string name="settings_restart_system_failed">无法重启系统。</string>
     <string name="settings_delete_system">删除系统</string>
     <string name="settings_delete_system_detail">释放已安装系统占用的存储空间</string>
     <string name="settings_delete_system_choose">删除哪个系统？</string>

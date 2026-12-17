@@ -74,6 +74,8 @@ public final class SettingsActivity extends Activity {
     private android.graphics.drawable.Drawable revealRestoreBg;
     private Boolean padZoomShown;  // the routing the iPad switch shows, so a resume can re-read it
     private boolean reopeningSetup;
+    private static boolean reparsing;
+    private boolean restartingSystem;
     private String lastMacDisplayDesc = "";
     private ImageView back;
     private TextView title;
@@ -730,6 +732,8 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.settings_island) summaryRes = R.string.settings_island_note;
         else if (titleRes == R.string.safe_start) summaryRes = R.string.safe_detail;
         else if (titleRes == R.string.settings_delete_system) summaryRes = R.string.settings_delete_system_detail;
+        else if (titleRes == R.string.settings_reparse_system) summaryRes = R.string.settings_reparse_system_detail;
+        else if (titleRes == R.string.settings_restart_system) summaryRes = R.string.settings_restart_system_detail;
         else if (titleRes == R.string.settings_serial) summaryRes = R.string.settings_serial_detail;
         else if (titleRes == R.string.settings_sileo) summaryRes = R.string.settings_sileo_detail;
         else if (titleRes == R.string.settings_tweaks) summaryRes = R.string.settings_tweaks_detail;
@@ -821,6 +825,14 @@ public final class SettingsActivity extends Activity {
         if (anyInstalled) {
             indexSetting(R.string.settings_delete_system,
                     "delete remove storage data 删系统 删除 存储 数据", Page.DEVICE,
+                    R.drawable.ic_ui_home_device, grey);
+        }
+        if (current.installed(this)) {
+            indexSetting(R.string.settings_reparse_system,
+                    "reparse rebuild patches firmware system 重新解析 重建 补丁 固件 系统", Page.DEVICE,
+                    R.drawable.ic_ui_home_device, grey);
+            indexSetting(R.string.settings_restart_system,
+                    "restart reboot system 重启 重新启动 系统", Page.DEVICE,
                     R.drawable.ic_ui_home_device, grey);
         }
         if (current == Device.WATCH) {
@@ -1240,6 +1252,12 @@ public final class SettingsActivity extends Activity {
         if (current.ios() && current.installed(this))
             row(g, getString(R.string.settings_guest_setup), getString(R.string.settings_guest_setup_detail),
                     v -> reopenSetup(current));
+        if (current.installed(this)) {
+            row(g, getString(R.string.settings_reparse_system), getString(R.string.settings_reparse_system_detail),
+                    v -> reparseSystem(current));
+            row(g, getString(R.string.settings_restart_system), getString(R.string.settings_restart_system_detail),
+                    v -> restartSystem(current));
+        }
         if (current == Device.WATCH) {
             // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
             boolean on = BatteryLink.watchOnCharger(this);
@@ -2026,6 +2044,92 @@ public final class SettingsActivity extends Activity {
                 }).show();
     }
 
+    private void reparseSystem(Device device) {
+        if (reparsing || deleting || restartingSystem) return;
+        if (DownloadService.running()) {
+            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (Installer.busy()) {
+            android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        Dialogs.danger(Dialogs.builder(this)
+                .setTitle(R.string.settings_reparse_system)
+                .setMessage(getString(R.string.settings_reparse_system_confirm, device.name))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.settings_reparse_system_action, (dialog, which) -> {
+                    if (reparsing || deleting || restartingSystem) return;
+                    reparsing = true;
+                    final android.content.Context app = getApplicationContext();
+                    new Thread(() -> {
+                        boolean done = false;
+                        try {
+                            Kernel.reparseSystem(app, device);
+                            done = true;
+                        } catch (Exception e) {
+                            android.util.Log.w("iDroid", "cannot reparse system", e);
+                        }
+                        final boolean ok = done;
+                        runOnUiThread(() -> {
+                            reparsing = false;
+                            if (ok) openSystem(device);
+                            else if (!isFinishing() && !isDestroyed())
+                                android.widget.Toast.makeText(this, R.string.settings_reparse_system_failed,
+                                        android.widget.Toast.LENGTH_LONG).show();
+                        });
+                    }, "reparse system").start();
+                })
+                .show());
+    }
+
+    private void restartSystem(Device device) {
+        if (reparsing || deleting || restartingSystem) return;
+        if (DownloadService.running()) {
+            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (Installer.busy()) {
+            android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        Dialogs.danger(Dialogs.builder(this)
+                .setTitle(R.string.settings_restart_system)
+                .setMessage(getString(R.string.settings_restart_system_confirm, device.name))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.settings_restart_system_action, (dialog, which) -> {
+                    if (reparsing || deleting || restartingSystem) return;
+                    restartingSystem = true;
+                    final android.content.Context app = getApplicationContext();
+                    new Thread(() -> {
+                        boolean done = false;
+                        try {
+                            Kernel.restartSystem(app, device);
+                            done = true;
+                        } catch (Exception e) {
+                            android.util.Log.w("iDroid", "cannot restart system", e);
+                        }
+                        final boolean ok = done;
+                        runOnUiThread(() -> {
+                            restartingSystem = false;
+                            if (ok) openSystem(device);
+                            else if (!isFinishing() && !isDestroyed())
+                                android.widget.Toast.makeText(this, R.string.settings_restart_system_failed,
+                                        android.widget.Toast.LENGTH_LONG).show();
+                        });
+                    }, "restart system").start();
+                })
+                .show());
+    }
+
+    private void openSystem(Device device) {
+        Intent open = new Intent(this, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        if (device == Device.MAC) open.setAction(MainActivity.ACTION_MAC_RESTARTED);
+        startActivity(open);
+        finish();
+    }
+
     /**
      * Stops every running iDroid system and closes the app so Android can reclaim all of its
      * memory. Not while a firmware is downloaded or installed, as for a switch.
@@ -2067,6 +2171,7 @@ public final class SettingsActivity extends Activity {
      * firmware is downloaded or installed: that is the current device's.
      */
     private void switchTo(Device d) {
+        if (deleting || reparsing || restartingSystem) return;
         if (DownloadService.running()) {
             android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
@@ -2099,7 +2204,7 @@ public final class SettingsActivity extends Activity {
      * downloaded or installed, as for a switch.
      */
     private void deleteSystem() {
-        if (deleting) return;  // it says when it is done
+        if (deleting || reparsing || restartingSystem) return;  // it says when it is done
         if (DownloadService.running()) {
             android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
@@ -2130,7 +2235,7 @@ public final class SettingsActivity extends Activity {
                         + (now ? "\n\n" + getString(R.string.settings_delete_system_running, d.name) : ""))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.settings_delete_system_delete, (dialog, which) -> {
-                    if (DownloadService.running() || deleting) return;
+                    if (DownloadService.running() || deleting || reparsing || restartingSystem) return;
                     if (Installer.busy()) {  // an IPA came while the dialog was open
                         android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
                         return;
@@ -2817,7 +2922,7 @@ public final class SettingsActivity extends Activity {
     private boolean startingSafe;
 
     private void safeStart() {
-        if (startingSafe || deleting) return;
+        if (startingSafe || deleting || reparsing || restartingSystem) return;
         if (DownloadService.running()) {
             android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
@@ -2835,7 +2940,7 @@ public final class SettingsActivity extends Activity {
         Dialogs.builder(this).setTitle(R.string.safe_start).setMessage(R.string.safe_detail)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(android.R.string.ok, (dialog, which) -> {
-                    if (startingSafe || deleting) return;
+                    if (startingSafe || deleting || reparsing || restartingSystem) return;
                     startingSafe = true;
                     final android.content.Context app = getApplicationContext();
                     new Thread(() -> {

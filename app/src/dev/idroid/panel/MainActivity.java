@@ -303,7 +303,9 @@ public final class MainActivity extends Activity {
             }
             if (mac) MacExternalDisplay.setLaunchDisplayId(MacExternalDisplay.activityDisplayId(this));
             android.content.Context app = getApplicationContext();
-            Kernel.boot(app);
+            // Boot on its own thread so recreating the activity is not held behind GPU and
+            // guest-file startup; the new activity shows the boot status at once.
+            new Thread(() -> Kernel.boot(app), "restart guest").start();
             runOnUiThread(() -> {
                 if (!isFinishing() && !isDestroyed()) recreate();
             });

@@ -798,7 +798,54 @@ final class Kernel {
         shutdown();
         long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
         while (panelAnswers(c) && android.os.SystemClock.uptimeMillis() < deadline)
-            android.os.SystemClock.sleep(50);
+            android.os.SystemClock.sleep(20);
+    }
+
+    /** Restarts the current installed system (phone, iPad, Watch or Mac) without reopening Setup. */
+    static synchronized void restartSystem(Context c, Device expected) throws IOException {
+        if (Device.current(c) != expected || !expected.installed(c)
+                || DownloadService.running() || Installer.busy())
+            throw new IOException("The selected guest is unavailable");
+        restart(c);
+        if (panelAnswers(c)) throw new IOException("The guest is still running");
+    }
+
+    /**
+     * Re-runs the firmware preparation steps on the current system (all four devices): stops it,
+     * clears the version stamps of launchd pruning, shared-cache patches, soft PACGA and the
+     * IOKit registry, stages the APK's guest files and runs fwprep again. This applies the newest
+     * daemon list, code patches and registry while keeping apps and user data.
+     */
+    static synchronized void reparseSystem(Context c, Device expected)
+            throws IOException, InterruptedException {
+        if (Device.current(c) != expected || !expected.installed(c)
+                || DownloadService.running() || Installer.busy())
+            throw new IOException("The selected guest is unavailable");
+        File tool = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!tool.isFile()) throw new IOException("fwprep is unavailable");
+        restart(c);
+        if (panelAnswers(c)) throw new IOException("The guest is still running");
+        File root = new File(expected.home(c), "root");
+        File cache = new File(root, "System/Library/Caches/idroid");
+        for (String rel : new String[] {
+                "System/Library/xpc/.launchd.pruned",
+                "System/Library/xpc/.launchd.sha256",
+                "System/Library/Caches/idroid/cache-patches.version",
+                "System/Library/Caches/idroid/soft-pacga.version"}) {
+            File stamp = new File(root, rel);
+            if (stamp.exists() && !stamp.delete()) Log.w(TAG, "cannot clear " + stamp);
+        }
+        if (new File(cache, "DeviceTree").isFile()) {
+            File stamp = new File(cache, "registry.version");
+            if (stamp.exists() && !stamp.delete()) Log.w(TAG, "cannot clear " + stamp);
+        }
+        android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        boolean camera = expected != Device.PHONE || prefs.getBoolean(CameraLink.ENABLED, true);
+        boolean sileo = expected == Device.PHONE
+                && prefs.getBoolean(SileoBootstrap.ENABLED + expected.model, false)
+                && SileoBootstrap.isInstalled(root);
+        GuestFiles.install(c, root, camera, sileo);
+        if (expected.ios()) Locales.apply(c, root);
     }
 
     /** Edit Setup Assistant's preferences with the guest stopped. */

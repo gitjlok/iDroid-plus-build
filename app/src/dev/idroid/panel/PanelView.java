@@ -753,9 +753,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         syncRotation();
     }
 
-    /** The cutout the preferences choose (CUTOUT_*); the older Dynamic Island switch when the style is unset. */
+    /** The cutout the preferences choose (CUTOUT_*); Dynamic Island is the default for new installs. */
     static int cutoutStyle(SharedPreferences prefs) {
         String style = prefs.getString(NOTCH_STYLE, null);
+        if (style == null) return CUTOUT_ISLAND;
         return "island".equals(style) ? CUTOUT_ISLAND : "notch".equals(style) ? CUTOUT_NOTCH : CUTOUT_OFF;
     }
 
