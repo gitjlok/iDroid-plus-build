@@ -46,7 +46,8 @@ iDroid+ 在 Android 手机上以普通应用的方式原生运行未修改的 iO
 
 ## 版本与更新说明
 
-- 当前版本：**iDroid+ 0.10**。
+- 当前版本：**iDroid+ 0.10.1**（基于上游 iDroid 0.10 的维护更新）。
+- 最新 APK 下载：[iDroid-plus-0.10.1.apk](https://github.com/hmascs/iDroid-plus/releases/download/v0.10.1/iDroid-plus-0.10.1.apk)（SHA-256 校验文件见同一 Release）。
 - 由于作者投入时间有限，本仓库**同步上游更新不及时属于正常现象**，请不要将其视为上游最新版本的实时镜像。
 - 欢迎在时间允许的情况下持续跟进上游更新，并根据需要自行合并上游改动。
 
