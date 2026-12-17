@@ -31,15 +31,19 @@
 - [x] 继续优化 Apple ID 支持：将 iMessage/FaceTime 账户与通信服务（`imagent`、`communicationtrustd`、`transparencyd`、`StatusKitAgent`、`sociallayerd`、`cmfsyncagent`）与 `devicecheckd` 移入 `accountServiceLabels` 按需启动，基带/电话/紧急服务保持禁用，裁剪版本提升到 `p1-2-v31`
 - [x] 在“设置 → 设备 → 序列号”说明中加入登录 Apple ID/iCloud 前生成随机序列号的提示
 - [x] 检查启动阶段 `BundleAssets`、固件准备与解压路径的 I/O 与校验开销：`BundleAssets` 印章快速跳过改为按字节校验摘要与解析条目，消除整份字符串复制与转码；`GuestFiles` 帧缓冲偏好检查改为流式查找键，不再整文件读入内存
+- [x] 蓝牙支持第一阶段：iOS 模式新增物理/蓝牙 HID 键盘事件转发到内核 HID 键盘服务，过滤虚拟键盘、对话框与游戏手柄事件；文档补充蓝牙能力与限制说明
 
 ## 进行中
 
 - [ ] Apple ID 与配套服务的真机验证（需连接真机确认登录、iMessage/FaceTime 流程；FairPlay/加密 IPA 仍受限）
+- [ ] 蓝牙支持后续：iOS 原生蓝牙控制器/HCI 模拟、蓝牙鼠标与游戏手柄转发（当前仅完成蓝牙键盘 HID 转发，蓝牙音频经 Android 路由）
 
 ## 待办
 
 - [ ] 在真机验证通过后，继续评估基带/短信验证码替代方案与更多 Apple 配套服务的按需启用
 - [ ] 检查 `SileoBootstrap` 每次启动刷新托管运行时（`refreshManagedRuntime`）的重复权限设置与包装脚本写入
+- [ ] 评估蓝牙鼠标/触控板与游戏手柄的 HID 转发协议及 iOS 指针输入兼容性
+- [ ] 评估虚拟蓝牙 HCI 控制器与 Apple 蓝牙传输服务模拟的可行性（工作量与稳定性风险较高，需真机验证）
 
 ## 每轮固定验证项
 
@@ -57,3 +61,4 @@
 - 2026-12-18：完成 GPU 每帧分配优化（Surface Block 栈数组、GPU 宿主 present 表改复用向量）与 Apple ID/配套服务实验性恢复（iCloud 备份、媒体云、iCloud 邮件按需启动，裁剪版本 `p1-2-v30`）。验证：Java 全量编译通过，`display.c` NDK 编译通过，`kernel-check` 与 `android` 两套 ikernel 构建通过，`gpu-host.cpp` 使用 NDK 与补丁头文件语法检查通过，Python 主机测试 43 项通过，`PanelOutboxTest` 通过，翻译测试 7 项通过；本地 `scripts/test-host.sh build` 通过，CI 的 `fwprep` 与 `build-host` 通过。
 - 2026-12-18：继续优化 Apple ID 支持（iMessage/FaceTime 通信账户服务与 `devicecheckd` 按需启动，裁剪版本 `p1-2-v31`；序列号设置增加登录前随机化提示），已构建并发布 `v0.10.1` APK（包名 `com.antutu.ABenchMark`，签名与原版一致，versionName 0.10.1，versionCode 981，大小约 29.2 MiB，SHA-256 `0adaf7b0967cdfc2b558dc6cfa695c543fdad6774c4cb65390a023c6ab40f477`）。验证：Java 全量编译通过，`tools/fwprep` 完整 Go 测试通过，翻译检查与翻译测试 7 项通过，APK 签名校验通过（v2/v3），Release 资产下载地址可访问。
 - 2026-12-18：优化 `BundleAssets` 启动印章快速跳过校验（字节级摘要验证与条目解析）与 `GuestFiles` 帧缓冲偏好流式查找。验证：`BundleAssetsTest` 通过，Java 全量编译通过，Python 主机测试 43 项通过，翻译测试 7 项通过，两套 ikernel 无需重建，`display.c` NDK 编译通过。
+- 2026-12-18：新增 iOS 模式物理/蓝牙 HID 键盘事件转发（`MainActivity.forwardIosKeyboard`），并记录蓝牙现状与限制（`bluetoothd`/`bluetoothuserd` 保持禁用，尚无 HCI 控制器模拟；蓝牙音频经 Android 路由）。验证：Java 全量编译通过，主机测试与 Python 测试通过。

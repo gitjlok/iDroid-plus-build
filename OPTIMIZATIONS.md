@@ -54,6 +54,12 @@
 - 在 vivo/iQOO 骁龙 8 Elite 机型上，若屏幕存在更高刷新率模式，会优先选择 80–120 Hz 范围内的高刷模式；同时启用低延迟触控处理。
 - 保留固定刷新模式下关闭触控帧率加速与帧率节能平衡的窗口设置，减少帧率波动。
 
+### 蓝牙与外部输入（实验性）
+
+- 上游默认禁用 `bluetoothd` 与 `bluetoothuserd`，且没有模拟 Apple 蓝牙控制器、HCI 传输与固件下载协议；在缺少蓝牙芯片的虚拟环境中直接启用 `bluetoothd` 会反复启动失败并拖慢系统（`kernel/bsd_sysctl.cpp` 的 `kern.hv_vmm_present` 特判即用于让它保持空闲），因此本轮不启用 iOS 原生蓝牙守护进程。
+- 新增 iOS 模式下的物理键盘与蓝牙 HID 键盘事件转发：Android 收到来自实体/蓝牙键盘的按键后，经 `MacKeyMap` 转换为 USB HID 键盘用法页（0x07），通过 `PanelLink` 发送到内核的 HID 键盘服务，使连接到 Android 的蓝牙键盘可以在 iOS 文本输入中使用；虚拟键盘、对话框获得焦点、游戏手柄与非键盘来源事件会被过滤，修饰键重复按下不会重复发送。
+- 蓝牙耳机/音箱可通过 Android 的媒体音频路由播放 iDroid 的声音（`AudioLink` 使用 `AudioTrack` 的 `USAGE_MEDIA`），但 iOS 内没有蓝牙配对/AirPods 高级功能；蓝牙鼠标、触控板、游戏手柄与 iOS 原生 BLE 应用（CoreBluetooth）尚未桥接。
+
 ### GPU
 
 - Turnip 驱动默认开启 Mesa 着色器磁盘缓存（`MESA_SHADER_CACHE_DISABLE=false`），减少重复编译带来的卡顿与耗电。

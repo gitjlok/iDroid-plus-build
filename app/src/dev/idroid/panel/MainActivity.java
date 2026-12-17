@@ -8,6 +8,7 @@ import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.InputDevice;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
@@ -567,7 +568,7 @@ public final class MainActivity extends Activity {
             case KeyEvent.KEYCODE_MEDIA_NEXT: usage = PanelLink.USAGE_NEXT; break;
             case KeyEvent.KEYCODE_MEDIA_PREVIOUS: usage = PanelLink.USAGE_PREVIOUS; break;
             case KeyEvent.KEYCODE_VOLUME_MUTE: usage = PanelLink.USAGE_MUTE; break;
-            default: return super.dispatchKeyEvent(e);
+            default: return forwardIosKeyboard(e) || super.dispatchKeyEvent(e);
         }
         // A watch has no volume keys: this device's turn its Digital Crown, one way each, and
         // go on turning it while held (the crown is pressed, and the side button, on the case).
@@ -578,6 +579,28 @@ public final class MainActivity extends Activity {
         }
         if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
             link.key(usage, e.getAction() == KeyEvent.ACTION_DOWN);
+        return true;
+    }
+
+    /**
+     * Forwards a physical or Bluetooth HID keyboard's key events to iOS's keyboard service
+     * (USB HID usage page 0x07), as MacControls does on macOS. Android's virtual keyboard,
+     * dialogs, game controllers and non-keyboard sources stay with Android.
+     */
+    private boolean forwardIosKeyboard(KeyEvent e) {
+        if (mac || watch || link == null || panel == null || !hasWindowFocus() || !panel.showsIos()) return false;
+        View focused = getCurrentFocus();
+        if (focused != null && focused != panel) return false;
+        if (e.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD) return false;
+        if ((e.getSource() & InputDevice.SOURCE_KEYBOARD) == 0) return false;
+        int action = e.getAction();
+        if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return false;
+        boolean down = action == KeyEvent.ACTION_DOWN;
+        int usage = MacKeyMap.androidKeyCodeToHid(e.getKeyCode());
+        if (usage == 0) usage = MacKeyMap.scanCodeToHid(e.getScanCode());
+        if (usage == 0) return false;
+        if (down && e.getRepeatCount() > 0 && MacKeyMap.isModifier(usage)) return true;
+        link.hidKey(PanelLink.PAGE_KEYBOARD, usage, down);
         return true;
     }
 
