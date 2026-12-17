@@ -6,8 +6,8 @@
 
 ## 版本与适配说明
 
-- 当前发布版本为 **iDroid+ 0.10.2**（基于上游 iDroid 0.10 的维护更新，新增系统原生灵动岛），代码已同步上游 v0.10 及之后的 `main` 分支更新。
-- 已使用与原版一致的签名和包名构建并发布 `v0.10.2` APK：`iDroid-plus-0.10.2.apk`（versionCode 989，SHA-256：`bc1f18647d7b09e08180ee2709c5b87cbe01ca6772bad69e0fa147d0e95bcf37`）；早期 `v0.10.1` 为 `iDroid-plus-0.10.1.apk`（SHA-256：`0adaf7b0967cdfc2b558dc6cfa695c543fdad6774c4cb65390a023c6ab40f477`）。
+- 当前发布版本为 **iDroid+ 0.10.3**（基于上游 iDroid 0.10 的维护更新，重点降低 iOS/iPadOS 突然卡顿），代码已同步上游 v0.10 及之后的 `main` 分支更新。
+- 已使用与原版一致的签名和包名构建并发布 `v0.10.3` APK：`iDroid-plus-0.10.3.apk`（versionCode 990，SHA-256：`265c34bdb93025a7cadd6e2034408c3c69c68a528cfaf14c41a76f197b53c1f1`）；此前 `v0.10.2` 为 `iDroid-plus-0.10.2.apk`（versionCode 989，新增系统原生灵动岛，SHA-256：`bc1f18647d7b09e08180ee2709c5b87cbe01ca6772bad69e0fa147d0e95bcf37`）；早期 `v0.10.1` 为 `iDroid-plus-0.10.1.apk`（SHA-256：`0adaf7b0967cdfc2b558dc6cfa695c543fdad6774c4cb65390a023c6ab40f477`）。
 - 本项目保留了 Android 应用包名 `com.antutu.ABenchMark`，以便在相同签名密钥下覆盖安装旧版本。
 - 针对国产手机环境调整包名，是为了匹配国产系统在性能调度、兼容性判断与资源分配方面的策略，从而尽量激发手机的最大性能。
 - 本项目是上游的优化和轻量修改版本，更适用于中国境内手机；其他机型也可运行，但可能仍需按实际环境微调。

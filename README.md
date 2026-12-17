@@ -58,8 +58,9 @@ iDroid+ 在 Android 手机上以普通应用的方式原生运行未修改的 iO
 
 ## 版本与更新说明
 
-- 当前版本：**iDroid+ 0.10.2**（基于上游 iDroid 0.10 的维护更新，**新增系统原生灵动岛**）。
-- 最新 APK 下载：[iDroid-plus-0.10.2.apk](https://github.com/hmascs/iDroid-plus/releases/download/v0.10.2/iDroid-plus-0.10.2.apk)（SHA-256 校验文件见同一 Release）。
+- 当前版本：**iDroid+ 0.10.3**（基于上游 iDroid 0.10 的维护更新，重点降低 iOS/iPadOS 突然卡顿）。
+- 最新 APK 下载：[iDroid-plus-0.10.3.apk](https://github.com/hmascs/iDroid-plus/releases/download/v0.10.3/iDroid-plus-0.10.3.apk)（SHA-256 校验文件见同一 Release）。
+- 0.10.3 更新亮点：持续优化流畅度、降低突然卡顿——内核 IPC 活跃端口位图消除通知溢出全端口表扫描；面板链路改用单调时钟等待；GPU 宿主控制环回复与帧提示缓冲复用；更多后台同步与分析服务降为低优先级按需运行；视频时间戳、电量广播、环回 socket 等高频路径消除临时分配。
 - 0.10.2 更新亮点：新增由 iOS 原生渲染与交互的灵动岛，不再叠加 Android 面板仿灵动岛外观；移除“顶部遮挡”设置；优化 Sileo 托管运行时启动刷新；修复重新连接后系统重启事件接收。
 - 由于作者投入时间有限，本仓库**同步上游更新不及时属于正常现象**，请不要将其视为上游最新版本的实时镜像。
 - 欢迎在时间允许的情况下持续跟进上游更新，并根据需要自行合并上游改动。
