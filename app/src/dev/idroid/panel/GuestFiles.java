@@ -55,6 +55,7 @@ final class GuestFiles {
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);
+        if (device == Device.PHONE) dynamicIsland(c, root);
         if (enableCamera) camera(c, root);
         File downloads = SileoDownload.dir(root.getParentFile());
         try {
@@ -164,6 +165,29 @@ final class GuestFiles {
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep registry failed (files/fwprep-registry.log)");
         } catch (IOException e) {
             Log.w(TAG, "cannot make the registry again", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Lets iOS draw its own Dynamic Island instead of the panel painting a cutout: `fwprep
+     * island` sets MobileGestalt's Dynamic Island capability and iPhone 14 Pro layout keys in
+     * the guest's cache. A fresh Data volume has no cache yet; the guest makes it at first
+     * boot, and the next boot's pass patches it.
+     */
+    private static void dynamicIsland(Context c, File root) {
+        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!fwprep.exists()) return;
+        try {
+            Process p = new ProcessBuilder(fwprep.getPath(), "island", "-root", root.getPath())
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(root.getParentFile(), "fwprep-island.log"))
+                    .start();
+            if (!BootWait.exited(p, 30)) p.destroy();
+            else if (p.exitValue() != 0) Log.w(TAG, "fwprep island failed (files/fwprep-island.log)");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot enable the native Dynamic Island", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
