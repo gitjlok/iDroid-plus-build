@@ -169,10 +169,14 @@ final class PanelLink {
                 float pressure, float tiltRad, float azimuthRad) {
         // Pack STYLUS_ATTR + STYLUS into one input payload so PanelOutbox emits TIME, pose,
         // and report contiguously in wire order without splitting across batches or threads.
-        ByteBuffer b = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN)
-                .putInt(STYLUS_ATTR).putFloat(pressure).putFloat(tiltRad).putFloat(azimuthRad).putInt(flags)
-                .putInt(STYLUS).putInt(phase).putInt(flags).putFloat(x).putFloat(y);
-        sendInput(true, nanos, b);
+        synchronized (queueLock) {
+            if (!running || socket == null) return;
+            packetScratch.clear();
+            packetScratch.putInt(STYLUS_ATTR).putFloat(pressure).putFloat(tiltRad).putFloat(azimuthRad)
+                    .putInt(flags).putInt(STYLUS).putInt(phase).putInt(flags).putFloat(x).putFloat(y);
+            outbox.enqueueInput(true, nanos, packetScratchBytes, packetScratch.position());
+            queueLock.notify();
+        }
     }
 
     /** Syncs iOS's device orientation sensor with Android's display rotation (0..3). */
@@ -191,11 +195,17 @@ final class PanelLink {
     }
     /** Pointer movement (relative pixels, or normalized 0..1 with POINTER_ABSOLUTE) and button mask. */
     void pointer(long nanos, int buttons, int flags, float x, float y) {
-        sendInput(true, nanos, packet(POINTER).putInt(buttons).putInt(flags).putFloat(x).putFloat(y));
+        synchronized (queueLock) {
+            if (!running || socket == null) return;
+            packetScratch.clear();
+            packetScratch.putInt(POINTER).putInt(buttons).putInt(flags).putFloat(x).putFloat(y);
+            outbox.enqueueInput(true, nanos, packetScratchBytes, packetScratch.position());
+            queueLock.notify();
+        }
     }
 
-    private final ByteBuffer sensorScratch = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN);
-    private final byte[] sensorScratchBytes = sensorScratch.array();
+    private final ByteBuffer packetScratch = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN);
+    private final byte[] packetScratchBytes = packetScratch.array();
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
     void sensor(long nanos, int sensor, float x, float y, float z) {
@@ -204,12 +214,12 @@ final class PanelLink {
         // queueLock also guards the reusable staging buffer.
         synchronized (queueLock) {
             if (!running || socket == null) return;
-            sensorScratch.clear();
-            sensorScratch.putInt(SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z);
-            int length = sensorScratch.position();
+            packetScratch.clear();
+            packetScratch.putInt(SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z);
+            int length = packetScratch.position();
             if (sensor == MotionSensors.ORIENTATION) {
-                outbox.enqueueInput(true, nanos, sensorScratchBytes, length);
-            } else if (!outbox.enqueueSensor(nanos, sensorScratchBytes, length)) {
+                outbox.enqueueInput(true, nanos, packetScratchBytes, length);
+            } else if (!outbox.enqueueSensor(nanos, packetScratchBytes, length)) {
                 return;
             }
             queueLock.notify();
@@ -220,11 +230,11 @@ final class PanelLink {
     void deviceMotion(long nanos, float[] m) {
         synchronized (queueLock) {
             if (!running || socket == null) return;
-            sensorScratch.clear();
-            sensorScratch.putInt(DEVICE_MOTION);
-            for (float v : m) sensorScratch.putFloat(v);
-            sensorScratch.putInt(0);
-            if (outbox.enqueueSensor(nanos, sensorScratchBytes, sensorScratch.position()))
+            packetScratch.clear();
+            packetScratch.putInt(DEVICE_MOTION);
+            for (float v : m) packetScratch.putFloat(v);
+            packetScratch.putInt(0);
+            if (outbox.enqueueSensor(nanos, packetScratchBytes, packetScratch.position()))
                 queueLock.notify();
         }
     }
@@ -268,7 +278,13 @@ final class PanelLink {
     }
 
     void wheel(float dy, float dx) {
-        send(packet(WHEEL).putFloat(dy).putFloat(dx).putInt(0).putInt(0));
+        synchronized (queueLock) {
+            if (!running || socket == null) return;
+            packetScratch.clear();
+            packetScratch.putInt(WHEEL).putFloat(dy).putFloat(dx).putInt(0).putInt(0);
+            outbox.enqueueInput(false, 0, packetScratchBytes, packetScratch.position());
+            queueLock.notify();
+        }
     }
 
     private static ByteBuffer packet(int magic) {
@@ -314,6 +330,10 @@ final class PanelLink {
     }
 
     private void readLoop() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
+        } catch (SecurityException | IllegalArgumentException ignored) {
+        }
         ByteBuffer cursorPixels = null;
         byte[] header = new byte[16];
         int attempt = 0;

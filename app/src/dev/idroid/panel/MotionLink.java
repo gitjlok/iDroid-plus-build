@@ -33,6 +33,8 @@ final class MotionLink implements SensorEventListener {
     private float headingError;
     private final float[] quaternion = new float[4], portrait = new float[4];
     private final float[] matrix = new float[9], angles = new float[3];
+    // Reused under `this` by the single reader thread; its bytes are written out before the next sample.
+    private final ByteBuffer packet = ByteBuffer.allocate(152).order(ByteOrder.LITTLE_ENDIAN);
     private boolean magnetic;
     private Handler worker;
     private static MotionLink instance;
@@ -136,7 +138,8 @@ final class MotionLink implements SensorEventListener {
         }
         // Bit 6 reports the north reference even while the first sample is pending.
         if (magnetic) mask |= 1 << 6;
-        ByteBuffer data = ByteBuffer.allocate(152).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer data = packet;
+        data.clear();
         data.putInt(mask).putInt(accuracy).putLong(now);
         for (long time : times) data.putLong(time);
         // Remap the entire snapshot together, including samples cached before a fold.
