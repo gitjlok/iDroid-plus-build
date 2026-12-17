@@ -75,10 +75,11 @@
 
 ### Apple ID 与苹果配套服务（实验性）
 
-- 上游已让 iOS / iPadOS 的 Apple 账户与 iCloud 核心服务按需启动（`cloudd`、`apsd`、`appleaccountd`、`appleidsetupd`、`akd`、`cdpd`、`identityservicesd`、`syncdefaultsd`、查找网络等），本轮继续把 `backupd`（iCloud 备份）、`itunescloudd`（iCloud 媒体库/媒体云）与 `icloudmailagent`（iCloud 邮件）从永久禁用列表移入 `accountServiceLabels`，在 iOS / iPadOS 上仅按需启动，watchOS 仍保持原有禁用策略。
-- 启动项裁剪版本提升到 `p1-2-v30`：已经准备过固件的旧设备在再次执行 `fwprep data` 或 `fwprep job` 后会自动恢复这三个服务，无需重新下载固件；`launchd` 相关测试已同步覆盖。
-- 已知限制：项目没有蜂窝基带与短信收发能力，Apple ID 双重认证请使用已信任的 Apple 设备确认；没有安全隔区与 FairPlay，`fairplayd`、`lskdd` 仍保持禁用，App Store 下载的加密 IPA 仍不能安装或运行；iMessage、FaceTime 等依赖 `imagent`、短信与基带的通信服务仍保持禁用，尚待真机验证。
-- 登录 Apple ID / iCloud 前，建议先在“设置 → 设备 → 序列号”生成随机序列号并重启，避免多台设备共用默认序列号造成设备标识冲突。以上属于实验性尝试，实际登录结果取决于账号风控、双重认证方式与设备环境，请在遵守 Apple 服务条款的前提下使用自己的账号。
+- 上游已让 iOS / iPadOS 的 Apple 账户与 iCloud 核心服务按需启动（`cloudd`、`apsd`、`appleaccountd`、`appleidsetupd`、`akd`、`cdpd`、`identityservicesd`、`syncdefaultsd`、查找网络等）；继续把 `backupd`（iCloud 备份）、`itunescloudd`（iCloud 媒体库/媒体云）与 `icloudmailagent`（iCloud 邮件）移入 `accountServiceLabels`，在 iOS / iPadOS 上仅按需启动，watchOS 仍保持原有禁用策略。
+- 进一步把 iMessage / FaceTime 账户与通信服务（`imagent`、`communicationtrustd`、`transparencyd`、`StatusKitAgent`、`sociallayerd`、`cmfsyncagent`）与 `devicecheckd` 移入 `accountServiceLabels` 按需启动；基带、电话与紧急服务（`CommCenter`、`callservicesd`、`sosd` 等）继续保持禁用。
+- 启动项裁剪版本提升到 `p1-2-v31`：已经准备过固件的旧设备在再次执行 `fwprep data` 或 `fwprep job` 后会自动恢复这些服务，无需重新下载固件；`launchd` 相关测试已同步覆盖。
+- “设置 → 设备 → 序列号”的说明新增登录前提示：登录 Apple ID 或 iCloud 前建议生成随机序列号并重启，避免多台设备共用默认序列号造成设备标识冲突。
+- 已知限制：项目没有蜂窝基带与短信收发能力，Apple ID 双重认证请使用已信任的 Apple 设备确认；没有安全隔区与 FairPlay，`fairplayd`、`lskdd` 仍保持禁用，App Store 下载的加密 IPA 仍不能安装或运行；iMessage、FaceTime 虽已按需启用相关账户与通信服务，但没有基带、短信与真机验证，实际可用性待确认。以上属于实验性尝试，实际登录结果取决于账号风控、双重认证方式与设备环境，请在遵守 Apple 服务条款的前提下使用自己的账号。
 
 ### 项目链接与更新
 

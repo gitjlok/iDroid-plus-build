@@ -18,7 +18,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v30\n"
+const launchdPruneVersion = "p1-2-v31\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -160,6 +160,8 @@ var launchdDisabledLabels = []string{
 	"com.apple.milod",
 
 	// Cellular / Telephony / FaceTime / iMessage / Voicemail.
+	// iMessage/FaceTime 的账户与通信服务放在 accountServiceLabels 中按需启动；
+	// 基带、电话与紧急服务仍保持禁用。
 	"com.apple.CommCenter",
 	"com.apple.CommCenterMobileHelper",
 	"com.apple.telephonyutilities.callservicesd",
@@ -167,18 +169,11 @@ var launchdDisabledLabels = []string{
 	"com.apple.voicemail.vmd",
 	"com.apple.safetyalertsd",
 	"com.apple.sosd",
-	"com.apple.imagent",
-	"com.apple.communicationtrustd",
-	"com.apple.transparencyd",
-	"com.apple.StatusKitAgent",
-	"com.apple.sociallayerd",
-	"com.apple.cmfsyncagent",
 
 	// iCloud / Push / Apple ID / Store / TV / GameCenter / Wallet / Finance.
-	// iCloud 备份、媒体云与 iCloud 邮件放在 accountServiceLabels 中按需启动。
+	// iCloud 备份、媒体云、iCloud 邮件与 DeviceCheck 放在 accountServiceLabels 中按需启动。
 	"com.apple.ind",
 	"com.apple.ndoagent",
-	"com.apple.devicecheckd",
 	"com.apple.amsengagementd",
 	"com.apple.watchlistd",
 	"com.apple.sportsd",
@@ -267,6 +262,14 @@ var accountServiceLabels = []string{
 	"com.apple.backupd",
 	"com.apple.itunescloudd",
 	"com.apple.icloudmailagent",
+	// iMessage / FaceTime 账户与通信服务，以及设备校验；没有基带，需真机验证。
+	"com.apple.imagent",
+	"com.apple.communicationtrustd",
+	"com.apple.transparencyd",
+	"com.apple.StatusKitAgent",
+	"com.apple.sociallayerd",
+	"com.apple.cmfsyncagent",
+	"com.apple.devicecheckd",
 }
 
 // Daemons an earlier prune disabled that apps turned out to need: disableDaemons takes them

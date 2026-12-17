@@ -258,7 +258,7 @@
     <string name="settings_watch_charger_off">戴在手上，使用电池</string>
     <string name="settings_serial">序列号</string>
     <string name="settings_serial_default">%1$s（默认）</string>
-    <string name="settings_serial_detail">向 %1$s（设置 › 通用 › 关于本机）报告的序列号。仅支持英文字母和数字；留空则恢复默认（%2$s）。重启 %1$s 后生效。</string>
+    <string name="settings_serial_detail">向 %1$s（设置 › 通用 › 关于本机）报告的序列号。仅支持英文字母和数字；留空则恢复默认（%2$s）。重启 %1$s 后生效。登录 Apple ID 或 iCloud 前建议生成随机序列号并重启，避免多台设备共用默认序列号。</string>
     <string name="settings_serial_random">随机生成</string>
     <string name="settings_serial_invalid">请输入 1–32 位英文字母或数字。</string>
     <string name="settings_serial_saved">序列号已保存，重启 %1$s 后生效。</string>
