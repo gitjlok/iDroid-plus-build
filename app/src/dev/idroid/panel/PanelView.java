@@ -249,6 +249,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private int cursorX, cursorY, cursorW, cursorH, cursorPanelW, cursorPanelH;  // guarded by lock
     private boolean cursorVisible;  // guarded by lock
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final android.text.TextPaint detailPaint = new android.text.TextPaint();
+    private String detailCacheText;
+    private int detailCacheWidth = -1, detailCacheLines;
+    private float detailCacheSize = -1f;
+    private android.text.StaticLayout detailCacheLayout;
     /**
      * Cosmetic only: on a phone, a cutout is a persistent overlay (CutoutView) above the panel, not
      * part of its frame drawing, so it stays whatever the guest or the GPU layer draws. Island: a
@@ -296,6 +301,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private float stylusX, stylusY;
     private boolean mouseHasLast;
     private float mouseLastX, mouseLastY;
+    private final float[] mousePoint = new float[2];
     private int mouseButtons;
     private boolean mouseSplashPress;  // a press the splash took: none of it goes to the desktop
     private volatile boolean naturalScroll;
@@ -1442,14 +1448,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         textPaint.setTextSize(screen.width() * 0.03f);
         float room = screen.width() * 0.92f;
         String said = statusDetail;  // one read: a boot's word can land meanwhile
-        android.text.TextPaint line = new android.text.TextPaint(textPaint);
-        line.setTextAlign(Paint.Align.LEFT);
-        android.text.StaticLayout detail = android.text.StaticLayout.Builder
-                .obtain(said, 0, said.length(), line, (int) room)
-                .setAlignment(android.text.Layout.Alignment.ALIGN_CENTER)
-                .setMaxLines(3)
-                .setEllipsize(android.text.TextUtils.TruncateAt.END)
-                .build();
+        android.text.StaticLayout detail = detailLayout(said, room, 3);
         c.save();
         c.translate(screen.centerX() - room / 2, screen.centerY());
         detail.draw(c);
@@ -1550,6 +1549,27 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return splashFade == 0 ? 0 : Math.min(1, (float) (now - splashFade) / SPLASH_FADE_MS);
     }
 
+    /** Reuses the detail layout across splash frames until the text, width or line count changes. */
+    private android.text.StaticLayout detailLayout(String said, float room, int maxLines) {
+        int width = Math.max(1, (int) room);
+        detailPaint.set(textPaint);
+        detailPaint.setTextAlign(Paint.Align.LEFT);
+        if (detailCacheLayout == null || !said.equals(detailCacheText) || detailCacheWidth != width
+                || detailCacheLines != maxLines || detailCacheSize != textPaint.getTextSize()) {
+            detailCacheText = said;
+            detailCacheWidth = width;
+            detailCacheLines = maxLines;
+            detailCacheSize = textPaint.getTextSize();
+            detailCacheLayout = android.text.StaticLayout.Builder
+                    .obtain(said, 0, said.length(), detailPaint, width)
+                    .setAlignment(android.text.Layout.Alignment.ALIGN_CENTER)
+                    .setMaxLines(maxLines)
+                    .setEllipsize(android.text.TextUtils.TruncateAt.END)
+                    .build();
+        }
+        return detailCacheLayout;
+    }
+
     /** The animation `t` seconds in, over the panel; under it, once its story is told, the status. */
     private void drawSplash(Canvas c, float t, float opacity) {
         int saved = opacity < 1 ? c.saveLayerAlpha(screen, (int) (255 * opacity)) : c.save();
@@ -1570,16 +1590,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             // lines, the second cut short, rather than one that loses both ends.
             float room = screen.width() * 0.92f;
             String said = statusDetail;  // one read: a boot's word can land meanwhile
-            android.text.TextPaint line = new android.text.TextPaint(textPaint);
-            line.setTextAlign(Paint.Align.LEFT);
-            android.text.StaticLayout detail = android.text.StaticLayout.Builder
-                    .obtain(said, 0, said.length(), line, (int) room)
-                    .setAlignment(android.text.Layout.Alignment.ALIGN_CENTER)
-                    .setMaxLines(2)
-                    .setEllipsize(android.text.TextUtils.TruncateAt.END)
-                    .build();
+            android.text.StaticLayout detail = detailLayout(said, room, 2);
             c.save();
-            c.translate(screen.centerX() - room / 2, y + scale * 0.07f - line.getTextSize());
+            c.translate(screen.centerX() - room / 2, y + scale * 0.07f - detailPaint.getTextSize());
             detail.draw(c);
             c.restore();
         }
@@ -2283,7 +2296,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         float x = e.getX(), y = e.getY();
         int buttons = mouseButtonMask(e);
-        float[] pt = new float[2];
+        float[] pt = mousePoint;
         synchronized (lock) {
             if (!ExternalTrackpad.normalizeMouse(x, y, viewW, viewH,
                     externalHolder != null, fromExternal,

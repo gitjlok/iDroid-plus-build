@@ -245,15 +245,19 @@ final class PanelLink {
 
     /** Sends a HID key press/release on any usage page (0x07 keyboard, 0x0C consumer). */
     void hidKey(int page, int usage, boolean down) {
-        send(packet(KEY).putInt(page).putInt(usage).putInt(down ? 1 : 0).putInt(0));
+        sendFields(KEY, page, usage, down ? 1 : 0, 0);
     }
 
     // One outbox entry: a reconnect or batch boundary must not split the two key records.
     void keyPair(int page, int first, boolean firstDown, int second, boolean secondDown) {
-        ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
-        pair.putInt(KEY).putInt(page).putInt(first).putInt(firstDown ? 1 : 0).putInt(0);
-        pair.putInt(KEY).putInt(page).putInt(second).putInt(secondDown ? 1 : 0).putInt(0);
-        send(pair);
+        synchronized (queueLock) {
+            if (!running || socket == null) return;
+            packetScratch.clear();
+            packetScratch.putInt(KEY).putInt(page).putInt(first).putInt(firstDown ? 1 : 0).putInt(0);
+            packetScratch.putInt(KEY).putInt(page).putInt(second).putInt(secondDown ? 1 : 0).putInt(0);
+            outbox.enqueueInput(false, 0, packetScratchBytes, packetScratch.position());
+            queueLock.notify();
+        }
     }
 
     void tapReturn() {
@@ -269,7 +273,7 @@ final class PanelLink {
     }
 
     private void sendRinger() {  // the telephony page's Ringer key, down at ring
-        send(packet(KEY).putInt(0x0B).putInt(0x2E).putInt(ringer ? 1 : 0).putInt(0));
+        sendFields(KEY, 0x0B, 0x2E, ringer ? 1 : 0, 0);
     }
 
     /** A wheel's turn (a watch's Digital Crown), in a scroll event's units. */
@@ -287,18 +291,13 @@ final class PanelLink {
         }
     }
 
-    private static ByteBuffer packet(int magic) {
-        return ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN).putInt(magic);
-    }
-
-    private void send(ByteBuffer packet) {
-        sendInput(false, 0, packet);
-    }
-
-    private void sendInput(boolean hasTime, long nanos, ByteBuffer packet) {
+    /** Packs a fixed five-int control packet into the shared scratch buffer and queues it. */
+    private void sendFields(int magic, int a, int b, int c, int d) {
         synchronized (queueLock) {
             if (!running || socket == null) return;
-            outbox.enqueueInput(hasTime, nanos, packet.array());
+            packetScratch.clear();
+            packetScratch.putInt(magic).putInt(a).putInt(b).putInt(c).putInt(d);
+            outbox.enqueueInput(false, 0, packetScratchBytes, packetScratch.position());
             queueLock.notify();
         }
     }
@@ -351,8 +350,8 @@ final class PanelLink {
                     }
                 }
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
-                if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
-                send(packet(CURSOR_OPT_IN).putInt(1).putInt(0).putInt(0).putInt(0));
+                if (DisplayLink.LOADED) sendFields(NO_PICTURES, 1, 0, 0, 0);
+                sendFields(CURSOR_OPT_IN, 1, 0, 0, 0);
                 sendRinger();
                 sensors.seedHostOrientation();
                 listener.onConnection(this, true);
