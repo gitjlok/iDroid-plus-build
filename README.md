@@ -1,8 +1,13 @@
 <p align="center">
-  <img src="assets/idroid-logo.svg" alt="iDroid" width="96" height="96">
+  <img src="assets/idroid-logo.svg" alt="iDroid+" width="96" height="96">
 </p>
 
-<h1 align="center">iDroid</h1>
+<h1 align="center">iDroid+ 0.10</h1>
+
+<p align="center">
+  An optimized fork of <a href="https://github.com/tiann/iDroid">tiann/iDroid</a>, synced with upstream v0.10.<br>
+  See <a href="OPTIMIZATIONS.md">OPTIMIZATIONS.md</a> for this build's changes.
+</p>
 
 <p align="center">
   Run unmodified iOS natively on Android, inside an ordinary app.<br>

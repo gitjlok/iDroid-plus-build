@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
-import java.io.ByteArrayOutputStream;
+import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -16,11 +16,14 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.EnumSet;
 import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.jar.Attributes;
+import java.util.jar.Manifest;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -99,6 +102,11 @@ final class BundleAssets {
         List<String> manifest = stampFile != null ? new ArrayList<>() : null;
         boolean canStamp = stampFile != null;
         try (ZipFile apk = new ZipFile(archive)) {
+            // A signed APK's manifest lists each entry's SHA-256: comparing the installed file's
+            // digest avoids decompressing the archive copy on an upgrade or first boot.
+            Manifest index = packageManifest(apk);
+            MessageDigest sha256 = index != null ? sha256() : null;
+            byte[] buffer = new byte[65536];
             for (Enumeration<? extends ZipEntry> all = apk.entries(); all.hasMoreElements(); ) {
                 ZipEntry e = all.nextElement();
                 if (e.isDirectory() || !e.getName().startsWith(prefix)) continue;
@@ -113,32 +121,9 @@ final class BundleAssets {
                 if (!parent.mkdirs() && !parent.isDirectory())
                     throw new IOException("cannot create bundle directory: " + parent);
                 ensureDirModes(parent, to, verifiedDirs, chmod);
-                byte[] bytes;
-                try (InputStream in = apk.getInputStream(e)) {
-                    bytes = readAll(in, e.getSize());
-                }
-                int mode = (executableFiles || isMachO(bytes)) ? 0755 : 0644;
-                if (f.exists() && f.length() == bytes.length
-                        && Arrays.equals(bytes, readAll(f, bytes.length))) {
-                    chmod.chmod(f, mode);
-                } else {
-                    // A new file, not the old one written over: a process that has it mapped keeps its own.
-                    File fresh = File.createTempFile(".bundle-", ".new", parent);
-                    try {
-                        try (OutputStream out = new FileOutputStream(fresh)) {
-                            out.write(bytes);
-                        }
-                        chmod.chmod(fresh, mode);
-                        if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
-                    } catch (IOException | RuntimeException failure) {
-                        try {
-                            Files.deleteIfExists(fresh.toPath());
-                        } catch (IOException cleanup) {
-                            failure.addSuppressed(cleanup);
-                        }
-                        throw failure;
-                    }
-                }
+                int mode = matchingMode(apk, e, f, executableFiles, index, sha256, buffer);
+                if (mode != 0) chmod.chmod(f, mode);
+                else mode = replace(apk, e, f, executableFiles, chmod, buffer);
                 if (canStamp) {
                     if (rel.indexOf('\t') >= 0 || rel.indexOf('\n') >= 0 || rel.indexOf('\r') >= 0) {
                         canStamp = false;
@@ -261,38 +246,117 @@ final class BundleAssets {
         Files.setPosixFilePermissions(f.toPath(), perms);
     }
 
-    private static boolean isMachO(byte[] b) {
-        if (b.length < 4) return false;
-        int m = ((b[0] & 0xff) << 24) | ((b[1] & 0xff) << 16) | ((b[2] & 0xff) << 8) | (b[3] & 0xff);
+    private static Manifest packageManifest(ZipFile archive) {
+        ZipEntry entry = archive.getEntry("META-INF/MANIFEST.MF");
+        if (entry == null || entry.getSize() <= 0 || entry.getSize() > 128 * 1024) return null;
+        try (InputStream in = archive.getInputStream(entry)) {
+            return new Manifest(in);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static MessageDigest sha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static byte[] packageDigest(Manifest manifest, ZipEntry entry) {
+        Attributes attributes = manifest.getAttributes(entry.getName());
+        String encoded = attributes == null ? null : attributes.getValue("SHA-256-Digest");
+        if (encoded == null || encoded.length() != 44) return null;
+        try {
+            byte[] digest = Base64.getDecoder().decode(encoded);
+            return digest.length == 32 ? digest : null;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    private static int matchingMode(ZipFile apk, ZipEntry entry, File file, boolean executableFiles,
+                                    Manifest manifest, MessageDigest sha256, byte[] buffer) throws IOException {
+        if (!file.isFile() || file.length() != entry.getSize()) return 0;
+        byte[] digest = sha256 == null ? null : packageDigest(manifest, entry);
+        try (BufferedInputStream installed = new BufferedInputStream(new FileInputStream(file))) {
+            int mode = (executableFiles || isMachO(installed)) ? 0755 : 0644;
+            if (digest != null) {
+                sha256.reset();
+                long size = 0;
+                for (int count; (count = installed.read(buffer)) != -1; ) {
+                    sha256.update(buffer, 0, count);
+                    size += count;
+                }
+                return size == entry.getSize() && MessageDigest.isEqual(digest, sha256.digest()) ? mode : 0;
+            }
+            try (InputStream expected = apk.getInputStream(entry)) {
+                return sameContents(expected, installed, entry.getSize(), buffer) ? mode : 0;
+            }
+        }
+    }
+
+    private static int replace(ZipFile apk, ZipEntry entry, File target, boolean executableFiles,
+                               ModeSetter chmod, byte[] buffer) throws IOException {
+        // Rename the replacement so a process that mapped the old file keeps it.
+        File fresh = File.createTempFile(".bundle-", ".new", target.getParentFile());
+        try {
+            int mode;
+            try (BufferedInputStream in = new BufferedInputStream(apk.getInputStream(entry));
+                 OutputStream out = new FileOutputStream(fresh)) {
+                mode = (executableFiles || isMachO(in)) ? 0755 : 0644;
+                for (int count; (count = in.read(buffer)) != -1; ) out.write(buffer, 0, count);
+            }
+            if (entry.getSize() >= 0 && fresh.length() != entry.getSize())
+                throw new IOException("incomplete bundle entry: " + entry.getName());
+            chmod.chmod(fresh, mode);
+            if (!fresh.renameTo(target)) throw new IOException("cannot put " + target + " in place");
+            return mode;
+        } catch (IOException | RuntimeException error) {
+            try {
+                Files.deleteIfExists(fresh.toPath());
+            } catch (IOException cleanup) {
+                error.addSuppressed(cleanup);
+            }
+            throw error;
+        }
+    }
+
+    private static boolean isMachO(BufferedInputStream in) throws IOException {
+        in.mark(4);
+        int m = 0;
+        for (int i = 0; i < 4; i++) {
+            int b = in.read();
+            if (b < 0) {
+                in.reset();
+                return false;
+            }
+            m = (m << 8) | b;
+        }
+        in.reset();
         return m == 0xFEEDFACE || m == 0xCEFAEDFE || m == 0xFEEDFACF || m == 0xCFFAEDFE
                 || m == 0xCAFEBABE || m == 0xBEBAFECA;
     }
 
-    // A stamp miss compares multi-megabyte graphics files. Read straight into the
-    // result when the size is right, but never require the hint to match or reserve
-    // more than 8 MiB up front. A larger or growing file takes the old slow path.
-    private static byte[] readAll(InputStream in, long size) throws IOException {
-        ByteArrayOutputStream all = new ByteArrayOutputStream();
-        if (size >= 0 && size <= (8 << 20)) {
-            byte[] bytes = new byte[(int) size];
-            for (int off = 0; off < bytes.length; ) {
-                int n = in.read(bytes, off, bytes.length - off);
-                if (n <= 0) return Arrays.copyOf(bytes, off);
-                off += n;
-            }
-            int extra = in.read();
-            if (extra < 0) return bytes;
-            all.write(bytes);
-            all.write(extra);
+    private static boolean sameContents(InputStream apk, InputStream installed, long size, byte[] expected)
+            throws IOException {
+        byte[] actual = new byte[expected.length];
+        while (size > 0) {
+            int count = (int) Math.min(size, expected.length);
+            if (!fill(apk, expected, count) || !fill(installed, actual, count)
+                    || !Arrays.equals(expected, actual)) return false;
+            size -= count;
         }
-        byte[] buf = new byte[65536];
-        for (int n; (n = in.read(buf)) > 0; ) all.write(buf, 0, n);
-        return all.toByteArray();
+        return apk.read() == -1 && installed.read() == -1;
     }
 
-    private static byte[] readAll(File f, int size) throws IOException {
-        try (InputStream in = new FileInputStream(f)) {
-            return readAll(in, size);
+    private static boolean fill(InputStream in, byte[] buffer, int count) throws IOException {
+        for (int offset = 0; offset < count; ) {
+            int n = in.read(buffer, offset, count - offset);
+            if (n < 0) return false;
+            offset += n;
         }
+        return true;
     }
 }

@@ -37,7 +37,7 @@
 
     <application
         android:name=".IdroidApp"
-        android:label="iDroid"
+        android:label="iDroid+"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:extractNativeLibs="true"

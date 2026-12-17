@@ -71,6 +71,10 @@ final class PanelOutbox {
     }
 
     void reset() {
+        // Recycle queued touches instead of allocating fresh buffers on reconnect.
+        for (Event event : inputQueue) {
+            if (event.touch != null && spareTouches.size() < MAX_SPARE_TOUCHES) spareTouches.addFirst(event);
+        }
         inputQueue.clear();
         sensorQueue.clear();
         sentTime = 0;

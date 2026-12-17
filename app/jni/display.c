@@ -813,9 +813,8 @@ static void serve(int fd) {
       }
       int skip = superseded(fd);
       const int report_work = g_hint_session && g_hint_report_work;
-      const int64_t t0 = report_work ? mono_ns() : 0;
+      const int64_t t0 = mono_ns();
       pthread_mutex_lock(&g_lock);
-      const int64_t want = g_hint_target_ns;
       struct Buffer* b = NULL;
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
