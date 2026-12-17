@@ -182,7 +182,7 @@ final class GuestFiles {
         File f = new File(root, "private/var/Managed Preferences/mobile/.GlobalPreferences.plist");
         String key = "CAEnableDeepFramebuffer";
         try {
-            if (f.exists() && new String(readAll(f), java.nio.charset.StandardCharsets.ISO_8859_1).contains(key)) return;
+            if (f.exists() && containsAscii(f, key)) return;
             if (!f.getParentFile().isDirectory() && !f.getParentFile().mkdirs()) throw new IOException("no " + f.getParent());
             String plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                     + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -300,6 +300,29 @@ final class GuestFiles {
                 if (!file.isFile() || file.length() != e.getSize()) return true;
                 try (InputStream in = apk.getInputStream(e)) {
                     if (!Arrays.equals(readAll(in), readAll(file))) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsAscii(File f, String needle) throws IOException {
+        byte[] pattern = needle.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+        if (pattern.length == 0) return true;
+        int[] fail = new int[pattern.length];
+        for (int i = 1, j = 0; i < pattern.length; i++) {
+            while (j > 0 && pattern[i] != pattern[j]) j = fail[j - 1];
+            if (pattern[i] == pattern[j]) j++;
+            fail[i] = j;
+        }
+        byte[] buffer = new byte[8192];
+        int matched = 0;
+        try (InputStream in = new FileInputStream(f)) {
+            for (int count; (count = in.read(buffer)) != -1; ) {
+                for (int i = 0; i < count; i++) {
+                    while (matched > 0 && buffer[i] != pattern[matched]) matched = fail[matched - 1];
+                    if (buffer[i] == pattern[matched]) matched++;
+                    if (matched == pattern.length) return true;
                 }
             }
         }

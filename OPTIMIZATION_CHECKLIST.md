@@ -30,6 +30,7 @@
 - [x] 探索 Apple ID 与苹果配套服务：在 iOS/iPadOS 将 iCloud 备份（`backupd`）、媒体云（`itunescloudd`）与 iCloud 邮件（`icloudmailagent`）改为按需启动，提升裁剪版本到 `p1-2-v30`，watchOS 保持禁用；文档补充实验性说明与限制
 - [x] 继续优化 Apple ID 支持：将 iMessage/FaceTime 账户与通信服务（`imagent`、`communicationtrustd`、`transparencyd`、`StatusKitAgent`、`sociallayerd`、`cmfsyncagent`）与 `devicecheckd` 移入 `accountServiceLabels` 按需启动，基带/电话/紧急服务保持禁用，裁剪版本提升到 `p1-2-v31`
 - [x] 在“设置 → 设备 → 序列号”说明中加入登录 Apple ID/iCloud 前生成随机序列号的提示
+- [x] 检查启动阶段 `BundleAssets`、固件准备与解压路径的 I/O 与校验开销：`BundleAssets` 印章快速跳过改为按字节校验摘要与解析条目，消除整份字符串复制与转码；`GuestFiles` 帧缓冲偏好检查改为流式查找键，不再整文件读入内存
 
 ## 进行中
 
@@ -37,8 +38,8 @@
 
 ## 待办
 
-- [ ] 检查启动阶段 `BundleAssets`、固件准备与解压路径的 I/O 与校验开销（已确认具备 stamp 快速跳过与 APK 清单摘要校验）
 - [ ] 在真机验证通过后，继续评估基带/短信验证码替代方案与更多 Apple 配套服务的按需启用
+- [ ] 检查 `SileoBootstrap` 每次启动刷新托管运行时（`refreshManagedRuntime`）的重复权限设置与包装脚本写入
 
 ## 每轮固定验证项
 
@@ -55,3 +56,4 @@
 - 2026-12-18：将更新检查与下载链接改为当前项目 `hmascs/iDroid-plus`（资产名 `iDroid-plus-<版本>.apk`），关于页拆分为当前项目与“上游项目”分组（保留 `idroid.run` 与 `tiann/iDroid`），统一关于/更新文案为 `iDroid+`，建立并发布 `site/` 到 GitHub Pages 项目网站 `https://hmascs.github.io/iDroid-plus/`；同时合并窗口亮度滑杆的配置写入。验证：Java 全量编译通过，更新源与更新源解析测试通过，翻译资源检查通过，翻译测试 7 项通过，Python 主机测试 43 项通过，`PanelOutboxTest` 通过，站点 Pages 部署成功，最新版本与 APK 下载地址可访问。
 - 2026-12-18：完成 GPU 每帧分配优化（Surface Block 栈数组、GPU 宿主 present 表改复用向量）与 Apple ID/配套服务实验性恢复（iCloud 备份、媒体云、iCloud 邮件按需启动，裁剪版本 `p1-2-v30`）。验证：Java 全量编译通过，`display.c` NDK 编译通过，`kernel-check` 与 `android` 两套 ikernel 构建通过，`gpu-host.cpp` 使用 NDK 与补丁头文件语法检查通过，Python 主机测试 43 项通过，`PanelOutboxTest` 通过，翻译测试 7 项通过；本地 `scripts/test-host.sh build` 通过，CI 的 `fwprep` 与 `build-host` 通过。
 - 2026-12-18：继续优化 Apple ID 支持（iMessage/FaceTime 通信账户服务与 `devicecheckd` 按需启动，裁剪版本 `p1-2-v31`；序列号设置增加登录前随机化提示），已构建并发布 `v0.10.1` APK（包名 `com.antutu.ABenchMark`，签名与原版一致，versionName 0.10.1，versionCode 981，大小约 29.2 MiB，SHA-256 `0adaf7b0967cdfc2b558dc6cfa695c543fdad6774c4cb65390a023c6ab40f477`）。验证：Java 全量编译通过，`tools/fwprep` 完整 Go 测试通过，翻译检查与翻译测试 7 项通过，APK 签名校验通过（v2/v3），Release 资产下载地址可访问。
+- 2026-12-18：优化 `BundleAssets` 启动印章快速跳过校验（字节级摘要验证与条目解析）与 `GuestFiles` 帧缓冲偏好流式查找。验证：`BundleAssetsTest` 通过，Java 全量编译通过，Python 主机测试 43 项通过，翻译测试 7 项通过，两套 ikernel 无需重建，`display.c` NDK 编译通过。

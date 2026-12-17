@@ -57,17 +57,20 @@ final class BundleAssets {
     }
 
     private static String sha256Hex(String text) {
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));
-            StringBuilder hex = new StringBuilder(digest.length * 2);
-            for (byte b : digest) {
-                hex.append(Character.forDigit((b >>> 4) & 0xf, 16));
-                hex.append(Character.forDigit(b & 0xf, 16));
-            }
-            return hex.toString();
-        } catch (NoSuchAlgorithmException e) {
-            throw new AssertionError(e);
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        return sha256Hex(bytes, bytes.length);
+    }
+
+    private static String sha256Hex(byte[] bytes, int length) {
+        MessageDigest md = sha256();
+        md.update(bytes, 0, length);
+        byte[] digest = md.digest();
+        StringBuilder hex = new StringBuilder(digest.length * 2);
+        for (byte b : digest) {
+            hex.append(Character.forDigit((b >>> 4) & 0xf, 16));
+            hex.append(Character.forDigit(b & 0xf, 16));
         }
+        return hex.toString();
     }
 
     private static final class StampedEntry {
@@ -154,56 +157,113 @@ final class BundleAssets {
     private static int tryFastSkip(File stampFile, String expectedHeaderPrefix, File to, String rootPrefix,
                                    ModeSetter chmod) throws IOException {
         if (!stampFile.isFile()) return 0;
-        List<String> lines;
+        byte[] raw;
         try {
-            lines = Files.readAllLines(stampFile.toPath(), StandardCharsets.UTF_8);
+            if (stampFile.length() > 16L * 1024 * 1024) return 0;
+            raw = Files.readAllBytes(stampFile.toPath());
         } catch (IOException e) {
             return 0;
         }
-        if (lines.size() < 3) return 0;
-        String header = lines.get(0);
-        if (!header.startsWith(expectedHeaderPrefix)) return 0;
-        int expectedCount;
-        try {
-            expectedCount = Integer.parseInt(header.substring(expectedHeaderPrefix.length()));
-        } catch (NumberFormatException e) {
-            return 0;
+        if (raw.length < 2 || raw[raw.length - 1] != '\n') return 0;
+        // The last line is "sha256\t" followed by 64 hex digits of all bytes before it.
+        int lastStart = -1;
+        for (int i = raw.length - 2; i >= 0; i--) {
+            if (raw[i] == '\n') {
+                lastStart = i + 1;
+                break;
+            }
         }
-        if (expectedCount <= 0 || lines.size() != expectedCount + 2) return 0;
-        StringBuilder body = new StringBuilder();
-        body.append(header).append('\n');
-        for (int i = 1; i <= expectedCount; i++) body.append(lines.get(i)).append('\n');
-        if (!("sha256\t" + sha256Hex(body.toString())).equals(lines.get(expectedCount + 1))) return 0;
+        if (lastStart < 0 || raw.length - 1 - lastStart != 7 + 64) return 0;
+        if (!matches(raw, lastStart, "sha256\t")) return 0;
+        MessageDigest md = sha256();
+        md.update(raw, 0, lastStart);
+        byte[] digest = md.digest();
+        for (int i = 0; i < digest.length; i++) {
+            int value = digest[i] & 0xff;
+            if (hexDigit(raw[lastStart + 7 + i * 2]) != (value >>> 4)
+                    || hexDigit(raw[lastStart + 7 + i * 2 + 1]) != (value & 0xf)) return 0;
+        }
+        int headerEnd = indexOf(raw, 0, raw.length, (byte) '\n');
+        if (headerEnd < 0) return 0;
+        byte[] expectedPrefix = expectedHeaderPrefix.getBytes(StandardCharsets.UTF_8);
+        if (headerEnd < expectedPrefix.length) return 0;
+        for (int i = 0; i < expectedPrefix.length; i++) {
+            if (raw[i] != expectedPrefix[i]) return 0;
+        }
+        long parsedCount = parseDecimalLong(raw, expectedPrefix.length, headerEnd);
+        if (parsedCount <= 0 || parsedCount > Integer.MAX_VALUE) return 0;
+        int expectedCount = (int) parsedCount;
 
         List<StampedEntry> entries = new ArrayList<>(expectedCount);
-        for (int i = 1; i <= expectedCount; i++) {
-            String line = lines.get(i);
-            int t1 = line.indexOf('\t');
-            int t2 = t1 >= 0 ? line.indexOf('\t', t1 + 1) : -1;
-            int t3 = t2 >= 0 ? line.indexOf('\t', t2 + 1) : -1;
-            if (t1 <= 0 || t2 <= t1 + 1 || t3 <= t2 + 1 || t3 + 1 >= line.length()) return 0;
-            int mode;
-            long len;
-            long mtime;
-            try {
-                mode = Integer.parseInt(line.substring(0, t1), 8);
-                len = Long.parseLong(line.substring(t1 + 1, t2));
-                mtime = Long.parseLong(line.substring(t2 + 1, t3));
-            } catch (NumberFormatException e) {
-                return 0;
-            }
-            String rel = line.substring(t3 + 1);
+        int cursor = headerEnd + 1;
+        for (int i = 0; i < expectedCount; i++) {
+            int lineEnd = indexOf(raw, cursor, raw.length, (byte) '\n');
+            if (lineEnd < 0 || lineEnd >= lastStart) return 0;
+            int t1 = indexOf(raw, cursor, lineEnd, (byte) '\t');
+            int t2 = t1 < 0 ? -1 : indexOf(raw, t1 + 1, lineEnd, (byte) '\t');
+            int t3 = t2 < 0 ? -1 : indexOf(raw, t2 + 1, lineEnd, (byte) '\t');
+            if (t1 <= cursor || t2 <= t1 + 1 || t3 <= t2 + 1 || t3 + 1 >= lineEnd) return 0;
+            int mode = parseOctal(raw, cursor, t1);
+            long len = parseDecimalLong(raw, t1 + 1, t2);
+            long mtime = parseDecimalLong(raw, t2 + 1, t3);
+            if (mode < 0 || len < 0 || mtime < 0) return 0;
+            String rel = new String(raw, t3 + 1, lineEnd - (t3 + 1), StandardCharsets.UTF_8);
             File f = new File(to, rel);
             if (!f.isFile() || !f.getCanonicalPath().startsWith(rootPrefix)) return 0;
             if (f.length() != len || f.lastModified() != mtime) return 0;
             entries.add(new StampedEntry(f, mode));
+            cursor = lineEnd + 1;
         }
+        if (cursor != lastStart) return 0;
         Set<File> verifiedDirs = new HashSet<>();
         for (StampedEntry entry : entries) {
             ensureDirModes(entry.file.getParentFile(), to, verifiedDirs, chmod);
             chmod.chmod(entry.file, entry.mode);
         }
         return entries.size();
+    }
+
+    private static int indexOf(byte[] bytes, int from, int to, byte value) {
+        for (int i = from; i < to; i++) {
+            if (bytes[i] == value) return i;
+        }
+        return -1;
+    }
+
+    private static boolean matches(byte[] raw, int offset, String text) {
+        if (offset + text.length() > raw.length) return false;
+        for (int i = 0; i < text.length(); i++) {
+            if (raw[offset + i] != text.charAt(i)) return false;
+        }
+        return true;
+    }
+
+    private static int hexDigit(byte b) {
+        if (b >= '0' && b <= '9') return b - '0';
+        if (b >= 'a' && b <= 'f') return b - 'a' + 10;
+        return -1;
+    }
+
+    private static long parseDecimalLong(byte[] bytes, int from, int to) {
+        if (from >= to) return -1;
+        long value = 0;
+        for (int i = from; i < to; i++) {
+            int digit = bytes[i] - '0';
+            if (digit < 0 || digit > 9 || value > (Long.MAX_VALUE - digit) / 10) return -1;
+            value = value * 10 + digit;
+        }
+        return value;
+    }
+
+    private static int parseOctal(byte[] bytes, int from, int to) {
+        if (from >= to) return -1;
+        int value = 0;
+        for (int i = from; i < to; i++) {
+            int digit = bytes[i] - '0';
+            if (digit < 0 || digit > 7 || value > (Integer.MAX_VALUE - digit) / 8) return -1;
+            value = value * 8 + digit;
+        }
+        return value;
     }
 
     private static void writeStamp(File stampFile, String headerPrefix, List<String> entries) {
