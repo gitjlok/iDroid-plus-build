@@ -17,6 +17,7 @@
 - [x] 已使用原版一致签名的密钥完成并发布 `v0.10` APK（对应提交 `741c097`）
 - [x] 已构建并发布 `v0.10.2` APK（versionCode 989，新增系统原生灵动岛与 Sileo 运行时优化，SHA-256 `bc1f18647d7b09e08180ee2709c5b87cbe01ca6772bad69e0fa147d0e95bcf37`），已在 GitHub Release 标明新增灵动岛
 - [x] 已构建并发布 `v0.10.3` APK（versionCode 990，iOS/iPadOS 流畅度与降低突然卡顿优化，SHA-256 `265c34bdb93025a7cadd6e2034408c3c69c68a528cfaf14c41a76f197b53c1f1`）
+- [x] 新增软件安全隔区（SEP）核心 `kernel/sep.h`：设备根 UID/GID 域分隔派生、HMAC-SHA256、CTR-DRBG、nonce 生命周期与带认证密钥封装；AppleKeyStore wrap/unwrap（selector 10/11）升级为认证封装并兼容旧格式，`AppleSEPManager` 加诊断埋点，新增 `septest` 24 项主机测试
 - [x] 显示、输入、相机、DNS、音频、IOKit、GPU 热点路径多轮对象池与缓冲复用优化（详见 `OPTIMIZATIONS.md`）
 - [x] 建立每 2 小时自动继续优化的定时任务，持续按本清单推进源码优化
 - [x] 减少启动动画与界面绘制路径的每帧分配：复用启动动画详情文本 `TextPaint` 与 `StaticLayout` 缓存；复用鼠标/触控板事件归一化坐标数组
@@ -93,3 +94,4 @@
 - 2026-12-18：`AvcProtocol` 待配对时间戳改为定长 `long` 数组消除每个视频帧的 `Long` 装箱与哈希节点分配；`BatteryLink` 电量广播复用草稿数组并跳过未变化记录；内核 `lo_convert` 环回 socket 别名优先使用栈数组。验证：Java 全量编译通过，全部 Java 主机测试（含 `AvcProtocolTest`）与 `HostPrivilegeTest` 通过，Python 主机测试 43 项通过，翻译测试 7 项通过，`display.c` NDK 编译通过，`build/kernel-check` 与 `build/android` 两套 ikernel 构建通过，`scripts/test-host.sh build` 全部主机测试二进制构建通过。
 - 2026-12-18：针对 iOS/iPadOS 突然卡顿继续深度优化：内核 IPC 端口表新增活跃端口位图，`watch_main` 通知环溢出与 `timer_main` 定时器重建改为只遍历已分配端口，不再在全局 IPC 锁下扫描完整 65536 项端口表；`hostlink` 条件变量改用 `CLOCK_MONOTONIC` 等待避免校时导致节流异常；GPU 宿主服务线程将非内联回复改为复用字节区偏移存储，`FrameHint` 帧耗时数组预留容量。验证：Java 全量编译通过，全部 Java 主机测试与 `HostPrivilegeTest` 通过，Python 主机测试 43 项通过，GPU 帧率测试 18 项通过（1 项设备测试跳过），翻译测试 7 项通过，翻译资源检查通过，`display.c` NDK 编译通过，`build/kernel-check` 与 `build/android` 两套 ikernel 构建通过，`scripts/test-host.sh build` 通过，`gpu-host.cpp` 经 NDK `-Werror` 语法检查通过。
 - 2026-12-18：按用户要求将 `v0.10.3`（versionCode 990，SHA-256 `265c34bdb93025a7cadd6e2034408c3c69c68a528cfaf14c41a76f197b53c1f1`）公开发布到 GitHub Release，附 `iDroid-plus-0.10.3.apk` 与 `.sha256` 校验文件。发布前核对最新构建：`build/apk/idroid.apk` 与 `/workspace/iDroid-plus-0.10.3.apk` 的 SHA-256 一致，条目时间均为最新一次打包（包含 macOS 新构建资产），版本 `0.10.3`/`990`，v2/v3 签名校验通过且证书 SHA-256 与原版一致。
+- 2026-12-18：新增软件安全隔区（SEP）核心 `kernel/sep.h`，语义层模拟设备根派生、安全随机源、nonce 生命周期与带认证密钥封装；AppleKeyStore wrap/unwrap（selector 10/11）改用认证封装（兼容旧 `IDKW` 与只够旧大小的缓冲），`AppleSEPManager` 拆出通配零填充并加 missing 诊断埋点，iOS 27 精确 selector 不臆造、留待真机日志收敛。验证：新增 `septest` 24 项主机测试全部通过，`akstest`/`acmtest` 通过，Python 主机测试 43 项、GPU 帧率测试 18 项（1 项设备测试跳过）、翻译测试 7 项与翻译资源检查通过，`build/kernel-check` 与 `build/android` 两套 ikernel 构建通过，`scripts/test-host.sh build` 全部主机测试二进制交叉构建通过。

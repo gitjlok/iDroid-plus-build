@@ -117,6 +117,16 @@
 - 网络诊断信息按进程做数量限制，避免日志与请求数据无限增长。
 - 保留 Android DNS 配置注入与访客本机回环服务隔离机制。
 
+### 安全隔区（SEP）软件模拟
+
+- 新增内核软件安全隔区核心 `kernel/sep.h`，在**功能语义层**模拟 SEP 为 guest 提供的服务，解决依赖安全隔区的系统功能因拿不到响应而卡住或崩溃的问题。它明确不是硬件信任根的复制：没有熔丝 UID、物理隔离和 Apple 个人化签名与证明链，不提供针对攻击者的安全隔离保证，也不用于 FairPlay / App Store DRM。
+- 设备根密钥：从稳定的设备身份（机型、主板、目标类型，不含可被用户改写的序列号）经域分隔派生 UID 与 GID 软件根，重启后稳定、换序列号不变，与真实 UID 熔丝语义一致。
+- 安全随机源：以 HMAC-SHA256 构造 CTR-DRBG，输出与一次性生成一致的流式随机字节，供密钥封装与 nonce 使用；自带块内缓冲，任意分段边界都保持连续。
+- nonce 生命周期：实现 `getOrGenerateNonce`、`generate`、`invalidate` 与提交摘要（`CommitHash`），对应 `seputil --new-nonce` / `--kill-nonce` 的 20 字节语义。
+- 带认证的密钥封装：`encrypt-then-MAC` 替换 AppleKeyStore `aks_wrap_key` / `aks_unwrap_key`（selector 10/11）原有的纯标记格式；封包含保护类、密钥标识与 MAC，只有同设备、同保护类且未被篡改时可解封，同时保留对旧 `IDKW` 纯标记封包的读取兼容；当调用方缓冲只够旧格式时自动回退，避免破坏按旧大小分配的 guest。
+- `AppleSEPManager` 由通配零填充改为专属分支：每个调用的 selector 与输入输出形状记入 missing 日志便于按真机日志收敛，返回语义与零填充保持一致，不改变既有 guest 行为。iOS 27 精确 selector 表属未公开逆向数据，不臆造编号。
+- 新增主机测试 `tests/host/septest.cpp`（24 项）：HMAC、根密钥稳定性与域分隔、DRBG 确定性与流式一致性、nonce 生命周期、认证封装往返/篡改检测/跨类与跨设备隔离。
+
 ### Apple ID 与苹果配套服务（实验性）
 
 - 上游已让 iOS / iPadOS 的 Apple 账户与 iCloud 核心服务按需启动（`cloudd`、`apsd`、`appleaccountd`、`appleidsetupd`、`akd`、`cdpd`、`identityservicesd`、`syncdefaultsd`、查找网络等）；继续把 `backupd`（iCloud 备份）、`itunescloudd`（iCloud 媒体库/媒体云）与 `icloudmailagent`（iCloud 邮件）移入 `accountServiceLabels`，在 iOS / iPadOS 上仅按需启动，watchOS 仍保持原有禁用策略。

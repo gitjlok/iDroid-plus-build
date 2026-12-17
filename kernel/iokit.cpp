@@ -33,6 +33,7 @@
 
 #include "aks.h"
 #include "acm.h"
+#include "sep.h"
 #include "battery.h"
 #include "commpage.h"
 #include "gpu.h"
@@ -501,6 +502,20 @@ std::atomic<bool> g_loaded{false};
 Lock g_load_lock;
 char g_serial_override[64];
 std::string g_default_serial;
+
+// 软件 SEP 的设备根：从稳定的设备身份派生（不含可被“设置→序列号”改写的序列号，
+// 与真实 UID 熔丝一致：换序列号不改变 SEP 根）。函数内 static 保证并发安全与只派生一次。
+const sep::RootKeys& sep_device_root() {
+  static const sep::RootKeys keys = [] {
+    const identity::Identity& id = identity::get();
+    uint8_t seed[sep::kKeySize];
+    sep::seed_from_identity(id.machine, id.board, id.target_type, seed);
+    sep::RootKeys k;
+    sep::derive_root(seed, k);
+    return k;
+  }();
+  return keys;
+}
 
 int add_node(const Value& v, int parent) {
   int idx = static_cast<int>(g_nodes.size());
@@ -3218,7 +3233,7 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
 // class name here; the rest answer kIOReturnUnsupported.
 // Accepting clients answer success with zeroed outputs of the sizes asked for.
 bool accepting(const std::string& cls) {
-  return cls == "AppleMobileFileIntegrity" || cls == "IOKitDiagnostics" || cls == "AppleSEPManager" ||
+  return cls == "AppleMobileFileIntegrity" || cls == "IOKitDiagnostics" ||
          cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim" ||
          cls == "IOHIDSystem";
 }
@@ -4224,30 +4239,55 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // from boot on (what waits for "first unlock" goes ahead).
         oscal[0] = 2 | 4;
       } else if (cls == "AppleKeyStore" && selector == 10 && !inband.empty() && inband.size() <= 64) {
-        // aks_wrap_key(key, class, handle) -> wrapped key, class. On the phone the keybag's
-        // class keys live in the SEP and wrap with AES; there is no SEP here, and nothing
-        // that keeps a secret from whoever holds the files: a wrapped key is the key in an
-        // envelope (magic, class, then the key: 8 bytes longer, as AES key wrap makes it)
-        // that only unwraps as the class it was wrapped for.
-        uint32_t env[2] = {kWrappedKeyMagic, scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0};
-        if (inband_out < 8 + inband.size()) { out.ret = kIOReturnNoSpace; return true; }
-        inband_out = static_cast<uint32_t>(8 + inband.size());
-        obytes.resize(inband_out);
-        memcpy(obytes.data(), env, 8);
-        memcpy(obytes.data() + 8, inband.data(), inband.size());
-        if (scalar_out >= 1) oscal[0] = env[1];
+        // aks_wrap_key(key, class, handle) -> wrapped key, class. 软件 SEP：用设备根派生的
+        // 流密钥加密 key，并把保护类、密钥标识与 MAC 一起封入；只有同一设备、同一保护类、
+        // 且封包未被篡改时才能解封（selector 11）。旧的纯标记 'IDKW' 格式仍可读以保持兼容。
+        const uint32_t key_class = scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0;
+        uint8_t entropy[sep::kKeySize];
+        if (!sep::system_random(entropy, sizeof entropy)) { out.ret = kIOReturnNoResources; return true; }
+        sep::Drbg rng;
+        rng.reseed(entropy, sizeof entropy);
+        std::vector<uint8_t> sealed;
+        sep::seal(sep_device_root(), key_class, reinterpret_cast<const uint8_t*>(inband.data()),
+                  inband.size(), rng, sealed);
+        if (inband_out < sealed.size()) {
+          // 调用方只留了旧纯标记格式的缓冲：退回兼容格式，避免破坏只按旧大小分配的 guest。
+          if (inband_out < 8 + inband.size()) { out.ret = kIOReturnNoSpace; return true; }
+          uint32_t env[2] = {kWrappedKeyMagic, key_class};
+          memcpy(obytes.data(), env, 8);
+          memcpy(obytes.data() + 8, inband.data(), inband.size());
+          inband_out = static_cast<uint32_t>(8 + inband.size());
+        } else {
+          inband_out = static_cast<uint32_t>(sealed.size());
+          obytes.assign(sealed.begin(), sealed.end());
+        }
+        if (scalar_out >= 1) oscal[0] = key_class;
       } else if (cls == "AppleKeyStore" && selector == 11) {
         // aks_unwrap_key(wrapped, class, handle) -> key
-        uint32_t env[2] = {};
-        if (inband.size() >= 8) memcpy(env, inband.data(), 8);
         uint32_t cls_wanted = scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0;
-        if (inband.size() <= 8 || env[0] != kWrappedKeyMagic || env[1] != cls_wanted ||
-            inband_out < inband.size() - 8) {
-          out.ret = kIOReturnBadArgument;  // not a key wrapped here, or for another class
-          return true;
+        uint32_t magic = 0;
+        if (inband.size() >= 4) memcpy(&magic, inband.data(), 4);
+        if (magic == sep::kSealedMagic) {
+          // 新的 SEP 认证封包：校验设备根、保护类与 MAC 后解封。
+          std::vector<uint8_t> plain;
+          const int32_t r = sep::unseal(sep_device_root(), cls_wanted,
+                                        reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), plain);
+          if (r != sep::kOk) { out.ret = kIOReturnBadArgument; return true; }
+          if (inband_out < plain.size()) { out.ret = kIOReturnNoSpace; return true; }
+          inband_out = static_cast<uint32_t>(plain.size());
+          obytes.assign(plain.begin(), plain.end());
+        } else {
+          // 旧 'IDKW' 纯标记格式：保持对既有 wrapped key 的兼容。
+          uint32_t env[2] = {};
+          if (inband.size() >= 8) memcpy(env, inband.data(), 8);
+          if (inband.size() <= 8 || env[0] != kWrappedKeyMagic || env[1] != cls_wanted ||
+              inband_out < inband.size() - 8) {
+            out.ret = kIOReturnBadArgument;  // not a key wrapped here, or for another class
+            return true;
+          }
+          inband_out = static_cast<uint32_t>(inband.size() - 8);
+          obytes.assign(inband.begin() + 8, inband.end());
         }
-        inband_out = static_cast<uint32_t>(inband.size() - 8);
-        obytes.assign(inband.begin() + 8, inband.end());
       } else if (cls == "AppleKeyStore" && (selector == 17 || selector == 35)) {
         // selector 35 (aks_get_extended_device_state) is read by SpringBoard's MobileKeyBag
         // (-[SBFMobileKeyBag _queue_aksDeviceState]) with the same parser as 17; zeros parse as
@@ -4461,6 +4501,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = kIOReturnUnsupported;
           return true;
         }
+      } else if (cls == "AppleSEPManager") {
+        // 软件 SEP（AppleSEPManagerUserClient）。iOS 27 的精确 selector 表属于未公开
+        // 逆向数据，这里不臆造编号：把每个调用的“形状”（selector、标量/结构输入输出
+        // 尺寸）记入 missing 日志，便于用真机日志逐个收敛；返回保持与原通配零填充一致，
+        // 不改变任何既有 guest 行为。输出结构显式清零，避免复用缓冲残留上一次的内容。
+        ILOG(kMissing,
+             "AppleSEPManager selector %u: scalars %zu/%u, struct %zu/%u, ool %llu",
+             selector, scalars.size(), scalar_out, inband.size(), inband_out,
+             (unsigned long long)ool_out);
+        obytes.assign(inband_out, 0);
+        std::fill(oscal.begin(), oscal.end(), 0);
       } else if (!accepting(cls)) {
         out.ret = kIOReturnUnsupported;
         return true;
