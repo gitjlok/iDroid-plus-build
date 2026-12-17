@@ -76,11 +76,15 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    For local IPSW installs without a retained tree, fwprep updates the battery and motion
    sensor services in the existing registry and leaves the Data volume in place.
 5. **Data volume (`fwprep data`).** Creates what a restore leaves on an iPhone: Data volume
-   directories, persona manifest, finished Setup Assistant state, missing-hardware daemons
+   directories, persona manifest, missing-hardware daemons
    disabled, lock screen switched off (`SBDontLockEver` as a managed preference; keep it
    with `-lockscreen` / `IDROID_LOCKSCREEN=1`), and the sparse APFS disk image formatted by
    the firmware's own `newfs_apfs` (what `/dev/disk0s1` reads as for boot-time `fsck`; the
-   files themselves live in the root directory).
+   files themselves live in the root directory). On iOS and iPadOS the firmware owns the
+   Setup Assistant preferences, so a fresh Data volume can show the assistant and repeated
+   preparations preserve its progress. The app shows the first guest frame while waiting for
+   SpringBoard's startup notification. The simulated activation environment is the same as
+   for later boots.
 6. **Launchd jobs (`fwprep job`).** Registers iDroid's own guest daemons into the firmware's
    `launchd` job cache (`/System/Library/xpc/launchd.plist`).
 
@@ -275,7 +279,10 @@ the app's network access:
 - The optional `idroid-dns` daemon uses Android's resolver for IPv4 lookups. It answers
   `Network.framework` on `com.apple.dnssd.service`. For libc's `getaddrinfo`, it answers
   `mDNSResponder` on the guest's private UDP port `127.0.0.1:53`. It starts at boot so a
-  libc lookup can be the first request.
+  libc lookup can be the first request. If ikernel cannot connect to `dnsproxyd`, the
+  launcher relays lookups to the default network's Android resolver API over a Unix
+  socket that checks the app UID at both ends. The Android resolver still applies
+  the network's Private DNS policy. A negative answer does not trigger another lookup.
 - Once that socket is listening, the daemon publishes `en0`'s IPv4 and DNS service keys
   in configd's store. Its entitlement allows writes to those two keys. With a gateway,
   configd can select the primary service. On a direct route, the daemon publishes a

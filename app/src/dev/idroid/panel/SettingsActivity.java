@@ -58,6 +58,7 @@ public final class SettingsActivity extends Activity {
     private boolean resumedOnce;
     private boolean micEnabled;
     private boolean restartingMac;
+    private boolean reopeningSetup;
     private String lastMacDisplayDesc = "";
     private TextView back, title;
     private LinearLayout body;
@@ -295,6 +296,9 @@ public final class SettingsActivity extends Activity {
         }
         if (current == Device.PHONE && current.installed(this))
             row(g, getString(R.string.safe_start), getString(R.string.safe_detail), v -> safeStart());
+        if (current.ios() && current.installed(this))
+            row(g, getString(R.string.settings_guest_setup), getString(R.string.settings_guest_setup_detail),
+                    v -> reopenSetup(current));
         boolean installed = false;
         for (Device d : Device.listed()) installed |= d.installed(this);
         if (installed)
@@ -355,7 +359,7 @@ public final class SettingsActivity extends Activity {
         if (Device.current(this) == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
             PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
-                    prefs.getInt(PhoneDisplay.SCALE, 3));
+                    prefs.getInt(PhoneDisplay.SCALE, PhoneDisplay.DEFAULT_SCALE));
             LinearLayout screen = group(getString(R.string.phone_display));
             row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
                     v -> chooseDisplay(prefs, display, true));
@@ -465,10 +469,15 @@ public final class SettingsActivity extends Activity {
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {
-        Gpu.RefreshMode[] modes = Gpu.RefreshMode.values();
+        Gpu.RefreshMode[] modes = Device.current(this).ios() ? Gpu.RefreshMode.values()
+                : new Gpu.RefreshMode[] {Gpu.RefreshMode.AUTO, Gpu.RefreshMode.HZ60, Gpu.RefreshMode.HZ30};
         String[] labels = new String[modes.length];
-        for (int i = 0; i < modes.length; i++) labels[i] = getString(modes[i].label);
-        ui.choose(getString(R.string.settings_refresh), labels, current.ordinal(), which -> {
+        int selected = 0;
+        for (int i = 0; i < modes.length; i++) {
+            labels[i] = getString(modes[i].label);
+            if (modes[i] == current) selected = i;
+        }
+        ui.choose(getString(R.string.settings_refresh), labels, selected, which -> {
             modes[which].save(this);
             render();
         });
@@ -589,6 +598,44 @@ public final class SettingsActivity extends Activity {
                     }, "restart guest").start();
                 })
                 .show());
+    }
+
+    private void reopenSetup(Device device) {
+        if (reopeningSetup) return;
+        Dialogs.builder(this)
+                .setTitle(R.string.settings_guest_setup)
+                .setMessage(getString(R.string.settings_guest_setup_confirm, device.system))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.settings_guest_setup_restart, (dialog, which) -> {
+                    if (reopeningSetup) return;
+                    reopeningSetup = true;
+                    android.content.Context app = getApplicationContext();
+                    new Thread(() -> {
+                        boolean succeeded = false;
+                        try {
+                            Kernel.reopenSetup(app, device);
+                            succeeded = true;
+                        } catch (java.io.IOException e) {
+                            android.util.Log.w("iDroid", "cannot reopen Setup Assistant", e);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        final boolean ready = succeeded;
+                        runOnUiThread(() -> {
+                            reopeningSetup = false;
+                            if (isFinishing() || isDestroyed()) return;
+                            if (ready) {
+                                startActivity(new Intent(this, MainActivity.class)
+                                        .setAction(MainActivity.ACTION_GUEST_SETUP)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                                finish();
+                            } else {
+                                android.widget.Toast.makeText(this, R.string.settings_guest_setup_failed,
+                                        android.widget.Toast.LENGTH_LONG).show();
+                            }
+                        });
+                    }, "reopen guest setup").start();
+                }).show();
     }
 
     /**

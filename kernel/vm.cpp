@@ -2,6 +2,9 @@
 
 #include "vm.h"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <atomic>
 #include <cerrno>
 #include <climits>
@@ -61,27 +64,6 @@ bool overlaps_ro_cache(uint64_t addr, uint64_t len) {
   return lo < n && g_ro_ranges[lo].lo < end;
 }
 
-bool any_used(uint64_t lo_addr, uint64_t hi_addr) {
-  if (hi_addr <= lo_addr) return false;
-  uint64_t p = (lo_addr - kGuestLo) / kPage;
-  uint64_t end = (hi_addr - kGuestLo) / kPage;
-  uint64_t w = p >> 6, w_end = end >> 6;
-  if (w == w_end) {
-    uint64_t mask = ((1ull << (end - p)) - 1) << (p & 63);
-    return (g_bits[w] & mask) != 0;
-  }
-  if (p & 63) {
-    if (g_bits[w] & (~0ull << (p & 63))) return true;
-    ++w;
-  }
-  for (; w < w_end; ++w)
-    if (g_bits[w]) return true;
-  if (end & 63) {
-    if (g_bits[w_end] & ((1ull << (end & 63)) - 1)) return true;
-  }
-  return false;
-}
-
 struct Guard {
   Guard() {
     while (g_lock.test_and_set(std::memory_order_acquire)) {
@@ -119,8 +101,9 @@ uint64_t first_used_in_range(uint64_t p, uint64_t n) {
   return UINT64_MAX;
 }
 
-void set_range_bits(uint64_t p, uint64_t n, bool v) {
-  if (!n) return;
+template <bool exec_reset = false>
+bool set_range(uint64_t p, uint64_t n, bool v) {
+  if (!n) return false;
   uint64_t end = p + n;
   uint64_t w = p >> 6, w_end = end >> 6;
   uint64_t delta = 0;
@@ -148,34 +131,68 @@ void set_range_bits(uint64_t p, uint64_t n, bool v) {
       ++w;
     }
     const uint64_t fill = v ? ~0ull : 0ull;
-    for (; w < w_end; ++w) {
-      uint64_t old = g_bits[w];
+    auto apply_word = [&](uint64_t index) {
+      uint64_t old = g_bits[index];
       if (old != fill) {
-        g_bits[w] = fill;
+        g_bits[index] = fill;
         delta += static_cast<uint64_t>(__builtin_popcountll(v ? ~old : old));
       }
+    };
+#if defined(__aarch64__)
+    if constexpr (exec_reset) {
+      // Most of the bitmap keeps its old value across exec. Skip groups of words
+      // that already match, leaving those pages shared with the parent after fork.
+      const uint64x2_t expected = vdupq_n_u64(fill);
+      for (; w_end - w >= 8; w += 8) {
+        const auto* bits = g_bits + w;
+        const uint64x2_t a = veorq_u64(vld1q_u64(bits), expected);
+        const uint64x2_t b = veorq_u64(vld1q_u64(bits + 2), expected);
+        const uint64x2_t c = veorq_u64(vld1q_u64(bits + 4), expected);
+        const uint64x2_t d = veorq_u64(vld1q_u64(bits + 6), expected);
+        const uint64x2_t changed = vorrq_u64(vorrq_u64(a, b), vorrq_u64(c, d));
+        if (vmaxvq_u32(vreinterpretq_u32_u64(changed)) == 0) continue;
+        for (uint64_t index = w; index < w + 8; ++index) apply_word(index);
+      }
     }
+#endif
+    for (; w < w_end; ++w) apply_word(w);
     if (end & 63) apply(w_end, (1ull << (end & 63)) - 1);
   }
   if (delta) {
     if (v) g_used_pages.fetch_add(delta, std::memory_order_relaxed);
     else g_used_pages.fetch_sub(delta, std::memory_order_relaxed);
   }
+  return delta != 0;
 }
-
-void set_range(uint64_t p, uint64_t n, bool v) { set_range_bits(p, n, v); }
 
 // Clears allocator bits in [lo, hi) while leaving [kNestingStart, kNestingEnd) marked used,
 // keeping the nesting range's bitmap pages untouched and shared across forks.
-void clear_outside_nesting(uint64_t lo, uint64_t hi) {
+bool clear_outside_nesting(uint64_t lo, uint64_t hi) {
+  bool cleared = false;
   if (lo < kNestingStart) {
     uint64_t end = hi < kNestingStart ? hi : kNestingStart;
-    set_range((lo - kGuestLo) / kPage, (end - lo) / kPage, false);
+    cleared = set_range<true>((lo - kGuestLo) / kPage, (end - lo) / kPage, false);
   }
   if (hi > kNestingEnd) {
     uint64_t start = lo > kNestingEnd ? lo : kNestingEnd;
-    set_range((start - kGuestLo) / kPage, (hi - start) / kPage, false);
+    cleared |= set_range<true>((start - kGuestLo) / kPage, (hi - start) / kPage, false);
   }
+  return cleared;
+}
+
+void reset_gap(uint64_t lo, uint64_t hi) {
+  bool had_mapping = clear_outside_nesting(lo, hi);
+  if (!had_mapping) {
+    // The nesting region's bits survive the clear, but exec still drops its mappings.
+    const uint64_t nest_lo = lo > kNestingStart ? lo : kNestingStart;
+    const uint64_t nest_hi = hi < kNestingEnd ? hi : kNestingEnd;
+    had_mapping = nest_hi > nest_lo &&
+                  first_used_in_range((nest_lo - kGuestLo) / kPage,
+                                      (nest_hi - nest_lo) / kPage) != UINT64_MAX;
+  }
+  if (had_mapping)
+    mmap(reinterpret_cast<void*>(lo), hi - lo, PROT_NONE,
+         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
 }
 
 }  // namespace
@@ -198,7 +215,7 @@ void reset() {
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   // (Not memset: untouched pages of the map stay shared with the parent.)
   clear_outside_nesting(kGuestLo, g_guest_hi);
-  set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
+  set_range<true>((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   g_alloc_cur = 0;
   g_heap_cur = 0;
   g_lock.clear();
@@ -211,30 +228,18 @@ void reset_keeping(const Range* kept, int nkept) {
   memobj::reset_local();
   uint64_t cur = kGuestLo;
   for (int i = 0; i < nkept; ++i) {
-    if (kept[i].lo > cur) {
-      if (any_used(cur, kept[i].lo)) {
-        mmap(reinterpret_cast<void*>(cur), kept[i].lo - cur, PROT_NONE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-      }
-      clear_outside_nesting(cur, kept[i].lo);
-    }
+    if (kept[i].lo > cur) reset_gap(cur, kept[i].lo);
     if (kept[i].hi > cur) cur = kept[i].hi;
   }
-  if (cur < g_guest_hi) {
-    if (any_used(cur, g_guest_hi)) {
-      mmap(reinterpret_cast<void*>(cur), g_guest_hi - cur, PROT_NONE,
-           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-    }
-    clear_outside_nesting(cur, g_guest_hi);
-  }
+  if (cur < g_guest_hi) reset_gap(cur, g_guest_hi);
   g_alloc_cur = 0;
   g_heap_cur = 0;
   g_lock.clear();
   g_reclaim = {};
   g_reclaim_lock.clear();
-  set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
+  set_range<true>((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   for (int i = 0; i < nkept; ++i)
-    set_range((kept[i].lo - kGuestLo) / kPage, (kept[i].hi - kept[i].lo) / kPage, true);
+    set_range<true>((kept[i].lo - kGuestLo) / kPage, (kept[i].hi - kept[i].lo) / kPage, true);
   memobj::bump_maps_gen();
 }
 

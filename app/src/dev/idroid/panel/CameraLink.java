@@ -23,6 +23,7 @@ import android.net.LocalSocketAddress;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Surface;
 import java.io.Closeable;
@@ -52,15 +53,23 @@ final class CameraLink implements Closeable {
         final boolean front;
         /** The back camera at its widest zoom ratio, the guest's "Back Ultra Wide Camera". */
         final boolean wide;
+        final boolean previewAck;
+        final long connectedAt = SystemClock.elapsedRealtime();
+        // Camera handler owns the credit. An open/release of the Android camera keeps the
+        // same credit because a frame already written to this socket may still be in the guest.
+        boolean previewOutstanding;
+        boolean firstPreview = true;
         // Camera handler only. Each shutter byte needs its own frame on a preview-only stream.
         int pendingPreviewShots;
         // The guest reads the frame sizes once, at the start of its connection: what it was
         // told, as the streams deliver them (before rotation), for every camera opened after.
         Size sentPreview, sentStill;
-        Client(LocalSocket socket, boolean front, boolean wide) {
+        Client(LocalSocket socket, int mode) {
             this.socket = socket;
-            this.front = front;
-            this.wide = wide;
+            previewAck = mode >= 8;
+            int lens = previewAck ? mode - 3 : mode;
+            front = lens == 7;
+            wide = lens == 6;
         }
     }
 
@@ -73,8 +82,8 @@ final class CameraLink implements Closeable {
     /** Android's camera went from under an open stream: open it again on the next resume. */
     private volatile boolean lost;
     private Client activeClient;
-    /** Camera handler only. Counts the opens and releases: a callback of an earlier one is stale. */
-    private int generation;
+    /** The camera handler counts opens and releases; the sender checks for stale previews. */
+    private volatile int generation;
     /** Timed retries, and hardware errors, since the last frame or resume. */
     private volatile int retries, errors;
     private static final int LIMIT = 5;
@@ -94,6 +103,8 @@ final class CameraLink implements Closeable {
     /** The name the guest's ultrawide lens has in the capabilities and the D27 profile. */
     static final String ULTRA_WIDE = "Back Ultra Wide Camera";
     private int copyRotation;
+    private boolean realtimeTimestamps;
+    private static final long MAX_PREVIEW_QUEUE_MS = 125;
 
     CameraLink(Activity activity) throws IOException {
         this.activity = activity;
@@ -132,9 +143,9 @@ final class CameraLink implements Closeable {
             if (socket.getPeerCredentials().getUid() != android.os.Process.myUid()) return;
             socket.setSoTimeout(5000);
             int mode = socket.getInputStream().read();
-            if (mode != 5 && mode != 6 && mode != 7) return;
+            if (mode < 5 || mode > 10) return;
             socket.setSoTimeout(0);
-            client = new Client(socket, mode == 7, mode == 6);
+            client = new Client(socket, mode);
             Client previous;
             synchronized (this) {
                 if (closed) return;
@@ -147,14 +158,18 @@ final class CameraLink implements Closeable {
                 disconnect(previous.socket);
             }
             Client active = client;
-            activity.runOnUiThread(() -> {
-                if (closed || current != active) return;
-                if (activity.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
-                    handler.post(() -> open(active));
-                else activity.requestPermissions(new String[]{Manifest.permission.CAMERA}, REQUEST);
+            if (activity.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+                handler.post(() -> open(active));
+            else activity.runOnUiThread(() -> {
+                if (!closed && current == active)
+                    activity.requestPermissions(new String[]{Manifest.permission.CAMERA}, REQUEST);
             });
-            while (socket.getInputStream().read() == 1)
-                handler.post(() -> captureStill(active));
+            for (int command; (command = socket.getInputStream().read()) != -1; ) {
+                if (command == 1) handler.post(() -> captureStill(active));
+                else if (command == 2 && active.previewAck)
+                    handler.post(() -> active.previewOutstanding = false);
+                else break;
+            }
         } catch (IOException e) {
             if (!closed) Log.w("iDroidCamera", "Capture connection closed", e);
         } finally {
@@ -211,6 +226,8 @@ final class CameraLink implements Closeable {
                         cameraRotation = rotation;
                         zoomRatio = zoom;
                         copyRotation = softwareRotation;
+                        realtimeTimestamps = Integer.valueOf(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME)
+                                .equals(info.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE));
                         startPreview(client, sizes, info);
                     }
                     @Override public void onDisconnected(CameraDevice device) {
@@ -523,46 +540,73 @@ final class CameraLink implements Closeable {
 
     private ImageReader makeReader(Client client, OutputStream out, Size size, int tag) {
         int width = size.getWidth(), height = size.getHeight(), rotation = copyRotation;
+        final int opened = generation;
+        final boolean compareTimestamps = realtimeTimestamps;
         int payload = 1 + Long.BYTES;
-        byte[] frame = new byte[payload + width * height * 3 / 2];
         CameraYuv yuv = new CameraYuv(width, height, rotation);
-        frame[0] = (byte) tag;
-        ByteBuffer header = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
         // Still capture serializes one frame in flight (sending && tag == 1 returns), so
         // 2 buffers suffice for the still reader while preview keeps 3 for smooth draining.
         int maxImages = tag == 1 ? 2 : 3;
         ImageReader images = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, maxImages);
         images.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
             private boolean sending;
+            private byte[] frame;
+            private ByteBuffer header;
 
             @Override public void onImageAvailable(ImageReader source) {
-                if (current != client || (source != reader && source != stillReader)) return;
+                if (paused || current != client || (source != reader && source != stillReader)) return;
                 if (sending && tag == 1) return;
+                final long acquiredAt;
+                final long sensorAge;
                 try (Image image = tag == 1 ? source.acquireNextImage() : source.acquireLatestImage()) {
                     // Always drain preview buffers, even while the guest is busy consuming the last frame.
                     if (image == null || sending) return;
                     retries = errors = 0;
-                    header.putLong(1, image.getTimestamp());
+                    boolean preview = tag == 0 && client.pendingPreviewShots == 0;
+                    if (preview && client.previewOutstanding) return;
+                    acquiredAt = SystemClock.elapsedRealtime();
+                    long timestamp = image.getTimestamp();
+                    sensorAge = preview && compareTimestamps ? SystemClock.elapsedRealtimeNanos() - timestamp : -1;
+                    // The full-resolution still buffer is only needed after a shutter request.
+                    if (frame == null) {
+                        frame = new byte[payload + width * height * 3 / 2];
+                        header = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN);
+                    }
+                    frame[0] = (byte) (preview ? 0 : 1);
+                    header.putLong(1, timestamp);
                     Image.Plane[] planes = image.getPlanes();
                     Image.Plane y = planes[0], u = planes[1], v = planes[2];
                     yuv.copy(frame, payload,
                             y.getBuffer(), y.getRowStride(), y.getPixelStride(),
                             u.getBuffer(), u.getRowStride(), u.getPixelStride(),
                             v.getBuffer(), v.getRowStride(), v.getPixelStride());
-                    if (tag == 0) {
-                        frame[0] = 0;
-                        if (client.pendingPreviewShots > 0) {
-                            frame[0] = 1;
-                            client.pendingPreviewShots--;
-                        }
-                    }
+                    if (tag == 0 && !preview) client.pendingPreviewShots--;
+                    if (preview && client.previewAck) client.previewOutstanding = true;
                 }
+                final boolean preview = frame[0] == 0;
                 sending = true;
                 sender.post(() -> {
-                    try { out.write(frame); }
+                    long start = SystemClock.elapsedRealtime();
+                    boolean discarded = current != client || (preview && (opened != generation || paused
+                            || (client.previewAck && start - acquiredAt > MAX_PREVIEW_QUEUE_MS)));
+                    try {
+                        if (!discarded) {
+                            out.write(frame);
+                            if (preview && client.firstPreview) {
+                                client.firstPreview = false;
+                                long sentAt = SystemClock.elapsedRealtime();
+                                Log.i("iDroidCamera", "first preview written: " + (sentAt - client.connectedAt)
+                                        + " ms from connection, " + (sentAt - start) + " ms writing; sensor age at copy "
+                                        + (sensorAge >= 0 ? sensorAge / 1_000_000 + " ms" : "unknown"));
+                            }
+                        }
+                    }
                     catch (IOException e) { disconnect(client.socket); }
                     handler.post(() -> {
                         sending = false;
+                        // Only unsent previews return their own credit. A guest ACK cannot
+                        // arrive for a discarded frame, so this cannot clear a newer credit.
+                        if (discarded && preview) client.previewOutstanding = false;
                         if (tag == 1) onImageAvailable(source);
                     });
                 });

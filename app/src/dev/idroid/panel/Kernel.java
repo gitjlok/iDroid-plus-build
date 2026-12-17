@@ -127,13 +127,14 @@ final class Kernel {
         boolean camera = device != Device.PHONE || !safe && c.getSharedPreferences("panel", Context.MODE_PRIVATE)
                 .getBoolean(CameraLink.ENABLED, true);
         GuestFiles.install(c, new File(home, "root"), camera);
+        boot.guestFilesReady(android.os.SystemClock.elapsedRealtime());
         syncAppliedSerial(home, bootSerial);
         // Hardware rendering, where the GPU's host starts.
         PhoneDisplay display = null;
         String macPanelSpec = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
-            int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
+            int quality = prefs.getInt(PhoneDisplay.SCALE, PhoneDisplay.DEFAULT_SCALE);
             try {
                 display = Device.phoneDisplay(c, prefs.getInt(PhoneDisplay.WIDTH, 390), quality).effective(extra);
             } catch (IllegalArgumentException e) {
@@ -141,7 +142,7 @@ final class Kernel {
             }
             // Use the resolved scale, including Battery Saver and command-line overrides.
             // A pre-upgrade installation may have an untracked cache at either scale.
-            int scale = display == null ? 3 : display.scale;
+            int scale = display == null ? PhoneDisplay.DEFAULT_SCALE : display.scale;
             int previous = prefs.getInt("boot-scale", 0);
             if (previous != scale) {
                 if (PhoneDisplay.refreshScale(new File(home, "root"), previous, scale))
@@ -160,13 +161,16 @@ final class Kernel {
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
-        java.util.List<String> gpu = safe ? java.util.Collections.emptyList() : Gpu.start(c, home, display, camera);
+        Gpu.RefreshMode refresh = Gpu.RefreshMode.current(c);
+        java.util.List<String> gpu = safe ? java.util.Collections.emptyList()
+                : Gpu.start(c, home, display, camera, refresh);
+        boot.gpuProbeFinished(android.os.SystemClock.elapsedRealtime());
         cmd.addAll(gpu);
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
         if (cpuDisplay) {
             // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
             // rate is passed here, so that it holds for either way of drawing.
-            int limited = Gpu.limitedRate(c);
+            int limited = Gpu.limitedRate(c, refresh);
             if (limited > 0) {
                 cmd.add("--refresh");
                 cmd.add(String.valueOf(limited));
@@ -190,6 +194,8 @@ final class Kernel {
         }
         int beforeExtra = cmd.size();
         cmd.addAll(extra);
+        if (refresh == Gpu.RefreshMode.FIXED)
+            cmd.add("--fixed-refresh");
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
@@ -426,7 +432,7 @@ final class Kernel {
         for (int i = 0; i + 1 < extra.size(); ) {
             String option = extra.get(i++);
             if (!option.startsWith("-")) break;
-            if ("--no-qos-nice".equals(option)) continue;
+            if (BootStats.optionWidth(option) == 1) continue;
             String value = extra.get(i++);
             if ("--panel-socket".equals(option)) socket = value;
         }
@@ -592,6 +598,29 @@ final class Kernel {
             android.os.SystemClock.sleep(50);
     }
 
+    /** Edit Setup Assistant's preferences with the guest stopped. */
+    static synchronized void reopenSetup(Context c, Device expected) throws IOException, InterruptedException {
+        if (Device.current(c) != expected || !expected.ios() || !hasFirmware(c)
+                || DownloadService.running() || Installer.busy()) {
+            throw new IOException("The selected guest is unavailable");
+        }
+        File tool = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!tool.isFile()) throw new IOException("fwprep is unavailable");
+        restart(c);
+        if (panelAnswers(c)) throw new IOException("The guest is still running");
+        File dir = home(c);
+        Process edit = new ProcessBuilder(tool.getPath(), "setup", "-root", new File(dir, "root").getPath())
+                .redirectErrorStream(true)
+                .redirectOutput(new File(dir, "fwprep-setup.log"))
+                .start();
+        try {
+            if (!edit.waitFor(15, java.util.concurrent.TimeUnit.SECONDS) || edit.exitValue() != 0)
+                throw new IOException("fwprep setup failed");
+        } finally {
+            if (edit.isAlive()) edit.destroyForcibly();
+        }
+    }
+
     /** Whether `value` is a valid non-empty ASCII alphanumeric serial number. */
     static boolean isValidSerial(String value) {
         if (value == null || value.isEmpty() || value.length() > MAX_SERIAL_LENGTH) return false;
@@ -674,7 +703,7 @@ final class Kernel {
                 String v = extra.get(++i);
                 if (v.length() > 63) v = v.substring(0, 63);  // kernel/iokit.cpp g_serial_override[64]
                 effective = v.isEmpty() ? defaultSerial : v;
-            } else if (!"--no-qos-nice".equals(arg) && i + 1 < extra.size()) {
+            } else if (BootStats.optionWidth(arg) == 2 && i + 1 < extra.size()) {
                 i++;  // every other ikernel option takes one value
             }
         }

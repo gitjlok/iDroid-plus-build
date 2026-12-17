@@ -56,6 +56,8 @@ public class BootStatsTest {
             throw new AssertionError("GPU host");
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--no-qos-nice", "--gpu", "@host")))
             throw new AssertionError("GPU host after a flag without a value");
+        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--fixed-refresh", "--gpu", "@host")))
+            throw new AssertionError("GPU host after fixed-refresh flag");
         for (String[] command : new String[][]{
                 {"ikernel", "--no-qos-nice", "--only", "--gpu", "--refresh", "60"},
                 {"ikernel", "--only", "--no-qos-nice", "/bin/example", "--gpu", "socket"},
@@ -70,6 +72,10 @@ public class BootStatsTest {
             if (BootStats.requestsGpu(java.util.Arrays.asList(command))) throw new AssertionError("CPU mode");
         }
         BootStats b = new BootStats(100, 500);
+        b.guestFilesReady(130);
+        b.gpuProbeFinished(160);
+        if (!b.timings().equals("guest_files_ms=30 gpu_probe_ms=60 kernel_started_ms=- panel_connected_ms=-"
+                + " first_frame_sample_ms=- home_ready_ms=-")) throw new AssertionError(b.timings());
         if (b.ended()) throw new AssertionError();
         BootStats failure = new BootStats(100, 0);
         failure.failed = true;

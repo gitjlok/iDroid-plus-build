@@ -13,6 +13,9 @@
 
 #include <algorithm>
 #include <alloca.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -123,9 +126,18 @@ void map_cache_file(const char* host_path, bool first) {
   }
   int wr_file_idx = -1;
   uint32_t moff = rd<uint32_t>(hdr + 0x10), mcount = rd<uint32_t>(hdr + 0x14);
+  constexpr uint32_t kMappingBytes = 32, kBatchMappings = 16;
+  uint8_t mappings[kBatchMappings * kMappingBytes];
+  const uint64_t dyld_entry = first ? rd<uint64_t>(hdr + 0x80) : 0;
   for (uint32_t i = 0; i < mcount; ++i) {
-    uint8_t m[32];
-    if (pread(fd, m, sizeof m, moff + i * 32) != sizeof m) fatal("short read %s", host_path);
+    uint32_t row = i % kBatchMappings;
+    if (!row) {
+      size_t bytes = std::min(kBatchMappings, mcount - i) * kMappingBytes;
+      off_t offset = static_cast<off_t>(moff) + static_cast<off_t>(i) * kMappingBytes;
+      if (pread(fd, mappings, bytes, offset) != static_cast<ssize_t>(bytes))
+        fatal("short read %s", host_path);
+    }
+    const uint8_t* m = mappings + row * kMappingBytes;
     CacheMapping cm{rd<uint64_t>(m), rd<uint64_t>(m + 8), rd<uint64_t>(m + 16),
                     rd<uint32_t>(m + 24), rd<uint32_t>(m + 28)};
     if (!vm::range_in_guest(cm.addr, cm.size)) fatal("cache mapping %#llx outside the guest", (unsigned long long)cm.addr);
@@ -135,6 +147,14 @@ void map_cache_file(const char* host_path, bool first) {
     void* r = mmap(reinterpret_cast<void*>(cm.addr), cm.size, to_host_prot(cm.init_prot),
                    MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(cm.file_off));
     if (r == MAP_FAILED) fatal("map %s @%#llx: %s", host_path, (unsigned long long)cm.addr, strerror(errno));
+    if ((cm.init_prot & 4) && dyld_entry >= cm.addr && dyld_entry - cm.addr < cm.size) {
+      // This code runs on each guest exec. Warm only its entry region in the
+      // reclaimable host page cache while the rest of the cache is mapped.
+      constexpr uint64_t kEntryReadAhead = 512 * 1024;
+      uint64_t entry_offset = dyld_entry - cm.addr;
+      posix_fadvise(fd, cm.file_off + entry_offset,
+                    std::min(kEntryReadAhead, cm.size - entry_offset), POSIX_FADV_WILLNEED);
+    }
     vm::mark(cm.addr, cm.size, true);
     memobj::bump_maps_gen();
     if (first && (!g_cache.base || cm.addr < g_cache.base)) g_cache.base = cm.addr;
@@ -168,7 +188,7 @@ void map_cache_file(const char* host_path, bool first) {
     memcpy(g_cache.uuid, hdr + 0x58, 16);
     // dyldInCacheMH / dyldInCacheEntry (dyld_cache_header offsets 0x78/0x80, dyld-1378)
     g_cache.dyld_mh = rd<uint64_t>(hdr + 0x78);
-    g_cache.dyld_entry = rd<uint64_t>(hdr + 0x80);
+    g_cache.dyld_entry = dyld_entry;
     g_cache.size = rd<uint64_t>(hdr + 0xE8);  // sharedRegionSize
     g_cache.dynamic_offset = rd<uint64_t>(hdr + 0x1F0);
     g_cache.dynamic_size = rd<uint64_t>(hdr + 0x1F8);
@@ -735,7 +755,25 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
   auto* w = reinterpret_cast<uint32_t*>(addr);
   uint64_t n = len / 4, hits = 0;
-  for (uint64_t i = 0; i < n; ++i) {
+  uint64_t i = 0;
+#if defined(__aarch64__)
+  // The two MRS encodings differ only in bit 5 above the destination register.
+  // Screen four words at a time. Most text pages have no matches and stay shared.
+  const uint32x4_t match_mask = vdupq_n_u32(0xFFFFFFC0u);
+  const uint32x4_t match_value = vdupq_n_u32(kMrsTpidrEl0);
+  for (; n - i >= 4; i += 4) {
+    uint32x4_t instructions = vld1q_u32(w + i);
+    uint32x4_t matches = vceqq_u32(vandq_u32(instructions, match_mask), match_value);
+    if (vmaxvq_u32(matches) == 0) continue;
+    for (uint64_t j = i; j < i + 4; ++j) {
+      uint32_t insn = w[j];
+      if ((insn & 0xFFFFFFC0u) != kMrsTpidrEl0) continue;
+      w[j] = (insn & 0x20u ? 0xAA1203E0u : kMovFromXzr) | (insn & 31);
+      ++hits;
+    }
+  }
+#endif
+  for (; i < n; ++i) {
     if ((w[i] & 0xFFFFFFE0u) == 0xD53BD060u) {
       w[i] = 0xAA1203E0u | (w[i] & 31);
       ++hits;
@@ -770,34 +808,55 @@ static void find_dyld_info(const uint8_t* seg, uint32_t cmdsize, uint64_t mapped
   }
 }
 
-static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
+ImageFile::ImageFile(const char* guest_path) {
+  error = path::resolve(guest_path, true, host, canonical);
+  if (error) return;
+  fd = ::open(host, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    error = darwin::err(errno);
+  } else if (fstat(fd, &metadata) < 0) {
+    error = darwin::err(errno);
+    close();
+  }
+}
+
+ImageFile::~ImageFile() { close(); }
+
+void ImageFile::close() {
+  if (fd >= 0) ::close(std::exchange(fd, -1));
+}
+
+static int map_macho(const ImageFile& file, uint32_t filetype, Image* out) {
   *out = Image{};
-  char host[path::kMax], canonical[path::kMax];
-  if (int e = path::resolve(guest_path, true, host, canonical)) return e;
-  int fd = open(host, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return darwin::err(errno);
-  struct stat st;
-  fstat(fd, &st);
+  if (file.error) return file.error;
+  const int fd = file.fd;
+  const struct stat& st = file.metadata;
   uint64_t base = 0, limit = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
-  uint8_t fat[8];
-  if (pread(fd, fat, 8, 0) == 8) {
-    uint32_t magic = be32(fat);
+  // The first block usually holds the Mach-O header and most or all of its load commands.
+  uint8_t block[4096];
+  ssize_t block_bytes = pread(fd, block, sizeof block, 0);
+  if (block_bytes >= 8) {
+    uint32_t magic = be32(block);
     if (magic == 0xCAFEBABE || magic == 0xCAFEBABF) {
       bool wide = magic == 0xCAFEBABF;
-      uint32_t n = be32(fat + 4), entsize = wide ? 32 : 20;
+      uint32_t n = be32(block + 4), entsize = wide ? 32 : 20;
       std::vector<uint8_t> arch(entsize);
       bool found = false;
       // Universal Mac binaries can carry both arm64 and arm64e. Keep the first
       // usable arm64 slice as a fallback while looking for the native arm64e one.
       const uint64_t file_size = limit;
       for (uint32_t i = 0; i < n; ++i) {
-        if (pread(fd, arch.data(), entsize, 8 + static_cast<off_t>(i) * entsize) !=
-            static_cast<ssize_t>(entsize))
+        off_t offset = 8 + static_cast<off_t>(i) * entsize;
+        const uint8_t* record = arch.data();
+        if (offset + entsize <= block_bytes) {
+          record = block + offset;
+        } else if (pread(fd, arch.data(), entsize, offset) != static_cast<ssize_t>(entsize)) {
           break;
-        if (be32(arch.data()) != 0x0100000C) continue;
-        uint64_t off = wide ? be64(arch.data() + 8) : be32(arch.data() + 8);
-        uint64_t size = wide ? be64(arch.data() + 16) : be32(arch.data() + 12);
-        bool arm64e = (be32(arch.data() + 4) & 0x00ffffff) == 2;
+        }
+        if (be32(record) != 0x0100000C) continue;
+        uint64_t off = wide ? be64(record + 8) : be32(record + 8);
+        uint64_t size = wide ? be64(record + 16) : be32(record + 12);
+        bool arm64e = (be32(record + 4) & 0x00ffffff) == 2;
         if ((!found || arm64e) && off <= file_size && size <= file_size - off) {
           base = off;
           limit = size;
@@ -805,34 +864,38 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (arm64e || !identity::mac()) break;
         }
       }
-      if (!found) { close(fd); return 8; }
-      ILOG(kLoad, "fat %s: slice at %#llx+%#llx", guest_path, (unsigned long long)base,
+      if (!found) return 8;
+      ILOG(kLoad, "fat %s: slice at %#llx+%#llx", file.canonical, (unsigned long long)base,
            (unsigned long long)limit);
+      if (base && limit >= macho::kHeaderSize)
+        block_bytes = pread(fd, block, std::min<uint64_t>(sizeof block, limit), static_cast<off_t>(base));
     }
   }
-  uint8_t hdr[macho::kHeaderSize];
-  if (limit < macho::kHeaderSize ||
-      pread(fd, hdr, sizeof hdr, static_cast<off_t>(base)) != sizeof hdr) {
-    close(fd);
+  if (limit < macho::kHeaderSize || block_bytes < static_cast<ssize_t>(macho::kHeaderSize)) {
     return 8;  // ENOEXEC
   }
-  const macho::Header header = macho::parse_header(hdr);
+  const macho::Header header = macho::parse_header(block);
   if (header.magic != macho::kMagic64 || header.cputype != macho::kCpuTypeArm64 ||
       header.filetype != filetype) {
-    close(fd);
     return 8;  // ENOEXEC
   }
   // The header states the command table's size; it has to be in the slice, and the
   // commands inside it (XNU checks both before it reads any command).
   uint32_t ncmds = header.ncmds, sizeofcmds = header.sizeofcmds;
   if (!macho::commands_in_file(sizeofcmds, limit)) {
-    close(fd);
     return 8;  // ENOEXEC
   }
-  std::vector<uint8_t> command_bytes(sizeofcmds);
-  uint8_t* cmds = command_bytes.data();
-  if (pread(fd, cmds, sizeofcmds, static_cast<off_t>(base) + macho::kHeaderSize) !=
-      static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
+  std::vector<uint8_t> command_bytes;
+  const uint8_t* cmds = block + macho::kHeaderSize;
+  const size_t available = block_bytes - macho::kHeaderSize;
+  if (sizeofcmds > available) {
+    command_bytes.resize(sizeofcmds);
+    memcpy(command_bytes.data(), cmds, available);
+    const size_t remaining = sizeofcmds - available;
+    if (pread(fd, command_bytes.data() + available, remaining, static_cast<off_t>(base) + block_bytes) !=
+        static_cast<ssize_t>(remaining)) return 8;
+    cmds = command_bytes.data();
+  }
   uint64_t mh = 0, entry = 0;
   uint32_t platform = 2;
   const long host_page = sysconf(_SC_PAGESIZE);
@@ -844,9 +907,9 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     uint64_t lo = ~0ull, hi = 0;
     for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
       uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
-      if (!size) { close(fd); return 8; }
+      if (!size) return 8;
       if (cmd == 0x19 /* LC_SEGMENT_64 */) {
-        if (size < 72 /* sizeof(segment_command_64) */) { close(fd); return 8; }
+        if (size < 72 /* sizeof(segment_command_64) */) return 8;
         uint64_t seg_vm = rd<uint64_t>(cmds + off + 24);
         uint64_t seg_sz = rd<uint64_t>(cmds + off + 32);
         if (seg_sz && seg_vm >= vm::kGuestLo) {
@@ -872,9 +935,9 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     uint64_t total = 0;
     for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
       uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
-      if (!size) { close(fd); return 8; }
+      if (!size) return 8;
       if (cmd == 0x19 /* LC_SEGMENT_64 */) {
-        if (size < 72 /* sizeof(segment_command_64) */) { close(fd); return 8; }
+        if (size < 72 /* sizeof(segment_command_64) */) return 8;
         uint64_t end = rd<uint64_t>(cmds + off + 24) + rd<uint64_t>(cmds + off + 32);
         if (end > total) total = end;
       }
@@ -882,12 +945,12 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     }
     uint64_t aligned_total = vm::round_up(total);
     slide = vm::allocate(aligned_total + vm::kPage, 0x104000000ull);
-    if (!slide) { close(fd); return 12; }
+    if (!slide) return 12;
     dyld_tramp = slide + aligned_total;
   }
   for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
     uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
-    if (!size) { close(fd); return 8; }
+    if (!size) return 8;
     if (cmd == 0x32 /* LC_BUILD_VERSION */ && size >= 12) {
       platform = rd<uint32_t>(cmds + off + 8);
     }
@@ -896,7 +959,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       entry = rd<uint64_t>(cmds + off + 16 + 32 * 8) + slide;  // pc after x0..x28, fp, lr, sp
     }
     if (cmd == 0x19 /* LC_SEGMENT_64 */) {
-      if (size < 72 /* sizeof(segment_command_64) */) { close(fd); return 8; }
+      if (size < 72 /* sizeof(segment_command_64) */) return 8;
       const uint8_t* c = cmds + off;
       char name[17] = {};
       memcpy(name, c + 8, 16);
@@ -904,15 +967,15 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       uint64_t fileoff = rd<uint64_t>(c + 40), filesize = rd<uint64_t>(c + 48);
       uint32_t initprot = rd<uint32_t>(c + 60);
       if (vmsize && vmaddr >= vm::kGuestLo) {
-        if (!vm::range_in_guest(vmaddr, vmsize)) { close(fd); return 8; }
+        if (!vm::range_in_guest(vmaddr, vmsize)) return 8;
         uint64_t mapped = 0;
         if (filesize) {
-          if (base && (fileoff > limit || filesize > limit - fileoff)) { close(fd); return 8; }
+          if (base && (fileoff > limit || filesize > limit - fileoff)) return 8;
           mapped = (filesize + host_page - 1) & ~(host_page - 1);
           int prot = to_host_prot(initprot) | (initprot ? PROT_READ : 0);
           void* r = mmap(reinterpret_cast<void*>(vmaddr), mapped, prot | PROT_WRITE,
                          MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(base + fileoff));
-          if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
+          if (r == MAP_FAILED) return darwin::err(errno);
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
             rewrite_tpidrro(vmaddr, filesize);
@@ -951,7 +1014,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
         if (vmsize > mapped) {
           void* r = mmap(reinterpret_cast<void*>(vmaddr + mapped), vmsize - mapped,
                          to_host_prot(initprot), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-          if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
+          if (r == MAP_FAILED) return darwin::err(errno);
         }
         vm::mark(vmaddr, vmsize, true);
         memobj::bump_maps_gen();
@@ -962,23 +1025,26 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     }
     off += size;
   }
-  close(fd);
   if (!mh) return 8;
   out->mh = mh;
   out->entry = entry;
   out->platform = platform;
   if (filetype == 2 && platform) g_platform = platform;
-  const uint32_t dev = static_cast<uint32_t>(trap::volume_dev(host));
-  register_file(dev, st.st_ino, canonical);
+  const uint32_t dev = static_cast<uint32_t>(trap::volume_dev(file.host));
+  register_file(dev, st.st_ino, file.canonical);
   out->dev = dev;
   out->ino = st.st_ino;
   return 0;
 }
 
-int map_executable(const char* guest_path, Image* out) { return map_macho(guest_path, 2, out); }
-int map_dylinker(const char* guest_path, Image* out) { return map_macho(guest_path, 7, out); }
+int map_executable(const ImageFile& file, Image* out) { return map_macho(file, 2, out); }
 
-uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const char* const* argv,
+int map_dylinker(const char* guest_path, Image* out) {
+  ImageFile file(guest_path);
+  return map_macho(file, 7, out);
+}
+
+uint64_t build_stack(const Image& exe, const char* canonical_path, int argc, const char* const* argv,
                      const char* const* envp, uint64_t* stack_lo, uint64_t* stack_hi, uint32_t main_thread_port) {
   // iOS: a 1 MiB main stack just below the shared region's neighbourhood; we take 8 MiB.
   constexpr uint64_t kSize = kMainStackSize;
@@ -1000,11 +1066,8 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   // caller path (/var/containers/...). Frameworks such as Meta's PNGraphQLModel match
   // _dyld_get_image_name(i) against NSBundle.mainBundle.bundlePath (which is canonicalized);
   // passing /var/... caused every app-bundle image to miss the prefix check.
-  char host[path::kMax], canonical[path::kMax];
-  const char* exe_path =
-      path::resolve(guest_path, true, host, canonical) == 0 ? canonical : guest_path;
   char exec_apple[path::kMax + 32];
-  snprintf(exec_apple, sizeof exec_apple, "executable_path=%s", exe_path);
+  snprintf(exec_apple, sizeof exec_apple, "executable_path=%s", canonical_path);
   char apple[12][160];
   int napple = 0;
   snprintf(apple[napple++], 160, "ptr_munge=0x%llx", (unsigned long long)rnd[0]);

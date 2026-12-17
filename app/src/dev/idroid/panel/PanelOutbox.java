@@ -22,20 +22,44 @@ final class PanelOutbox {
         final boolean hasTime;
         final long nanos;
         final byte[] payload;
+        final int magic, finger, phase;
+        final float x, y;
 
         Event(boolean hasTime, long nanos, byte[] payload) {
             this.hasTime = hasTime;
             this.nanos = nanos;
             this.payload = payload;
+            magic = finger = phase = 0;
+            x = y = 0;
+        }
+
+        Event(long nanos, int magic, int finger, int phase, float x, float y) {
+            hasTime = true;
+            this.nanos = nanos;
+            payload = null;
+            this.magic = magic;
+            this.finger = finger;
+            this.phase = phase;
+            this.x = x;
+            this.y = y;
+        }
+
+        int length() {
+            return payload != null ? payload.length : 20;
         }
     }
 
     private final ArrayDeque<Event> inputQueue = new ArrayDeque<>();
     private final ArrayDeque<Event> sensorQueue = new ArrayDeque<>();
+    private ByteBuffer wire;
     private long sentTime;
 
     void enqueueInput(boolean hasTime, long nanos, byte[] payload) {
         inputQueue.addLast(new Event(hasTime, nanos, payload));
+    }
+
+    void enqueueTouch(long nanos, int magic, int finger, int phase, float x, float y) {
+        inputQueue.addLast(new Event(nanos, magic, finger, phase, x, y));
     }
 
     boolean enqueueSensor(long nanos, byte[] payload) {
@@ -61,25 +85,34 @@ final class PanelOutbox {
      * Requires `batch.length` to be at least `TIME_SIZE + max_payload_size` (68 bytes).
      */
     int drainBatch(byte[] batch) {
+        if (wire == null || wire.array() != batch) {
+            wire = ByteBuffer.wrap(batch).order(ByteOrder.LITTLE_ENDIAN);
+        }
         ArrayDeque<Event> q = !inputQueue.isEmpty() ? inputQueue : sensorQueue;
         int len = 0;
         while (!q.isEmpty()) {
             Event next = q.peekFirst();
             boolean emitTime = next.hasTime && next.nanos != sentTime;
-            int need = (emitTime ? TIME_SIZE : 0) + next.payload.length;
+            int payloadSize = next.length();
+            int need = (emitTime ? TIME_SIZE : 0) + payloadSize;
             if (len > 0 && len + need > batch.length) break;
             if (need > batch.length) {
                 throw new IllegalArgumentException("batch buffer too small: " + batch.length + " < " + need);
             }
             q.pollFirst();
             if (emitTime) {
-                ByteBuffer.wrap(batch, len, TIME_SIZE).order(ByteOrder.LITTLE_ENDIAN)
-                        .putInt(TIME).putLong(next.nanos).putLong(0);
+                wire.position(len);
+                wire.putInt(TIME).putLong(next.nanos).putLong(0);
                 len += TIME_SIZE;
                 sentTime = next.nanos;
             }
-            System.arraycopy(next.payload, 0, batch, len, next.payload.length);
-            len += next.payload.length;
+            if (next.payload != null) {
+                System.arraycopy(next.payload, 0, batch, len, payloadSize);
+            } else {
+                wire.position(len);
+                wire.putInt(next.magic).putInt(next.finger).putInt(next.phase).putFloat(next.x).putFloat(next.y);
+            }
+            len += payloadSize;
         }
         return len;
     }

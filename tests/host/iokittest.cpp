@@ -108,6 +108,7 @@ static struct {
 
 namespace hostlink {
 int g_refresh_hz = 60;
+bool g_fixed_refresh = false;
 static InputSink deliver_input;
 void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
@@ -150,6 +151,7 @@ bool enabled() { return false; }
 
 static uint8_t g_fake_cursor_bgra[128 * 128 * 4];
 static uint8_t g_fake_desktop_bgra[64 * 64 * 4];
+static unsigned g_desktop_holds;
 
 namespace iosurface {
 bool hold(uint32_t id, Props* out, void** base) {
@@ -168,6 +170,7 @@ bool hold(uint32_t id, Props* out, void** base) {
     return true;
   }
   if (id == 7) {
+    ++g_desktop_holds;
     *out = Props{};
     out->width = 64;
     out->height = 64;
@@ -182,7 +185,9 @@ bool hold(uint32_t id, Props* out, void** base) {
   }
   return false;
 }
-void unhold(uint32_t) {}
+void unhold(uint32_t id) {
+  if (id == 7) --g_desktop_holds;
+}
 void cpu_reads(uint32_t) {}
 void cpu_writes(uint32_t) {}
 int32_t method(uint32_t, const std::vector<uint64_t>&, const std::string&, const Props*,
@@ -748,6 +753,7 @@ int main() {
   const int32_t zero_dst[4] = {0, 0, 0, 0};
   expect("SwapEnd desktop-only preserves cursor", sendSwap(d_ids, zero_dst, 1), 0);
   expect("desktop swap ran present", g_changed_calls, 1);
+  expect("desktop retains only its scanout hold after a swap", g_desktop_holds, 1);
   expect("cursor still visible after desktop swap", g_cursor_rec.visible ? 1 : 0, 1);
 
   const uint32_t move_ids[5] = {3, 7, 9, 0, 0};
@@ -760,6 +766,7 @@ int main() {
   const uint32_t both_ids[5] = {4, 7, 9, 0, 0};
   expect("SwapEnd desktop and cursor", sendSwap(both_ids, c_dst1, 3), 0);
   expect("combined swap presented desktop", g_changed_calls, 2);
+  expect("combined swap releases its temporary desktop hold", g_desktop_holds, 1);
   expect("combined swap moved cursor", g_cursor_rec.x, 100);
 
   const uint32_t h_ids[5] = {5, 7, 0, 0, 0};

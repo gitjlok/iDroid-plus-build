@@ -1304,7 +1304,7 @@ void reset_local() {
   g_regions.reset(false);
   g_copy_busy.clear(std::memory_order_relaxed);
   g_local_lock.clear(std::memory_order_relaxed);
-  memset(g_local, 0, sizeof g_local);
+  // Only the active prefix is read. New entries overwrite the entire slot.
   g_local_used = 0;
   g_local_count.store(0, std::memory_order_relaxed);
   g_cow_count.store(0, std::memory_order_relaxed);

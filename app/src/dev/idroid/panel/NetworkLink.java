@@ -4,7 +4,6 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.net.ConnectivityManager;
-import android.os.Build;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
@@ -32,6 +31,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     }
 
     static synchronized void start(Context context, File home) {
+        AndroidDns.start(context);
         ConnectivityManager cm = context.getApplicationContext().getSystemService(ConnectivityManager.class);
         if (cm == null || (current != null && current.file.getParentFile().equals(home))) return;
         try {

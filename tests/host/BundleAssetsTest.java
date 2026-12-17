@@ -7,10 +7,16 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
+import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.Set;
+import java.util.jar.Attributes;
+import java.util.jar.Manifest;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -42,6 +48,55 @@ public final class BundleAssetsTest {
         Files.walk(root).sorted(Comparator.reverseOrder()).forEach(p -> {
             try { Files.deleteIfExists(p); } catch (IOException ignored) { }
         });
+    }
+
+    private static void checkPackageDigest(Path tmp) throws Exception {
+        File apk = tmp.resolve("digest.apk").toFile();
+        File root = tmp.resolve("digest").toFile();
+        String prefix = "assets/graphics/";
+        String binary = prefix + "renderer";
+        byte[] contents = Arrays.copyOf(MACHO_64, 150003);
+        contents[contents.length - 1] = 71;
+        byte[] damaged = contents.clone();
+        damaged[damaged.length - 1] ^= 1;
+
+        Manifest index = new Manifest();
+        index.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+        Attributes digest = new Attributes();
+        digest.putValue("SHA-256-Digest", Base64.getEncoder().encodeToString(
+                MessageDigest.getInstance("SHA-256").digest(contents)));
+        index.getEntries().put(binary, digest);
+        Attributes malformed = new Attributes();
+        malformed.putValue("SHA-256-Digest", "!" + digest.getValue("SHA-256-Digest").substring(1));
+        index.getEntries().put(prefix + "malformed", malformed);
+        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(apk))) {
+            out.putNextEntry(new ZipEntry("META-INF/MANIFEST.MF"));
+            index.write(out);
+            out.closeEntry();
+            addEntry(out, binary, contents);
+            addEntry(out, prefix + "malformed", contents);
+            addEntry(out, prefix + "missing", contents);
+        }
+        BundleAssets.ModeSetter chmod = (file, mode) -> {
+            if (!file.setExecutable((mode & 0111) != 0, false)) throw new IOException(file.toString());
+        };
+        check(BundleAssets.installFromPackage(apk, prefix, root, false, chmod) == 3);
+        Path renderer = root.toPath().resolve("renderer");
+        Object unchanged = Files.readAttributes(renderer, BasicFileAttributes.class).fileKey();
+        check(BundleAssets.installFromPackage(apk, prefix, root, false, chmod) == 3);
+        check(unchanged != null && unchanged.equals(
+                Files.readAttributes(renderer, BasicFileAttributes.class).fileKey()));
+        for (String name : new String[]{"renderer", "malformed", "missing"}) {
+            Path file = root.toPath().resolve(name);
+            Files.write(file, damaged);
+            check(file.toFile().setExecutable(false, false));
+        }
+        check(BundleAssets.installFromPackage(apk, prefix, root, false, chmod) == 3);
+        for (String name : new String[]{"renderer", "malformed", "missing"}) {
+            Path file = root.toPath().resolve(name);
+            check(Arrays.equals(contents, Files.readAllBytes(file)));
+            check(Files.isExecutable(file));
+        }
     }
 
     public static void main(String[] args) throws Exception {
@@ -111,7 +166,8 @@ public final class BundleAssetsTest {
             check(BundleAssets.install(apk, "assets/does-not-exist/", missing, false) == 0);
             check(!missing.exists());
 
-            System.out.println("BundleAssetsTest passed: fresh, upgrade 0700/0600 repair, macOS layout, clip exec, traversal");
+            checkPackageDigest(tmp);
+            System.out.println("BundleAssetsTest passed: fresh, permissions, layouts, traversal, package digest and fallback");
         } finally {
             deleteTree(tmp);
         }

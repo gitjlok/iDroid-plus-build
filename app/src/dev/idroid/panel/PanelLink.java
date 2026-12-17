@@ -2,10 +2,11 @@
 
 package dev.idroid.panel;
 
+import android.os.Process;
+
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
-import java.io.OutputStream;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -55,7 +56,7 @@ final class PanelLink {
         /** A frame: width * height RGBA pixels, valid until return. True if the bitmap path used it. */
         boolean onFrame(int width, int height, ByteBuffer pixels);
         /** Power and maximum refresh rate from the same display notification. */
-        void onPower(PanelLink source, boolean on, int hz);
+        void onPower(PanelLink source, boolean on, int hz, boolean fixedRefresh);
         void onConnection(PanelLink source, boolean connected);
         default void onCursorImage(int width, int height, ByteBuffer pixels) {}
         default void onCursorPos(int x, int y, int w, int h, int panelW, int panelH, boolean visible) {}
@@ -154,7 +155,11 @@ final class PanelLink {
             }
         }
         if (refresh) sensors.refreshOrientation();
-        sendInput(true, nanos, packet(trackpad ? TRACKPAD : TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+        synchronized (queueLock) {
+            if (!running || socket == null) return;
+            outbox.enqueueTouch(nanos, trackpad ? TRACKPAD : TOUCH, finger, phase, x, y);
+            queueLock.notify();
+        }
     }
 
     /** An Apple Pencil stylus pose and sample (hostlink.h), taken at `nanos` of the monotonic clock. */
@@ -294,6 +299,7 @@ final class PanelLink {
     private void readLoop() {
         ByteBuffer cursorPixels = null;
         byte[] header = new byte[16];
+        ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
         while (running) {
             boolean notified = false;
             try (HostSocket s = HostSocket.connect(path)) {
@@ -315,10 +321,10 @@ final class PanelLink {
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 while (running) {
                     in.readFully(header);
-                    ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
+                    h.rewind();
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt(), c = h.getInt();
                     if (magic == POWER) {
-                        listener.onPower(this, a != 0, b);
+                        listener.onPower(this, a != 0, b, (c & 1) != 0);
                     } else if (magic == SENSOR_RATE) {
                         sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
@@ -366,6 +372,9 @@ final class PanelLink {
     }
 
     private void writeLoop() {
+        // Touch reports should reach the guest promptly when rendering threads are busy.
+        try { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY); }
+        catch (SecurityException ignored) { }
         byte[] batch = new byte[1024];
         while (true) {
             int len;
@@ -387,9 +396,8 @@ final class PanelLink {
             }
             if (len == 0) continue;
             try {
-                OutputStream out = s.getOutputStream();
-                out.write(batch, 0, len);
-                out.flush();
+                // LocalSocket writes directly to the socket. The guest can read the batch immediately.
+                s.getOutputStream().write(batch, 0, len);
             } catch (IOException e) {
                 if (!running) return;
                 // The reader notices the broken connection and reconnects.

@@ -65,6 +65,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * (onPower). Never raised above it (see saverObserver).
      */
     private volatile int requestedHz;
+    private volatile boolean fixedRefresh;
+    // Main thread only. These settings belong to this window.
+    private boolean fixedWindow;
+    private boolean previousTouchBoost;
+    private boolean previousPowerSavings;
     private volatile boolean saverOn;  // saver as last applied; any thread
     // Battery saver changes, as Settings.Global's low_power: on, this panel's rate
     // requests cap at 60 Hz; off, they go back to the guest's own rate. The guest's
@@ -79,7 +84,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             boolean saver = saverOnNow();
             if (saver == saverOn) return;
             saverOn = saver;
-            applyRate(effectiveHz(saver));
+            applyRateNow();
         }
     };
     private final float defaultAspect;
@@ -148,6 +153,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private Bitmap frame;              // guarded by lock
     private final Matrix frameMatrix = new Matrix();
     private boolean portraitLocked;   // UI thread
+    private int layoutDisplayId = -1; // UI thread, last display geometry used for layout
+    private int layoutRotation, layoutModeWidth, layoutModeHeight;
     private int quarterTurns;          // guarded by lock: 0=portrait, 1=90deg CCW, 2=180deg, 3=90deg CW
     private boolean surfaceReady;      // guarded by lock
     private SurfaceHolder externalHolder;  // guarded by lock; macOS external display when connected
@@ -158,12 +165,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private BootStats stats;
     private long linkBaseline;
 
-    void observe(PanelLink source, BootStats boot, boolean fresh) {
+    private boolean firstSetup;         // guarded by lock
+    private boolean firstSetupFrame;    // guarded by lock
+
+    void observe(PanelLink source, BootStats boot, boolean fresh, boolean first) {
         boolean resetOrientation = false;
+        boolean hasLayerFrame = first && !fresh && DisplayLink.onScreen(this);
         synchronized (lock) {
             if (link != source) return;
             stats = boot;
             linkBaseline = linkFrames;
+            firstSetup = first;
+            firstSetupFrame = hasLayerFrame;
             if (boot != null && !fresh) {
                 boot.resume(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
                 if (orientationSyncedBoot == boot) orientationSynced = true;
@@ -348,7 +361,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** A new boot: the failure the last one ended with goes. */
     void clearFailure() {
         layerFramesAtBoot = DisplayLink.frames();
-        requestedHz = 0;  // the last boot's rate goes with it: the new guest reports its own
         failed = false;
         status = "";
         statusDetail = "";
@@ -358,6 +370,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void setLink(PanelLink link) {
         int q;
         synchronized (lock) {
+            if (this.link != link) {
+                requestedHz = 0;
+                fixedRefresh = false;
+            }
             this.link = link;
             q = quarterTurns;
         }
@@ -391,9 +407,31 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         });
     }
 
+    /** Refresh-rate-only notifications do not change the surface geometry. */
+    void onDisplayChanged(Display display) {
+        if (display == null) return;
+        Display.Mode mode = display.getMode();
+        int width = mode == null ? 0 : mode.getPhysicalWidth();
+        int height = mode == null ? 0 : mode.getPhysicalHeight();
+        if (layoutDisplayId == display.getDisplayId() && layoutRotation == display.getRotation()
+                && layoutModeWidth == width && layoutModeHeight == height) return;
+        syncRotation();
+        applyRateNow();
+    }
+
     /** Recomputes orientation from Android's Display and syncs layer transform + guest HID orientation. */
     void syncRotation() {
         if (watch || mac) return;
+        Display display = getDisplay();
+        if (display != null) {
+            Display.Mode mode = display.getMode();
+            layoutDisplayId = display.getDisplayId();
+            layoutRotation = display.getRotation();
+            layoutModeWidth = mode == null ? 0 : mode.getPhysicalWidth();
+            layoutModeHeight = mode == null ? 0 : mode.getPhysicalHeight();
+        } else {
+            layoutDisplayId = -1;
+        }
         int w = getWidth(), h = getHeight();
         int q = updateQuarterTurns(w, h);
         if (w > 0 && h > 0) {
@@ -1150,12 +1188,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void onLayerShown() {
         if (!DisplayLink.onScreen(this)) return;
         boolean hadFrame;
+        boolean showSetup;
         synchronized (lock) {
             if (link != null) link.releaseFrameBuffer();
             hadFrame = frame != null;
             frame = null;
+            showSetup = firstSetup && !firstSetupFrame;
+            firstSetupFrame |= firstSetup;
         }
-        if (hadFrame) draw();
+        if (hadFrame || showSetup) draw();
+        if (showSetup) keepMoving();
     }
 
     /** Keeps the picture moving while the animation tells its story or fades, or may soon start. */
@@ -1207,10 +1249,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return now - lastFrameAt >= QUIET_MS || now - firstFrameAt >= MOVING_MS;
     }
 
-    /** iOS is there with its Home Screen (or should be by now). Holds lock. */
+    /** The guest has reached an interactive screen (or should have by now). Holds lock. */
     private boolean up(long now) {
         if (mac) return connected && (DisplayLink.frames() + linkFrames > 0 || now - connectedAt >= readyAtLatest);
-        return connected && (ready || now - connectedAt >= readyAtLatest);
+        return connected && (ready || firstSetupFrame || now - connectedAt >= readyAtLatest);
     }
 
     /** iosShown without moving anything on. Holds lock. */
@@ -1277,6 +1319,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             frame.copyPixelsFromBuffer(pixels);
             ++linkFrames;
+            firstSetupFrame |= firstSetup;
         }
         if (resized) {
             int lw, lh;
@@ -1349,15 +1392,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     @Override
-    public void onPower(PanelLink source, boolean on, int hz) {
+    public void onPower(PanelLink source, boolean on, int hz, boolean fixed) {
+        boolean timingChanged;
         // A stopped reader may finish a packet after the replacement has sent its state.
         synchronized (lock) {
             if (source != link) return;
             panelOn = on;
-            // Keep the maximum reported rate until clearFailure resets it.
-            if (hz > requestedHz) requestedHz = hz;
+            timingChanged = hz > 0 && (hz != requestedHz || fixed != fixedRefresh);
+            if (hz > 0) {
+                requestedHz = hz;
+                fixedRefresh = fixed;
+            }
         }
-        if (hz > 0) applyRateNow();
+        if (timingChanged) applyRateNow();
         placeLayer();
         draw();
         refreshControls();
@@ -1409,20 +1456,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * the guest's own rate when it goes off (saverObserver); the guest's own beat,
      * set at boot to the capped peak, does not move.
      */
-    private void applyRateNow() {
-        boolean saver = saverOnNow();
-        saverOn = saver;
-        applyRate(effectiveHz(saver));
-    }
-
-    /** Asks for `hz`: the layer's rate at once, the window's mode on the main thread. */
-    private void applyRate(int hz) {
-        if (hz <= 0) return;
-        DisplayLink.frameRate(this, hz);
+    void applyRateNow() {
         post(() -> {
+            if (!isAttachedToWindow()) return;
+            saverOn = saverOnNow();
+            int hz = effectiveHz(saverOn);
+            if (hz <= 0) return;
+            DisplayLink.frameRate(this, hz);
             Display display = getDisplay();
             if (display == null || !(getContext() instanceof Activity)) return;
             Display.Mode now = display.getMode(), best = null;
+            if (now == null) return;
             for (Display.Mode m : display.getSupportedModes()) {
                 if (m.getPhysicalWidth() != now.getPhysicalWidth() || m.getPhysicalHeight() != now.getPhysicalHeight())
                     continue;
@@ -1436,10 +1480,27 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             Window window = ((Activity) getContext()).getWindow();
             WindowManager.LayoutParams attrs = window.getAttributes();
             float rate = best.getRefreshRate();
-            if (attrs.preferredDisplayModeId == best.getModeId() && attrs.preferredRefreshRate == rate) return;
-            attrs.preferredDisplayModeId = best.getModeId();
-            attrs.preferredRefreshRate = rate;
-            window.setAttributes(attrs);
+            boolean modeChanged = attrs.preferredDisplayModeId != best.getModeId()
+                    || attrs.preferredRefreshRate != rate;
+            boolean fixed = fixedRefresh && !((Activity) getContext()).isInPictureInPictureMode();
+            if (Build.VERSION.SDK_INT >= 35 && fixed != fixedWindow) {
+                if (fixed) {
+                    previousTouchBoost = attrs.getFrameRateBoostOnTouchEnabled();
+                    previousPowerSavings = attrs.isFrameRatePowerSavingsBalanced();
+                }
+                attrs.setFrameRateBoostOnTouchEnabled(!fixed && previousTouchBoost);
+                attrs.setFrameRatePowerSavingsBalanced(!fixed && previousPowerSavings);
+                setRequestedFrameRate(fixed ? hz : View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT);
+                fixedWindow = fixed;
+                modeChanged = true;
+            } else if (Build.VERSION.SDK_INT >= 35 && fixed && getRequestedFrameRate() != hz) {
+                setRequestedFrameRate(hz);
+            }
+            if (modeChanged) {
+                attrs.preferredDisplayModeId = best.getModeId();
+                attrs.preferredRefreshRate = rate;
+                window.setAttributes(attrs);
+            }
         });
     }
 
@@ -1575,6 +1636,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    private final float[] touchPoint = new float[2];  // used by Android's UI thread
+    private final boolean lowLatencyTouch = Device.isVivoSnapdragon8Elite();
+
     private int fingerOf(int pointerId, boolean assign) {
         for (int f = 0; f < MAX_FINGERS; ++f)
             if (pointerOfFinger[f] == pointerId) return f;
@@ -1656,10 +1720,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private void send(long nanos, int finger, int phase, float px, float py) {
-        float[] pt = new float[2];
-        if (!mapToPanel(px, py, pt)) return;
-        fingerX[finger] = pt[0];
-        fingerY[finger] = pt[1];
+        if (!mapToPanel(px, py, touchPoint)) return;
+        fingerX[finger] = touchPoint[0];
+        fingerY[finger] = touchPoint[1];
         link.touch(nanos, finger, phase, fingerX[finger], fingerY[finger], relativeTouch);
     }
 
@@ -2092,6 +2155,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             return true;
         }
         if (zoomButton != null && zoomTouch(e)) return true;
+        if (lowLatencyTouch && !mac && !watch && zoomButton == null && !saverOn
+                && requestedHz >= 90 && action == MotionEvent.ACTION_DOWN
+                && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
+            requestUnbufferedDispatch(e);
+        }
         trackScroll(e);
         switch (action) {
             case MotionEvent.ACTION_DOWN:

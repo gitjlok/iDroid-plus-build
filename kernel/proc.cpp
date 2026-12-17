@@ -160,26 +160,23 @@ bool may_fork() {
 // guest does not use (as fileports keep theirs). A fork's child inherits it with the image.
 int g_image_fd = -1;
 
-// At exec: holds the executable at guest path `gpath` open and records which file it is,
-// for csops to read its signature from that file for as long as the process runs.
-void hold_image(const char* gpath) {
+// Record the file the loader maps and keep a private descriptor for csops.
+void hold_image(const char* gpath, const loader::ImageFile& file) {
   ExecImage img = {};
   img.host_pid = getpid();
   img.fd = -1;
-  char hp[path::kMax];
-  int fd = path::resolve(gpath, true, hp) == 0 ? open(hp, O_RDONLY | O_CLOEXEC) : -1;
-  struct stat st;
-  if (fd >= 0 && fstat(fd, &st) == 0) {
+  if (file.fd >= 0) {
+    const struct stat& st = file.metadata;
     img.dev = st.st_dev;
     img.ino = st.st_ino;
     img.size = static_cast<uint64_t>(st.st_size);
     img.mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
-    img.fd = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+    img.fd = fcntl(file.fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
   }
-  if (fd >= 0) close(fd);
   if (g_image_fd >= 0) close(g_image_fd);
   g_image_fd = img.fd;
   shm::Hold h(g->lock);
+  snprintf(self().path, sizeof self().path, "%s", gpath);
   self().image = img;
 }
 
@@ -409,9 +406,9 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 
   snprintf(g_exe_path, 1024, "%s", path_buf);
   ipc::set_reclaim_buffer(0, 0);
-  snprintf(self().path, sizeof self().path, "%s", path_buf);
   set_comm(self(), path_buf);
-  hold_image(path_buf);
+  loader::ImageFile file(path_buf);
+  hold_image(path_buf, file);
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
@@ -420,17 +417,24 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   }
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
+  // Keep launch diagnostics to app executables, and avoid logging container paths.
+  const bool time_launch = strstr(path_buf, ".app/") != nullptr && strstr(path_buf, ".appex/") == nullptr;
+  using LaunchClock = std::chrono::steady_clock;
+  const auto load_start = time_launch ? LaunchClock::now() : LaunchClock::time_point{};
   bsd_aio::reset();
   iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
+  const auto cache_ready = time_launch ? LaunchClock::now() : load_start;
   commpage::install();
   loader::Image exe;
-  if (int e = loader::map_executable(path_buf, &exe)) {
+  if (int e = loader::map_executable(file, &exe)) {
     logf("ikernel: cannot load %s: errno %d", path_buf, e);
     on_exit(127 << 8);
     _exit(127);
   }
+  file.close();
+  const auto executable_ready = time_launch ? LaunchClock::now() : load_start;
   // The Sandbox policy puts a program into a sandbox as it is entered when its signature
   // names a profile, or when it is an app (those run in containers; see may_fork). "temporary-sandbox"
   // is the profile of daemons that have none of their own yet: it restricts nothing, and
@@ -461,9 +465,10 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   guest_signals_on_exec(th);
 
   uint64_t lo, hi;
-  uint64_t sp = loader::build_stack(exe, path_buf, argc, argv, envp, &lo, &hi, th->thread_port);
+  uint64_t sp = loader::build_stack(exe, file.canonical, argc, argv, envp, &lo, &hi, th->thread_port);
   loader::Image dyld;
   if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) fatal("cannot load dyld: errno %d", e);
+  const auto dyld_ready = time_launch ? LaunchClock::now() : load_start;
 
   {
     shm::Hold h(g->lock);
@@ -475,6 +480,20 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     uint32_t seq = self().suspend_seq.load();
     if (__atomic_load_n(&self().suspend_count, __ATOMIC_ACQUIRE) <= 0) break;
     shm::wait(&self().suspend_seq, seq, -1);
+  }
+
+  if (time_launch) {
+    const auto ms = [](auto end, auto start) {
+      return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count());
+    };
+    const long long load_ms = ms(dyld_ready, load_start);
+    // Pre-dyld loading is distinct from a suspended spawn waiting for resume.
+    if (load_ms >= 12 || log_on(Log::kLoad)) {
+      const char* name = strrchr(path_buf, '/');
+      logf("app-load: %.80s total_ms=%lld cache_reset_ms=%lld executable_ms=%lld setup_dyld_ms=%lld resume_ms=%lld",
+           name ? name + 1 : path_buf, load_ms, ms(cache_ready, load_start),
+           ms(executable_ready, cache_ready), ms(dyld_ready, executable_ready), ms(LaunchClock::now(), dyld_ready));
+    }
   }
 
   ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", path_buf, (unsigned long long)dyld.entry,

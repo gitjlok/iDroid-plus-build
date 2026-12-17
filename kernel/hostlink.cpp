@@ -46,6 +46,7 @@ int g_port = kDefaultPort;
 const char* g_panel_socket = nullptr;
 const char* g_audio_socket = nullptr;
 int g_refresh_hz = 60;
+bool g_fixed_refresh = false;
 namespace {
 
 // Whether there is a panel link at all: a TCP port or a Unix socket.
@@ -114,33 +115,43 @@ bool write_all(int fd, const void* p, size_t n) {
   return true;
 }
 
-bool read_all(int fd, void* p, size_t n) {
-  uint8_t* b = static_cast<uint8_t*>(p);
-  while (n) {
-    ssize_t r = recv(fd, b, n, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) return false;
-    b += r;
-    n -= static_cast<size_t>(r);
+// Android writes groups of timestamp, touch and sensor records together. Read the
+// available bytes at once and leave any partial record for the next recv.
+class PanelInputReader {
+ public:
+  explicit PanelInputReader(int fd) : fd_(fd) {}
+
+  const uint8_t* next(size_t size) {
+    if (end_ - begin_ < size) {
+      end_ -= begin_;
+      if (end_) memmove(bytes_, bytes_ + begin_, end_);
+      begin_ = 0;
+      while (end_ < size) {
+        ssize_t n = recv(fd_, bytes_ + end_, sizeof bytes_ - end_, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return nullptr;
+        end_ += static_cast<size_t>(n);
+      }
+    }
+    const uint8_t* record = bytes_ + begin_;
+    begin_ += size;
+    return record;
   }
-  return true;
-}
+
+ private:
+  int fd_;
+  uint8_t bytes_[1024];
+  size_t begin_ = 0, end_ = 0;
+};
 
 // Reads the client's input until it closes the connection.
 void* touch_main(void* arg) {
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
-  uint8_t pkt[20];
-  size_t have = 0;
+  PanelInputReader reader(fd);
   uint64_t at = 0;  // when the client's touches happened, as it last said
   float pen_pressure = 0.f, pen_altitude = 0.f, pen_azimuth = 0.f;
-  while (true) {
-    ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) break;
-    have += static_cast<size_t>(r);
-    if (have < sizeof pkt) continue;
-    have = 0;
+  while (const uint8_t* pkt = reader.next(20)) {
     uint32_t magic, w[4];
     memcpy(&magic, pkt, 4);
     memcpy(w, pkt + 4, 16);
@@ -171,8 +182,8 @@ void* touch_main(void* arg) {
       memcpy(&in.z, &w[3], 4);
       in.time_ns = at;
     } else if (magic == kDeviceMotionMagic) {
-      uint8_t rest[28];
-      if (!read_all(fd, rest, sizeof rest)) break;
+      const uint8_t* rest = reader.next(28);
+      if (!rest) break;
       in.kind = Input::kDeviceMotion;
       memcpy(in.motion, w, 16);
       memcpy(in.motion + 4, rest, 24);
@@ -380,6 +391,7 @@ void* serve_client(void* arg) {
       hdr[0] = kPowerMagic;
       hdr[1] = g_power;
       hdr[2] = static_cast<uint32_t>(g_refresh_hz);
+      hdr[3] = g_fixed_refresh;
     } else if (sensor) {
       sent_sensor_us[sensor] = g_sensor_us[sensor];
       hdr[0] = kSensorRateMagic;

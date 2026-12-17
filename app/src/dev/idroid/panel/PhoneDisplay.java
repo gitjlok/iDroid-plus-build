@@ -6,6 +6,7 @@ final class PhoneDisplay {
     static final String PREFS = "phone-display", WIDTH = "points", SCALE = "scale";
     static final String PIXEL_PERFECT = "pixel-perfect";
     static final int AUTO = -1;
+    static final int DEFAULT_SCALE = 3;
     static final int[] WIDTHS = {320, 346, 390, 406, 460, 520};
     private final int shortSide, longSide;
     final int points, quality, scale, width, height;
@@ -24,8 +25,8 @@ final class PhoneDisplay {
         int valid = 390;
         for (int w : WIDTHS) if (w == requested) valid = w;
         points = valid;
-        this.quality = quality == AUTO || quality == 2 ? quality : 3;
-        scale = this.quality == AUTO ? (saving ? 2 : 3) : this.quality;
+        this.quality = quality == AUTO || quality == 2 ? quality : DEFAULT_SCALE;
+        scale = this.quality == AUTO ? (saving ? 2 : DEFAULT_SCALE) : this.quality;
         width = points * scale;
         // Round in points first so both backing scales have the same layout and even pixels.
         // Extend the iPhone layout on tall phones, up to 21:9. Keep the stock

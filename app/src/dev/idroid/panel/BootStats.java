@@ -6,6 +6,7 @@ package dev.idroid.panel;
 final class BootStats {
     final long start;
     long launched = -1, connected = -1, ready = -1, first = -1, last = -1;
+    private long guestFilesReady = -1, gpuProbeFinished = -1;
     long sampled = -1, fps = -1;
     int displayHz;
     boolean failed, gpu, serviceGpu;
@@ -46,13 +47,12 @@ final class BootStats {
 
     synchronized void endRestart() { restarting = false; }
 
-    // 解码开关由 Kernel 单独提取。其余选项中 --no-qos-nice 不带值，不能跳过下一项。
+    // Decoder flags are extracted separately. These flags have no value to skip.
     static int optionWidth(String arg) {
-        return "--no-qos-nice".equals(arg) ? 1 : 2;
+        return "--no-qos-nice".equals(arg) || "--fixed-refresh".equals(arg) ? 1 : 2;
     }
 
-    // ikernel takes option/value pairs up to the guest executable (kernel/main.cpp).
-    // The only exception is --no-qos-nice, which takes no value.
+    // ikernel takes option/value pairs up to the guest executable, with the flags above.
     static boolean requestsGpu(java.util.List<String> command) {
         boolean gpu = false;
         for (int i = 1; i + 1 < command.size(); ) {
@@ -67,6 +67,25 @@ final class BootStats {
 
     synchronized boolean ended() {
         return failed || (child != null && !child.isAlive());
+    }
+
+    synchronized void guestFilesReady(long now) {
+        guestFilesReady = now;
+    }
+
+    synchronized void gpuProbeFinished(long now) {
+        gpuProbeFinished = now;
+    }
+
+    /** Elapsed milestones for this boot. A dash indicates a milestone still pending. */
+    synchronized String timings() {
+        return "guest_files_ms=" + elapsed(guestFilesReady) + " gpu_probe_ms=" + elapsed(gpuProbeFinished)
+                + " kernel_started_ms=" + elapsed(launched) + " panel_connected_ms=" + elapsed(connected)
+                + " first_frame_sample_ms=" + elapsed(first) + " home_ready_ms=" + elapsed(ready);
+    }
+
+    private String elapsed(long time) {
+        return time < start ? "-" : Long.toString(time - start);
     }
     private long frames, since;
 

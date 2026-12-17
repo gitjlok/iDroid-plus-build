@@ -13,6 +13,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -73,9 +74,8 @@ struct StreamState {
   bool hasStillOutput;
   int width, height;
   bool front;
-  /* The kernel device the stream opens (its byte to the app: 5 back, 6 ultra wide, 7 front),
-     the Fig port type and the profile's uniqueName (fwprep's iDroidStream, iDroidPortType). */
-  const char *device;
+  /* The profile's iDroidStream: 5 back, 6 ultra wide, 7 front. */
+  int kind;
   CFStringRef port;
   CFStringRef unique;
   int control; /* fd + 1 while active, zero-initialized by Core Media */
@@ -517,7 +517,7 @@ static bool supported_size(struct FrameSize size) {
          (uint64_t)size.width * size.height <= 4096 * 3072;
 }
 
-static void pump(CFTypeRef stream, int fd, uint64_t session, NSArray *outputs, CFStringRef port) {
+static void pump(CFTypeRef stream, int fd, bool previewAck, uint64_t session, NSArray *outputs, CFStringRef port) {
   struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);
   uint8_t *buf = NULL;
   int count = 0;
@@ -536,6 +536,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, NSArray *outputs, C
     buf = malloc(8 + capacity * 3 / 2);
     int64_t first = 0;
     CMTime base = kCMTimeInvalid;
+    CMTime lastPreview = kCMTimeInvalid;
     while (buf) {
       uint8_t tag = 0;
       if (!read_all(fd, &tag, 1) || tag > 1) break;
@@ -545,6 +546,7 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, NSArray *outputs, C
       active = (state->session == session && state->control != 0);
       pthread_mutex_unlock(&state->lock);
       if (!active) break;
+      CMTime pts = kCMTimeInvalid;
       @autoreleasepool {
         for (NSDictionary *output in outputs) {
           BOOL still = [output[@"StillImage"] boolValue];
@@ -559,13 +561,30 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, NSArray *outputs, C
             CVPixelBufferRelease(pixel);
             continue;
           }
-          int64_t ts;
-          memcpy(&ts, buf, sizeof(ts));
-          if (!first) {
-            first = ts;
-            base = CMClockGetTime(CMClockGetHostTimeClock());
+          if (!CMTIME_IS_VALID(pts)) {
+            int64_t ts;
+            memcpy(&ts, buf, sizeof(ts));
+            bool livePreview = previewAck && tag == 0;
+            CMTime now = (!CMTIME_IS_VALID(base) || livePreview)
+                         ? CMClockGetTime(CMClockGetHostTimeClock()) : kCMTimeInvalid;
+            if (!CMTIME_IS_VALID(base)) {
+              first = ts;
+              base = now;
+            }
+            pts = CMTimeAdd(base, CMTimeMake(ts - first, 1000000000));
+            if (livePreview) {
+              // Variable delivery time makes a fixed first-frame offset drift ahead
+              // of the guest clock. Reanchor after a stall or camera reopen.
+              if (CMTimeCompare(pts, now) > 0 ||
+                  CMTimeCompare(pts, CMTimeSubtract(now, CMTimeMake(125, 1000))) < 0) {
+                first = ts;
+                base = pts = now;
+              }
+              if (CMTIME_IS_VALID(lastPreview) && CMTimeCompare(pts, lastPreview) <= 0)
+                pts = CMTimeAdd(lastPreview, CMTimeMake(1, 1000000000));
+              lastPreview = pts;
+            }
           }
-          CMTime pts = CMTimeAdd(base, CMTimeMake(ts - first, 1000000000));
           CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,
                                 kCVImageBufferYCbCrMatrix_ITU_R_601_4,
                                 kCVAttachmentMode_ShouldPropagate);
@@ -577,6 +596,14 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, NSArray *outputs, C
             count++;
           CVPixelBufferRelease(pixel);
         }
+      }
+      if (previewAck && tag == 0) {
+        // Return the next preview credit after handing this frame to the graph.
+        // A still does not consume preview credit.
+        const uint8_t ack = 2;
+        ssize_t n;
+        do { n = send(fd, &ack, sizeof ack, 0); } while (n < 0 && errno == EINTR);
+        if (n != sizeof ack) break;
       }
     }
   }
@@ -639,11 +666,20 @@ static int start_stream(CFTypeRef stream) {
     return -12780;
   }
   CFStringRef port = state->port;
-  const char *device = state->device;
+  static const struct { const char *legacy, *ack; } devices[] = {
+    {"/dev/idroid-camera-stream", "/dev/idroid-camera-preview-ack"},
+    {"/dev/idroid-camera-ultrawide-stream", "/dev/idroid-camera-ultrawide-preview-ack"},
+    {"/dev/idroid-camera-front-stream", "/dev/idroid-camera-front-preview-ack"},
+  };
+  int lens = state->kind - 5;
   uint64_t expectedSession = state->session;
   pthread_mutex_unlock(&state->lock);
 
-  int fd = open(device, O_RDWR | O_CLOEXEC);
+  // The old bridge does not implement preview credits. Its wire format is
+  // preserved for a provider running with an older ikernel.
+  int fd = open(devices[lens].ack, O_RDWR | O_CLOEXEC);
+  const bool previewAck = fd >= 0;
+  if (!previewAck && errno == ENOENT) fd = open(devices[lens].legacy, O_RDWR | O_CLOEXEC);
   if (fd < 0) {
     perror("camera-provider open");
     return -12780;
@@ -680,7 +716,7 @@ static int start_stream(CFTypeRef stream) {
   pthread_mutex_unlock(&state->lock);
   dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
                  ^{
-                   pump(stream, fd, session, outputs, port);
+                   pump(stream, fd, previewAck, session, outputs, port);
                  });
   return 0;
 }
@@ -759,10 +795,7 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     int kind = [device[@"iDroidStream"] intValue];
     if (!kind && [name isEqualToString:@"Front Camera"]) kind = 7;
     if (!kind && [name isEqualToString:@"Back Camera"]) kind = 5;
-    const char *path = kind == 5 ? "/dev/idroid-camera-stream"
-                     : kind == 6 ? "/dev/idroid-camera-ultrawide-stream"
-                     : kind == 7 ? "/dev/idroid-camera-front-stream" : NULL;
-    if (!path) continue;
+    if (kind < 5 || kind > 7) continue;
     BOOL front = kind == 7;
     NSString *port = device[@"iDroidPortType"];
     if (![port isKindOfClass:[NSString class]])
@@ -781,7 +814,7 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     state->width = [format[@"SensorWidth"] intValue];
     state->height = [format[@"SensorHeight"] intValue];
     state->front = front;
-    state->device = path;
+    state->kind = kind;
     state->port = CFRetain((CFStringRef)port);
     state->unique = CFRetain((CFStringRef)name);
     state->properties = [device[@"iDroidLensProperties"] mutableCopy];

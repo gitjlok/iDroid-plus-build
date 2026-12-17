@@ -48,6 +48,8 @@ func main() {
 		err = registryCmd(os.Args[2:])
 	case "data":
 		err = dataCmd(os.Args[2:])
+	case "setup":
+		err = setupCmd(os.Args[2:])
 	case "decrypt":
 		err = decryptCmd(os.Args[2:])
 	case "job":
@@ -76,6 +78,7 @@ func usage() {
        fwprep registry DEVICETREE OUT.bin
        fwprep registry -root DIR [DEVICETREE]
        fwprep data -root DIR -ikernel PATH [-lockscreen]
+       fwprep setup -root DIR
        fwprep job -root DIR
        fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]
        fwprep wifi -root DIR [-remove]`)

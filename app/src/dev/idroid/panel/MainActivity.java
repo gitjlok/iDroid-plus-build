@@ -23,6 +23,7 @@ import android.window.OnBackInvokedDispatcher;
  * is no side button (iOS is set not to lock: tools/fwprep/data.go).
  */
 public final class MainActivity extends Activity {
+    static final String ACTION_GUEST_SETUP = "dev.idroid.panel.OPEN_GUEST_SETUP";
     static final String ACTION_MAC_RESTARTED = "dev.idroid.panel.MAC_RESTARTED";
     /** Wait before re-hiding unexpectedly visible bars so transient swipe peeks are not fought. */
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 2000;
@@ -58,7 +59,7 @@ public final class MainActivity extends Activity {
             if (panel == null || mac || watch) return;
             android.view.Display d = panel.getDisplay();
             if (d != null && d.getDisplayId() != displayId) return;
-            panel.syncRotation();
+            panel.onDisplayChanged(d);
         }
     };
     private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one
@@ -641,6 +642,7 @@ public final class MainActivity extends Activity {
         // 画中画和窗口焦点回调的顺序因系统而异，缩小时立即停止采集。
         if (mic != null) mic.focus(!small && resumed && hasWindowFocus());
         if (panel == null) return;
+        panel.applyRateNow();
         if (quickActions != null) quickActions.setActive(resumed && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
@@ -778,6 +780,7 @@ public final class MainActivity extends Activity {
         final AudioLink startSound = new AudioLink();
         sound = startSound;
         syncMacDisplay();
+        final boolean reopenSetup = ACTION_GUEST_SETUP.equals(getIntent().getAction());
         new Thread(() -> {  // (it looks for a running system at its panel socket first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
@@ -791,7 +794,7 @@ public final class MainActivity extends Activity {
                 });
             }
             BootStats current = Kernel.stats;
-            panel.observe(startLink, current, previous != current);
+            panel.observe(startLink, current, previous != current, first || reopenSetup);
             if (orientationLock != null) orientationLock.onBootObserved(current, previous != current);
             if (state != Kernel.State.FAILED) {
                 startLink.start(PanelLink.socketPath(app));

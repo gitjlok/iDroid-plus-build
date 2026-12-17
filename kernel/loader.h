@@ -4,6 +4,9 @@
 // the initial stack dyld expects (KernelArgs).
 #pragma once
 #include <cstdint>
+#include <sys/stat.h>
+
+#include "path.h"
 
 namespace idroid::loader {
 
@@ -48,13 +51,29 @@ struct Image {
 int map_dylinker(const char* guest_path, Image* out);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
-// Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
-int map_executable(const char* guest_path, Image* out);
+// Keep the file open from path resolution through exec so the mapped image and
+// the executable recorded for csops refer to the same inode.
+struct ImageFile {
+  int fd = -1;
+  int error = 0;  // Darwin errno if opening the image failed
+  struct stat metadata{};
+  char host[path::kMax];
+  char canonical[path::kMax];
+
+  explicit ImageFile(const char* guest_path);
+  ImageFile(const ImageFile&) = delete;
+  ImageFile& operator=(const ImageFile&) = delete;
+  ~ImageFile();
+  void close();
+};
+
+// Maps a thin or fat arm64/arm64e MH_EXECUTE from an open image.
+int map_executable(const ImageFile& file, Image* out);
 
 // Allocates the main thread's stack and writes KernelArgs:
 //   [mh] [argc] argv... 0 envp... 0 apple... 0
 // Returns the initial sp.
-uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const char* const* argv,
+uint64_t build_stack(const Image& exe, const char* canonical_path, int argc, const char* const* argv,
                      const char* const* envp, uint64_t* stack_lo, uint64_t* stack_hi, uint32_t main_thread_port);
 
 }  // namespace idroid::loader

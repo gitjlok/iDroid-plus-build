@@ -34,8 +34,8 @@ public final class PanelOutboxTest {
         // 1. Sensor(T=100) queued before multi-touch(T=100, f0 + f1):
         //    Touches drain first, MUST emit TIME(100) once, and second finger deduplicates TIME.
         out.enqueueSensor(100L, pkt20(SENSOR, 1, 0, 1f, 2f));
-        out.enqueueInput(true, 100L, pkt20(TOUCH, 0, 0, 10f, 20f));
-        out.enqueueInput(true, 100L, pkt20(TOUCH, 1, 0, 30f, 40f));
+        out.enqueueTouch(100L, TOUCH, 0, 0, 10f, 20f);
+        out.enqueueTouch(100L, TOUCH, 1, 0, 30f, 40f);
 
         int n1 = out.drainBatch(buf);
         check(n1 == 60, "expected 60 bytes for input batch, got " + n1);
@@ -43,8 +43,9 @@ public final class PanelOutboxTest {
         check(r1.getInt() == PanelOutbox.TIME && r1.getLong() == 100L, "first packet must be TIME(100)");
         r1.getLong();
         check(r1.getInt() == TOUCH && r1.getInt() == 0 && r1.getInt() == 0, "second packet must be TOUCH f0 DOWN");
-        r1.getFloat(); r1.getFloat();
+        check(r1.getFloat() == 10f && r1.getFloat() == 20f, "first finger coordinates");
         check(r1.getInt() == TOUCH && r1.getInt() == 1 && r1.getInt() == 0, "third packet must be TOUCH f1 DOWN");
+        check(r1.getFloat() == 30f && r1.getFloat() == 40f, "second finger coordinates");
 
         // Next drain pops sensor(T=100); wire sentTime is already 100, so no duplicate TIME.
         int n2 = out.drainBatch(buf);
