@@ -8,8 +8,12 @@ package dev.idroid.panel;
  * on a JVM.
  */
 final class UpdateSite {
-    static final String REPO = "tiann/iDroid";
+    static final String REPO = "hmascs/iDroid-plus";
     static final String BETA_TAG = "beta";  // the pre-release apk.yml keeps at the latest beta build
+    // The website is published from site/ to this project's GitHub Pages.
+    static final String WEBSITE = "https://hmascs.github.io/iDroid-plus/";
+    static final String UPSTREAM_WEBSITE = "https://idroid.run/";
+    static final String UPSTREAM_REPO = "tiann/iDroid";
     private static final String SITE = "https://github.com/" + REPO;
 
     private UpdateSite() { }
@@ -30,17 +34,19 @@ final class UpdateSite {
 
     /**
      * The APK of the release of a tag, by the name the workflow gives it
-     * (.github/workflows/apk.yml: "iDroid-" and the tag, its slashes as dashes), which makes
-     * a pre-release build's "iDroid-beta.apk".
+     * (.github/workflows/apk.yml: "iDroid-plus-" and the version without a leading "v", its
+     * slashes as dashes), which makes a pre-release build's "iDroid-plus-beta.apk".
      */
     static String asset(String tag) {
-        return SITE + "/releases/download/" + tag + "/iDroid-" + tag.replace('/', '-') + ".apk";
+        if (BETA_TAG.equals(tag)) return SITE + "/releases/download/" + tag + "/iDroid-plus-beta.apk";
+        return SITE + "/releases/download/" + tag + "/iDroid-plus-"
+                + versionOfTag(tag).replace('/', '-') + ".apk";
     }
 
     /**
      * The tag in the address of one of this project's release pages, as a redirect gives it
-     * ("https://github.com/tiann/iDroid/releases/tag/v0.9", or the same from its slash): "v0.9".
-     * Null where the address is not one.
+     * ("https://github.com/hmascs/iDroid-plus/releases/tag/v0.9", or the same from its slash):
+     * "v0.9". Null where the address is not one.
      */
     static String tagOf(String location) {
         if (location == null) return null;
@@ -62,7 +68,7 @@ final class UpdateSite {
         return tag.startsWith("v") || tag.startsWith("V") ? tag.substring(1) : tag;
     }
 
-    /** The version a pre-release build's title names: the last word of it ("iDroid beta 0.9-86-gabc1234"). */
+    /** The version a pre-release build's title names: the last word of it ("iDroid+ beta 0.9-86-gabc1234"). */
     static String versionOfTitle(String title) {
         if (title == null) return "";
         String t = title.trim();

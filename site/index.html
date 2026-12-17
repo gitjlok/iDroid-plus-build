@@ -3,23 +3,23 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iDroid — Open an app. You're in iOS.</title>
-<meta name="description" content="Run iOS on your Android phone without flashing: iDroid is an ordinary app that boots iOS in under a minute, at native speed and up to 120 FPS.">
+<title>iDroid+ — Open an app. You're in iOS.</title>
+<meta name="description" content="Run iOS on your Android phone without flashing: iDroid+ is an ordinary app that boots iOS in under a minute, at native speed and up to 120 FPS.">
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="idroid-logo.svg" type="image/svg+xml">
-<link rel="canonical" href="https://idroid.run/">
+<link rel="canonical" href="https://hmascs.github.io/iDroid-plus/">
 <meta property="og:type" content="website">
-<meta property="og:url" content="https://idroid.run/">
-<meta property="og:title" content="iDroid — iOS, running natively on Android">
+<meta property="og:url" content="https://hmascs.github.io/iDroid-plus/">
+<meta property="og:title" content="iDroid+ — iOS, running natively on Android">
 <meta property="og:description" content="No flashing, keep your Android. Open the app and you are in iOS: native speed, up to 120 FPS.">
-<meta property="og:site_name" content="iDroid">
+<meta property="og:site_name" content="iDroid+">
 <meta property="og:locale" content="en_US">
 <meta property="og:locale:alternate" content="zh_CN">
 <meta name="twitter:card" content="summary">
-<meta name="twitter:title" content="iDroid — iOS, running natively on Android">
+<meta name="twitter:title" content="iDroid+ — iOS, running natively on Android">
 <meta name="twitter:description" content="No flashing, keep your Android. Open the app and you are in iOS: native speed, up to 120 FPS.">
 <meta name="robots" content="index, follow, max-snippet:-1">
-<link rel="alternate" type="text/plain" href="https://idroid.run/llms.txt" title="iDroid for language models (llms.txt)">
+<link rel="alternate" type="text/plain" href="https://hmascs.github.io/iDroid-plus/llms.txt" title="iDroid+ for language models (llms.txt)">
 <!-- The FAQ below is the page's own English FAQ: change the two together. -->
 <script type="application/ld+json">
 {
@@ -27,9 +27,9 @@
  "@graph": [
   {
    "@type": "WebSite",
-   "@id": "https://idroid.run/#site",
-   "url": "https://idroid.run/",
-   "name": "iDroid",
+   "@id": "https://hmascs.github.io/iDroid-plus/#site",
+   "url": "https://hmascs.github.io/iDroid-plus/",
+   "name": "iDroid+",
    "inLanguage": [
     "en",
     "zh-CN"
@@ -37,17 +37,17 @@
   },
   {
    "@type": "SoftwareApplication",
-   "@id": "https://idroid.run/#app",
-   "name": "iDroid",
-   "url": "https://idroid.run/",
-   "description": "iDroid runs an unmodified iOS system natively on an arm64 Android phone, inside an ordinary app: no flashing, no root and no CPU emulation. A small program, ikernel, stands in for Apple's XNU kernel.",
+   "@id": "https://hmascs.github.io/iDroid-plus/#app",
+   "name": "iDroid+",
+   "url": "https://hmascs.github.io/iDroid-plus/",
+   "description": "iDroid+ runs an unmodified iOS system natively on an arm64 Android phone, inside an ordinary app: no flashing, no root and no CPU emulation. A small program, ikernel, stands in for Apple's XNU kernel.",
    "applicationCategory": "UtilitiesApplication",
    "operatingSystem": "Android",
    "processorRequirements": "arm64 with LSE atomics",
    "memoryRequirements": "6 GB (8 GB recommended)",
    "storageRequirements": "50 GB",
-   "downloadUrl": "https://github.com/tiann/iDroid/releases/latest",
-   "releaseNotes": "https://github.com/tiann/iDroid/releases",
+   "downloadUrl": "https://github.com/hmascs/iDroid-plus/releases/latest",
+   "releaseNotes": "https://github.com/hmascs/iDroid-plus/releases",
    "license": "https://www.gnu.org/licenses/gpl-3.0.html",
    "isAccessibleForFree": true,
    "offers": {
@@ -57,16 +57,19 @@
    },
    "author": {
     "@type": "Person",
-    "name": "weishu",
-    "url": "https://github.com/tiann"
+    "name": "hmascs",
+    "url": "https://github.com/hmascs"
    },
    "sameAs": [
-    "https://github.com/tiann/iDroid"
-   ]
+    "https://github.com/hmascs/iDroid-plus",
+    "https://github.com/tiann/iDroid",
+    "https://idroid.run/"
+   ],
+   "isBasedOn": "https://github.com/tiann/iDroid"
   },
   {
    "@type": "FAQPage",
-   "@id": "https://idroid.run/#faq",
+   "@id": "https://hmascs.github.io/iDroid-plus/#faq",
    "inLanguage": "en",
    "mainEntity": [
     {
@@ -87,18 +90,18 @@
     },
     {
      "@type": "Question",
-     "name": "Does iDroid include Apple's software?",
+     "name": "Does iDroid+ include Apple's software?",
      "acceptedAnswer": {
       "@type": "Answer",
-      "text": "No. iDroid contains no Apple firmware and no Apple code. The app downloads the firmware from Apple's own servers on your behalf; getting it and complying with its license is up to you."
+      "text": "No. iDroid+ contains no Apple firmware and no Apple code. The app downloads the firmware from Apple's own servers on your behalf; getting it and complying with its license is up to you."
      }
     },
     {
      "@type": "Question",
-     "name": "Is iDroid open source?",
+     "name": "Is iDroid+ open source?",
      "acceptedAnswer": {
       "@type": "Answer",
-      "text": "Yes. All of iDroid's code is on GitHub: ikernel, the Android app, the firmware's preparation and the GPU path. Read how it works, build it yourself, report a problem or send a fix."
+      "text": "Yes. All of iDroid+'s code is on GitHub: ikernel, the Android app, the firmware's preparation and the GPU path. Read how it works, build it yourself, report a problem or send a fix."
      }
     },
     {
@@ -106,7 +109,7 @@
      "name": "Do I need to root my phone?",
      "acceptedAnswer": {
       "@type": "Answer",
-      "text": "No. iDroid is an ordinary app and every iOS process runs inside its sandbox, with its permissions. You do need to lift Android's limit on child processes once, in Developer options (Android 13 and later) or with ADB (Android 12)."
+      "text": "No. iDroid+ is an ordinary app and every iOS process runs inside its sandbox, with its permissions. You do need to lift Android's limit on child processes once, in Developer options (Android 13 and later) or with ADB (Android 12)."
      }
     },
     {
@@ -127,10 +130,10 @@
     },
     {
      "@type": "Question",
-     "name": "Is iDroid affiliated with Apple or Google?",
+     "name": "Is iDroid+ affiliated with Apple or Google?",
      "acceptedAnswer": {
       "@type": "Answer",
-      "text": "No. iDroid is an independent project, not affiliated with or endorsed by Apple or Google."
+      "text": "No. iDroid+ is an independent project, not affiliated with or endorsed by Apple or Google."
      }
     }
    ]
@@ -390,14 +393,14 @@ footer p { margin: 6px 0; max-width: 60em; }
 
 <nav>
   <div class="wrap">
-    <a class="brand" href="#"><img src="idroid-logo.svg" alt="">iDroid</a>
+    <a class="brand" href="#"><img src="idroid-logo.svg" alt="">iDroid+</a>
     <div class="links">
-      <a href="#highlights"><span class="en">Why iDroid</span><span class="zh">亮点</span></a>
+      <a href="#highlights"><span class="en">Why iDroid+</span><span class="zh">亮点</span></a>
       <a href="#how"><span class="en">How it works</span><span class="zh">原理</span></a>
       <a href="#start"><span class="en">Get started</span><span class="zh">上手</span></a>
       <a href="#requirements"><span class="en">Requirements</span><span class="zh">设备要求</span></a>
       <a href="#faq">FAQ</a>
-      <a class="keep" href="https://github.com/tiann/iDroid"><svg class="ghi" viewBox="0 0 16 16" aria-hidden="true"><use href="#gh-mark"/></svg>GitHub</a>
+      <a class="keep" href="https://github.com/hmascs/iDroid-plus"><svg class="ghi" viewBox="0 0 16 16" aria-hidden="true"><use href="#gh-mark"/></svg>GitHub</a>
     </div>
     <button class="lang" id="lang" type="button" aria-label="Switch language"><span class="en">中文</span><span class="zh">English</span></button>
   </div>
@@ -412,13 +415,17 @@ footer p { margin: 6px 0; max-width: 60em; }
         <span class="zh">打开 App，<br>就是 <em>iOS</em>。</span>
       </h1>
       <p class="lede">
-        <span class="en"><b>No flashing. Native speed. Up to 120 FPS.</b><br>iDroid is an ordinary app, and your Android stays as it is: tap it, and a real iOS boots to the Home Screen in under a minute.</span>
-        <span class="zh"><b>不刷机，原生速度，最高 120 FPS。</b><br>iDroid 就是一个普通 App，Android 原封不动：点开它，真正的 iOS 不到一分钟启动到主屏幕。</span>
+        <span class="en"><b>No flashing. Native speed. Up to 120 FPS.</b><br>iDroid+ is an ordinary app, and your Android stays as it is: tap it, and a real iOS boots to the Home Screen in under a minute.</span>
+        <span class="zh"><b>不刷机，原生速度，最高 120 FPS。</b><br>iDroid+ 就是一个普通 App，Android 原封不动：点开它，真正的 iOS 不到一分钟启动到主屏幕。</span>
+      </p>
+      <p class="lede" style="font-size:15px;margin-top:-8px">
+        <span class="en"><b>iDroid+</b> is an optimized, lightly modified version of the upstream <a href="https://github.com/tiann/iDroid">iDroid</a> project, more suitable for phones in mainland China. Upstream updates may be delayed.</span>
+        <span class="zh"><b>iDroid+</b> 是基于上游 <a href="https://github.com/tiann/iDroid">iDroid</a> 的优化与轻量修改版本，更适合中国境内的国产手机；上游更新同步不及时实属正常。</span>
       </p>
       <div class="cta">
-        <a class="btn primary" href="https://github.com/tiann/iDroid/releases/latest"><span class="en">Download the APK</span><span class="zh">下载 APK</span> ↓</a>
+        <a class="btn primary" href="https://github.com/hmascs/iDroid-plus/releases/latest"><span class="en">Download the APK</span><span class="zh">下载 APK</span> ↓</a>
         <a class="btn" href="#requirements"><span class="en">Will my phone run it?</span><span class="zh">我的手机能跑吗？</span></a>
-        <a class="btn" href="https://github.com/tiann/iDroid"><svg class="ghi" viewBox="0 0 16 16" aria-hidden="true"><use href="#gh-mark"/></svg><span class="en">Source on GitHub</span><span class="zh">GitHub 源码</span></a>
+        <a class="btn" href="https://github.com/hmascs/iDroid-plus"><svg class="ghi" viewBox="0 0 16 16" aria-hidden="true"><use href="#gh-mark"/></svg><span class="en">Source on GitHub</span><span class="zh">GitHub 源码</span></a>
       </div>
       <div class="nots">
         <span class="en">No flashing</span><span class="zh">无需刷机</span>
@@ -428,12 +435,12 @@ footer p { margin: 6px 0; max-width: 60em; }
       </div>
     </div>
     <div class="stage">
-      <div class="phone" role="group" aria-label="A demo of iOS inside iDroid">
+      <div class="phone" role="group" aria-label="A demo of iOS inside iDroid+">
         <div class="screen"><img src="idroid-boot.svg" alt=""></div>
       </div>
       <p class="demo-note">
-        <span class="en">iDroid's boot animation, then iOS. Tap and swipe the phone, try its side buttons: it's a demo of what the app gives you.</span>
-        <span class="zh">先是 iDroid 的开机动画，然后是 iOS。点一点、滑一滑，按按侧边的按键：这是演示，真正的 iOS 在 App 里。</span>
+        <span class="en">iDroid+'s boot animation, then iOS. Tap and swipe the phone, try its side buttons: it's a demo of what the app gives you.</span>
+        <span class="zh">先是 iDroid+ 的开机动画，然后是 iOS。点一点、滑一滑，按按侧边的按键：这是演示，真正的 iOS 在 App 里。</span>
         <br><button class="replay" type="button" hidden><span class="en">↻ Replay boot</span><span class="zh">↻ 重新开机</span></button>
       </p>
     </div>
@@ -463,7 +470,7 @@ footer p { margin: 6px 0; max-width: 60em; }
 
 <section id="highlights">
   <div class="wrap">
-    <div class="eyebrow reveal"><span class="en">Why iDroid</span><span class="zh">为什么选 iDroid</span></div>
+    <div class="eyebrow reveal"><span class="en">Why iDroid+</span><span class="zh">为什么选 iDroid+</span></div>
     <h2 class="reveal"><span class="en">Your Android stays. iOS is one tap away.</span><span class="zh">Android 不动，iOS 随开随用。</span></h2>
     <div class="hl">
       <div class="hlcard reveal">
@@ -471,7 +478,7 @@ footer p { margin: 6px 0; max-width: 60em; }
           <div class="ic">⇄</div>
           <h3><span class="en">No flashing. Keep your Android.</span><span class="zh">不刷机，Android 照常用</span></h3>
         </div>
-        <p><span class="en">Nothing is installed over your system: no unlocked bootloader, no custom ROM, no root, no wiped data. iDroid is an app like any other. Open it and you are in iOS; switch away and you are back in Android, with iOS still running behind it.</span><span class="zh">不往你的系统上覆盖任何东西：不解锁 BL，不刷第三方 ROM，不 root，不清数据。iDroid 和其他 App 一样就是个 App。打开它就进入 iOS；切走就回到 Android，iOS 在后台继续运行。</span></p>
+        <p><span class="en">Nothing is installed over your system: no unlocked bootloader, no custom ROM, no root, no wiped data. iDroid+ is an app like any other. Open it and you are in iOS; switch away and you are back in Android, with iOS still running behind it.</span><span class="zh">不往你的系统上覆盖任何东西：不解锁 BL，不刷第三方 ROM，不 root，不清数据。iDroid+ 和其他 App 一样就是个 App。打开它就进入 iOS；切走就回到 Android，iOS 在后台继续运行。</span></p>
         <ul class="ticks">
           <li><span class="en">Your Android apps and data stay as they are</span><span class="zh">你的 Android 应用和数据都不受影响</span></li>
           <li><span class="en">iOS runs inside the app's own sandbox</span><span class="zh">iOS 运行在 App 自己的沙盒里</span></li>
@@ -500,8 +507,8 @@ footer p { margin: 6px 0; max-width: 60em; }
     <div class="eyebrow reveal"><span class="en">How it works</span><span class="zh">原理</span></div>
     <h2 class="reveal"><span class="en">Only the kernel is swapped.</span><span class="zh">只换掉了内核。</span></h2>
     <p class="sub reveal">
-      <span class="en">Android phones and iPhones share the same kind of processor. So instead of emulating one, iDroid lets iOS's code run as it is, and replaces just the one part an Android app can't have: Apple's XNU kernel. A small program, <code>ikernel</code>, answers every request iOS makes of it.</span>
-      <span class="zh">Android 手机和 iPhone 用的是同一类处理器。所以 iDroid 不去模拟处理器，而是让 iOS 的代码原样运行，只替换掉 Android 应用里不可能有的那一部分：Apple 的 XNU 内核。一个叫 <code>ikernel</code> 的小程序负责应答 iOS 对内核提出的每一个请求。</span>
+      <span class="en">Android phones and iPhones share the same kind of processor. So instead of emulating one, iDroid+ lets iOS's code run as it is, and replaces just the one part an Android app can't have: Apple's XNU kernel. A small program, <code>ikernel</code>, answers every request iOS makes of it.</span>
+      <span class="zh">Android 手机和 iPhone 用的是同一类处理器。所以 iDroid+ 不去模拟处理器，而是让 iOS 的代码原样运行，只替换掉 Android 应用里不可能有的那一部分：Apple 的 XNU 内核。一个叫 <code>ikernel</code> 的小程序负责应答 iOS 对内核提出的每一个请求。</span>
     </p>
 
     <div class="stackcmp reveal">
@@ -513,7 +520,7 @@ footer p { margin: 6px 0; max-width: 60em; }
         <div class="layer dim"><span class="en">Apple silicon</span><span class="zh">Apple 芯片</span> <small>arm64</small></div>
       </div>
       <div class="stack">
-        <h3><span class="en">With iDroid</span><span class="zh">用 iDroid</span></h3>
+        <h3><span class="en">With iDroid+</span><span class="zh">用 iDroid+</span></h3>
         <div class="layer ios"><span class="en">Apps &amp; SpringBoard</span><span class="zh">应用与 SpringBoard</span> <small><span class="en">unmodified</span><span class="zh">未修改</span></small></div>
         <div class="layer ios"><span class="en">iOS frameworks &amp; daemons</span><span class="zh">iOS 框架与守护进程</span> <small><span class="en">unmodified</span><span class="zh">未修改</span></small></div>
         <div class="layer swap">ikernel <small><span class="en">stands in for XNU, inside an Android app</span><span class="zh">在 Android 应用里代替 XNU</span></small></div>
@@ -542,8 +549,8 @@ footer p { margin: 6px 0; max-width: 60em; }
         <div class="ic">◫</div>
         <h3><span class="en">Metal on your GPU</span><span class="zh">Metal 跑在你的 GPU 上</span></h3>
         <p>
-          <span class="en">iOS draws with Metal; iDroid carries it to Vulkan on the phone's GPU and hands the frames to Android's compositor without a copy, at the screen's refresh rate. Devices without such a GPU are not supported; CPU rendering can be chosen there, and is slow.</span>
-          <span class="zh">iOS 用 Metal 绘图；iDroid 把它转成 Vulkan，交给手机的 GPU，画好的帧不经复制直接送进 Android 的合成器，帧率跟随屏幕刷新率。没有这种 GPU 的设备不受支持；可以自行选择 CPU 渲染，但很慢。</span>
+          <span class="en">iOS draws with Metal; iDroid+ carries it to Vulkan on the phone's GPU and hands the frames to Android's compositor without a copy, at the screen's refresh rate. Devices without such a GPU are not supported; CPU rendering can be chosen there, and is slow.</span>
+          <span class="zh">iOS 用 Metal 绘图；iDroid+ 把它转成 Vulkan，交给手机的 GPU，画好的帧不经复制直接送进 Android 的合成器，帧率跟随屏幕刷新率。没有这种 GPU 的设备不受支持；可以自行选择 CPU 渲染，但很慢。</span>
         </p>
       </div>
       <div class="card reveal">
@@ -589,7 +596,7 @@ footer p { margin: 6px 0; max-width: 60em; }
       </li>
     </ol>
     <div class="cta reveal" style="margin-top: 32px">
-      <a class="btn primary" href="https://github.com/tiann/iDroid/releases/latest"><span class="en">Download the APK</span><span class="zh">下载 APK</span> ↓</a>
+      <a class="btn primary" href="https://github.com/hmascs/iDroid-plus/releases/latest"><span class="en">Download the APK</span><span class="zh">下载 APK</span> ↓</a>
       <a class="btn" href="#requirements"><span class="en">Check the requirements first</span><span class="zh">先看看设备要求</span></a>
     </div>
   </div>
@@ -600,8 +607,8 @@ footer p { margin: 6px 0; max-width: 60em; }
     <div class="eyebrow reveal"><span class="en">Requirements</span><span class="zh">设备要求</span></div>
     <h2 class="reveal"><span class="en">Will my phone run it?</span><span class="zh">我的手机能跑吗？</span></h2>
     <p class="sub reveal">
-      <span class="en">iDroid needs an arm64 phone with room to spare. Since version 0.3 it asks less of the processor, so phones such as the Pixel 6 run it too. The setup guide checks all of this for you.</span>
-      <span class="zh">iDroid 需要一部空间充足的 arm64 手机。从 0.3 版开始，它对处理器的要求降低了，Pixel 6 这样的手机也能运行。设置引导会帮你逐项检查。</span>
+      <span class="en">iDroid+ needs an arm64 phone with room to spare. Since version 0.3 it asks less of the processor, so phones such as the Pixel 6 run it too. The setup guide checks all of this for you.</span>
+      <span class="zh">iDroid+ 需要一部空间充足的 arm64 手机。从 0.3 版开始，它对处理器的要求降低了，Pixel 6 这样的手机也能运行。设置引导会帮你逐项检查。</span>
     </p>
     <div class="req">
       <table class="reveal">
@@ -621,7 +628,7 @@ footer p { margin: 6px 0; max-width: 60em; }
           <li><span class="en">Hardware rendering at up to 120 Hz on supported GPUs (tested on Qualcomm Adreno).</span><span class="zh">在支持的 GPU 上硬件渲染，最高 120 Hz（已在高通 Adreno 上测试）。</span></li>
           <li><span class="en">iOS keeps running when you switch away; force-stopping the app shuts it down.</span><span class="zh">切到别的应用时 iOS 继续运行；强行停止应用就会关机。</span></li>
         </ul>
-        <p style="margin: 14px 0 0"><span class="en">iDroid is a work in progress: expect rough edges, things that don't work yet, and changes.</span><span class="zh">iDroid 还在开发中：会有粗糙的地方、还不能用的功能，也会经常变化。</span></p>
+        <p style="margin: 14px 0 0"><span class="en">iDroid+ is a work in progress: expect rough edges, things that don't work yet, and changes.</span><span class="zh">iDroid+ 还在开发中：会有粗糙的地方、还不能用的功能，也会经常变化。</span></p>
       </div>
     </div>
   </div>
@@ -641,16 +648,16 @@ footer p { margin: 6px 0; max-width: 60em; }
         <p><span class="en">No. Nothing translates or interprets iOS's instructions: they run directly on your phone's processor, as they would on an iPhone. Only the kernel underneath is new.</span><span class="zh">不是。没有任何东西在翻译或解释 iOS 的指令：它们直接在你手机的处理器上执行，和在 iPhone 上一样。只有底下的内核是新写的。</span></p>
       </details>
       <details>
-        <summary><span class="en">Does iDroid include Apple's software?</span><span class="zh">iDroid 里包含 Apple 的软件吗？</span></summary>
-        <p><span class="en">No. iDroid contains no Apple firmware and no Apple code. The app downloads the firmware from Apple's own servers on your behalf; getting it and complying with its license is up to you.</span><span class="zh">不包含。iDroid 里没有 Apple 的固件，也没有 Apple 的代码。固件由应用替你从 Apple 自己的服务器下载；获取固件并遵守其许可协议是你自己的责任。</span></p>
+        <summary><span class="en">Does iDroid+ include Apple's software?</span><span class="zh">iDroid+ 里包含 Apple 的软件吗？</span></summary>
+        <p><span class="en">No. iDroid+ contains no Apple firmware and no Apple code. The app downloads the firmware from Apple's own servers on your behalf; getting it and complying with its license is up to you.</span><span class="zh">不包含。iDroid+ 里没有 Apple 的固件，也没有 Apple 的代码。固件由应用替你从 Apple 自己的服务器下载；获取固件并遵守其许可协议是你自己的责任。</span></p>
       </details>
       <details>
-        <summary><span class="en">Is iDroid open source?</span><span class="zh">iDroid 开源吗？</span></summary>
-        <p><span class="en">Yes. All of iDroid's code is <a href="https://github.com/tiann/iDroid">on GitHub</a>: <code>ikernel</code>, the Android app, the firmware's preparation and the GPU path. Read how it works, build it yourself, report a problem or send a fix.</span><span class="zh">开源。iDroid 的全部代码都在 <a href="https://github.com/tiann/iDroid">GitHub</a> 上：<code>ikernel</code>、Android 应用、固件准备和 GPU 部分。你可以读懂它怎么工作、自己编译、反馈问题或提交修复。</span></p>
+        <summary><span class="en">Is iDroid+ open source?</span><span class="zh">iDroid+ 开源吗？</span></summary>
+        <p><span class="en">Yes. All of iDroid+'s code is <a href="https://github.com/hmascs/iDroid-plus">on GitHub</a>: <code>ikernel</code>, the Android app, the firmware's preparation and the GPU path. Read how it works, build it yourself, report a problem or send a fix.</span><span class="zh">开源。iDroid+ 的全部代码都在 <a href="https://github.com/hmascs/iDroid-plus">GitHub</a> 上：<code>ikernel</code>、Android 应用、固件准备和 GPU 部分。你可以读懂它怎么工作、自己编译、反馈问题或提交修复。</span></p>
       </details>
       <details>
         <summary><span class="en">Do I need to root my phone?</span><span class="zh">需要 root 手机吗？</span></summary>
-        <p><span class="en">No. iDroid is an ordinary app and every iOS process runs inside its sandbox, with its permissions. You do need to lift Android's limit on child processes once, in Developer options (Android 13 and later) or with ADB (Android 12).</span><span class="zh">不需要。iDroid 是一个普通应用，每个 iOS 进程都在它的沙盒里、以它的权限运行。你只需要解除一次 Android 对子进程数量的限制：Android 13 及以上在开发者选项里设置，Android 12 用 ADB。</span></p>
+        <p><span class="en">No. iDroid+ is an ordinary app and every iOS process runs inside its sandbox, with its permissions. You do need to lift Android's limit on child processes once, in Developer options (Android 13 and later) or with ADB (Android 12).</span><span class="zh">不需要。iDroid+ 是一个普通应用，每个 iOS 进程都在它的沙盒里、以它的权限运行。你只需要解除一次 Android 对子进程数量的限制：Android 13 及以上在开发者选项里设置，Android 12 用 ADB。</span></p>
       </details>
       <details>
         <summary><span class="en">Which phones can run it?</span><span class="zh">哪些手机能运行？</span></summary>
@@ -661,8 +668,8 @@ footer p { margin: 6px 0; max-width: 60em; }
         <p><span class="en">The firmware is a whole phone's system: unpacked and prepared, iOS takes over 20 GB, and setup needs room for the download beside it while it works. With an IPSW file already on the phone there is nothing to download, and about 39 GB is enough.</span><span class="zh">固件是一整部手机的系统：解包准备好之后 iOS 要占 20 多 GB，安装过程中下载的文件也要同时放得下。如果手机上已经有 IPSW 文件，就不用下载，约 39 GB 就够。</span></p>
       </details>
       <details>
-        <summary><span class="en">Is iDroid affiliated with Apple or Google?</span><span class="zh">iDroid 和 Apple 或 Google 有关系吗？</span></summary>
-        <p><span class="en">No. iDroid is an independent project, not affiliated with or endorsed by Apple or Google.</span><span class="zh">没有。iDroid 是独立项目，与 Apple 和 Google 没有关联，也未获得它们的认可。</span></p>
+        <summary><span class="en">Is iDroid+ affiliated with Apple or Google?</span><span class="zh">iDroid+ 和 Apple 或 Google 有关系吗？</span></summary>
+        <p><span class="en">No. iDroid+ is an independent project, not affiliated with or endorsed by Apple or Google.</span><span class="zh">没有。iDroid+ 是独立项目，与 Apple 和 Google 没有关联，也未获得它们的认可。</span></p>
       </details>
     </div>
   </div>
@@ -702,10 +709,11 @@ footer p { margin: 6px 0; max-width: 60em; }
 <footer>
   <div class="wrap">
     <div class="top">
-      <a class="brand" href="#"><img src="idroid-logo.svg" alt="">iDroid</a>
-      <span><span class="en">Made by</span><span class="zh">作者</span> <a href="https://github.com/tiann">weishu</a> · <a href="https://github.com/tiann/iDroid"><svg class="ghi" viewBox="0 0 16 16" aria-hidden="true"><use href="#gh-mark"/></svg><span class="en">Source code</span><span class="zh">源代码</span></a></span>
+      <a class="brand" href="#"><img src="idroid-logo.svg" alt="">iDroid+</a>
+      <span><span class="en">Maintained by</span><span class="zh">维护者</span> <a href="https://github.com/hmascs">hmascs</a> · <a href="https://github.com/hmascs/iDroid-plus"><svg class="ghi" viewBox="0 0 16 16" aria-hidden="true"><use href="#gh-mark"/></svg><span class="en">Source code</span><span class="zh">源代码</span></a></span>
     </div>
-    <p><span class="en">iDroid is an independent project, not affiliated with or endorsed by Apple or Google. iOS and iPhone are trademarks of Apple Inc.; Android is a trademark of Google LLC.</span><span class="zh">iDroid 是独立项目，与 Apple 和 Google 没有关联，也未获其认可。iOS 和 iPhone 是 Apple Inc. 的商标；Android 是 Google LLC 的商标。</span></p>
+    <p><span class="en"><b>Upstream project:</b> iDroid+ is an optimized, lightly modified fork of the upstream iDroid project. Upstream website: <a href="https://idroid.run/">idroid.run</a> · upstream source: <a href="https://github.com/tiann/iDroid">github.com/tiann/iDroid</a> (author: <a href="https://github.com/tiann">weishu</a>).</span><span class="zh"><b>上游项目：</b>iDroid+ 是基于上游 iDroid 的优化与轻量修改版本。上游网站：<a href="https://idroid.run/">idroid.run</a> · 上游源代码：<a href="https://github.com/tiann/iDroid">github.com/tiann/iDroid</a>（作者：<a href="https://github.com/tiann">weishu</a>）。</span></p>
+    <p><span class="en">iDroid+ is an independent project, not affiliated with or endorsed by Apple or Google. iOS and iPhone are trademarks of Apple Inc.; Android is a trademark of Google LLC.</span><span class="zh">iDroid+ 是独立项目，与 Apple 和 Google 没有关联，也未获其认可。iOS 和 iPhone 是 Apple Inc. 的商标；Android 是 Google LLC 的商标。</span></p>
     <p><span class="en">The Android robot is reproduced or modified from work created and shared by Google and used according to terms described in the</span><span class="zh">Android 机器人形象复制或修改自 Google 创作和分享的作品，依据</span> <a href="https://creativecommons.org/licenses/by/3.0/">Creative Commons 3.0 Attribution License</a><span class="en">. The apple is the project's own drawing.</span><span class="zh">中的条款使用。苹果图案为本项目自行绘制。</span></p>
   </div>
 </footer>
@@ -720,7 +728,7 @@ footer p { margin: 6px 0; max-width: 60em; }
       if (!a.dataset.enHref) a.dataset.enHref = a.getAttribute('href');
       a.setAttribute('href', l === 'zh' ? a.dataset.zhHref : a.dataset.enHref);
     });
-    document.title = l === 'zh' ? 'iDroid — 打开 App，就是 iOS' : "iDroid — Open an app. You're in iOS.";
+    document.title = l === 'zh' ? 'iDroid+ — 打开 App，就是 iOS' : "iDroid+ — Open an app. You're in iOS.";
   }
   var saved = null;
   try { saved = localStorage.getItem('lang'); } catch (e) {}

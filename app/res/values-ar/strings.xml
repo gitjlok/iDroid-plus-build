@@ -13,7 +13,7 @@
     <string name="back">رجوع</string>
     <string name="retry">التحقق مرة أخرى</string>
 
-    <string name="welcome_title">مرحبًا بك في iDroid</string>
+    <string name="welcome_title">مرحبًا بك في iDroid+</string>
     <string name="welcome_body">يشغّل iDroid نظام iOS، نظام تشغيل iPhone، داخل هذا التطبيق.</string>
     <string name="welcome_note">تُنزَّل البرامج الثابتة من خوادم Apple وتُجهَّز مرة واحدة؛ ويمكنك مغادرة التطبيق في أثناء ذلك. إنها برمجيات Apple: وبتنزيلها توافق على استخدامها وفق ترخيص Apple.</string>
     <string name="welcome_start">ابدأ</string>
@@ -312,13 +312,15 @@
     <string name="logs_collecting">جارٍ جمع السجلات…</string>
     <string name="logs_failed">تعذّر جمع السجلات: %1$s</string>
     <string name="settings_licenses">التراخيص</string>
-    <string name="about_body">يشغّل iDroid نظام iPhone، أي iOS، داخل تطبيق Android، مباشرة على معالج هذا الجهاز.</string>
+    <string name="about_body">يشغّل iDroid+ نظام iPhone، أي iOS، داخل تطبيق Android، مباشرة على معالج هذا الجهاز.</string>
     <string name="about_site">الموقع الإلكتروني</string>
     <string name="about_source">الشيفرة المصدرية</string>
     <string name="about_releases">جميع الإصدارات</string>
-    <string name="about_firmware">البرامج الثابتة لنظام iOS هي برمجيات Apple، تُنزَّل من خوادم Apple وتُستخدم وفق ترخيص Apple؛ ولا يحتوي iDroid على أي جزء منها. لا يرتبط iDroid بشركة Apple أو Google.</string>
-    <string name="about_trademark">اسم iDroid وصورته ملك للمشروع: ترخيص الشيفرة لا يمنح أي حقوق فيهما (انظر TRADEMARKS.md في الشيفرة المصدرية).</string>
-    <string name="licenses_body">iDroid برنامج حر: يمكنك إعادة توزيعه وتعديله وفق رخصة جنو العمومية العامة (GNU General Public License)، الإصدار 3 أو (حسب اختيارك) أي إصدار لاحق. ويأتي دون أي ضمان.</string>
+    <string name="about_upstream">Upstream project</string>
+    <string name="about_upstream_body">iDroid+ is based on the upstream iDroid project. Delayed upstream updates are normal because the maintainer has limited time.</string>
+    <string name="about_firmware">البرامج الثابتة لنظام iOS هي برمجيات Apple، تُنزَّل من خوادم Apple وتُستخدم وفق ترخيص Apple؛ ولا يحتوي iDroid+ على أي جزء منها. لا يرتبط iDroid+ بشركة Apple أو Google.</string>
+    <string name="about_trademark">اسم iDroid+ وصورته ملك للمشروع: ترخيص الشيفرة لا يمنح أي حقوق فيهما (انظر TRADEMARKS.md في الشيفرة المصدرية).</string>
+    <string name="licenses_body">iDroid+ برنامج حر: يمكنك إعادة توزيعه وتعديله وفق رخصة جنو العمومية العامة (GNU General Public License)، الإصدار 3 أو (حسب اختيارك) أي إصدار لاحق. ويأتي دون أي ضمان.</string>
     <string name="licenses_gpl">GNU General Public License</string>
     <string name="licenses_notices">إشعارات المكونات</string>
     <string name="licenses_components">مكونات من آخرين</string>
@@ -326,7 +328,7 @@
     <string name="licenses_missing">هذا الإصدار لا يتضمن %1$s.</string>
 
     <!-- New versions (UpdateCheck). -->
-    <string name="update_title">iDroid %1$s متاح (الإصدار الحالي %2$s)</string>
+    <string name="update_title">iDroid+ %1$s متاح (الإصدار الحالي %2$s)</string>
     <string name="update_title_beta">الإصدار التجريبي %1$s متاح (الإصدار الحالي %2$s)</string>
     <string name="update_no_notes">لا توجد ملاحظات لهذا الإصدار.</string>
     <string name="update_download">تنزيل</string>

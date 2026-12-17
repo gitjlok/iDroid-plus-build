@@ -15,7 +15,7 @@
     <string name="back">上一步</string>
     <string name="retry">重新检测</string>
 
-    <string name="welcome_title">欢迎使用 iDroid</string>
+    <string name="welcome_title">欢迎使用 iDroid+</string>
     <string name="welcome_body">iDroid 在这个 App 里运行 iPhone 的系统 iOS。</string>
     <string name="welcome_note">固件从 Apple 的服务器下载并做准备，只需一次，期间可以离开 App。固件是 Apple 的软件，下载即表示你同意按 Apple 的许可协议使用它。</string>
     <string name="welcome_start">开始</string>
@@ -323,21 +323,23 @@
     <string name="logs_collecting">正在收集日志…</string>
     <string name="logs_failed">收集日志失败：%1$s</string>
     <string name="settings_licenses">开源许可</string>
-    <string name="about_body">iDroid 在一个 Android App 里运行 iPhone 的系统 iOS，直接跑在这台设备的处理器上。</string>
+    <string name="about_body">iDroid+ 是基于上游 iDroid 的优化与轻量修改版本，更适合中国境内的国产手机。它在一个 Android App 里运行 iPhone 的系统 iOS，直接跑在这台设备的处理器上。</string>
     <string name="about_site">网站</string>
     <string name="about_source">源代码</string>
     <string name="about_releases">所有版本</string>
-    <string name="about_firmware">iOS 固件是 Apple 的软件，从 Apple 的服务器下载，按 Apple 的许可协议使用；iDroid 本身不含任何固件。iDroid 与 Apple、Google 均无关联。</string>
-    <string name="about_trademark">iDroid 的名称和图标属于本项目：代码的许可证不授予对它们的任何权利（见源代码中的 TRADEMARKS.md）。</string>
-    <string name="licenses_body">iDroid 是自由软件：你可以按 GNU 通用公共许可证第 3 版或（由你选择）任何更新的版本分发和修改它。它不提供任何担保。</string>
+    <string name="about_upstream">上游项目</string>
+    <string name="about_upstream_body">iDroid+ 是基于上游 iDroid 的优化与轻量修改版本。作者时间有限，上游更新同步不及时实属正常，敬请理解。</string>
+    <string name="about_firmware">iOS 固件是 Apple 的软件，从 Apple 的服务器下载，按 Apple 的许可协议使用；iDroid+ 本身不含任何固件。iDroid+ 与 Apple、Google 均无关联。</string>
+    <string name="about_trademark">iDroid+ 的名称和图标属于本项目；上游 iDroid 的名称和图标属于上游项目。代码的许可证不授予对它们的任何权利（见源代码中的 TRADEMARKS.md）。</string>
+    <string name="licenses_body">iDroid+ 是自由软件：你可以按 GNU 通用公共许可证第 3 版或（由你选择）任何更新的版本分发和修改它。它不提供任何担保。</string>
     <string name="licenses_gpl">GNU 通用公共许可证</string>
     <string name="licenses_notices">各组件的许可声明</string>
     <string name="licenses_components">第三方组件</string>
     <string name="licenses_robot">Android 机器人（Google）</string>
     <string name="licenses_missing">这个版本没有 %1$s。</string>
 
-    <string name="update_title">iDroid %1$s 已发布（当前 %2$s）</string>
-    <string name="update_title_beta">测试版 %1$s 已发布（当前 %2$s）</string>
+    <string name="update_title">iDroid+ %1$s 已发布（当前 %2$s）</string>
+    <string name="update_title_beta">iDroid+ 测试版 %1$s 已发布（当前 %2$s）</string>
     <string name="update_no_notes">这个版本没有更新说明。</string>
     <string name="update_download">下载</string>
     <string name="update_later">稍后</string>

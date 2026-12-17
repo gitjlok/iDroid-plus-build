@@ -1,6 +1,6 @@
-# Publishes site/ (static, no build) to GitHub Pages whenever it changes on main.
-# The repository's Pages source must be "GitHub Actions"; the custom domain (idroid.run,
-# site/CNAME) is set in the repository's Pages settings.
+# Publishes site/ (static, no build) to this project's GitHub Pages
+# (https://hmascs.github.io/iDroid-plus/) whenever it changes on main.
+# The repository's Pages source must be "GitHub Actions".
 name: Site
 
 on:

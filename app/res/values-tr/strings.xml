@@ -13,7 +13,7 @@
     <string name="back">Geri</string>
     <string name="retry">Yeniden denetle</string>
 
-    <string name="welcome_title">iDroid\'e hoş geldiniz</string>
+    <string name="welcome_title">iDroid+\'e hoş geldiniz</string>
     <string name="welcome_body">iDroid, iPhone\'un işletim sistemi olan iOS\'u bu uygulamanın içinde çalıştırır.</string>
     <string name="welcome_note">Aygıt yazılımı Apple\'ın sunucularından indirilir ve bir kez hazırlanır; bu sırada uygulamadan ayrılabilirsiniz. Bu yazılım Apple\'a aittir: indirerek Apple\'ın lisansı kapsamında kullanmayı kabul edersiniz.</string>
     <string name="welcome_start">Başla</string>
@@ -298,13 +298,15 @@
     <string name="logs_collecting">Günlükler toplanıyor…</string>
     <string name="logs_failed">Günlükler toplanamadı: %1$s</string>
     <string name="settings_licenses">Lisanslar</string>
-    <string name="about_body">iDroid, bir iPhone\'un sistemini, iOS\'u, bir Android uygulamasının içinde doğrudan bu aygıtın işlemcisi üzerinde çalıştırır.</string>
+    <string name="about_body">iDroid+, bir iPhone\'un sistemini, iOS\'u, bir Android uygulamasının içinde doğrudan bu aygıtın işlemcisi üzerinde çalıştırır.</string>
     <string name="about_site">Web sitesi</string>
     <string name="about_source">Kaynak kodu</string>
     <string name="about_releases">Tüm sürümler</string>
-    <string name="about_firmware">iOS aygıt yazılımı Apple\'ın yazılımıdır; Apple\'ın sunucularından indirilir ve Apple\'ın lisansı kapsamında kullanılır; iDroid bunun hiçbirini içermez. iDroid, Apple veya Google ile bağlantılı değildir.</string>
-    <string name="about_trademark">iDroid adı ve simgesi projeye aittir: kodun lisansı bunlar üzerinde hiçbir hak vermez (kaynakta TRADEMARKS.md).</string>
-    <string name="licenses_body">iDroid özgür yazılımdır: GNU Genel Kamu Lisansı\'nın 3. sürümü veya (isteğinize bağlı olarak) daha yeni bir sürümü altında dağıtabilir ve değiştirebilirsiniz. Hiçbir garanti vermez.</string>
+    <string name="about_upstream">Upstream project</string>
+    <string name="about_upstream_body">iDroid+ is based on the upstream iDroid project. Delayed upstream updates are normal because the maintainer has limited time.</string>
+    <string name="about_firmware">iOS aygıt yazılımı Apple\'ın yazılımıdır; Apple\'ın sunucularından indirilir ve Apple\'ın lisansı kapsamında kullanılır; iDroid+ bunun hiçbirini içermez. iDroid+, Apple veya Google ile bağlantılı değildir.</string>
+    <string name="about_trademark">iDroid+ adı ve simgesi projeye aittir: kodun lisansı bunlar üzerinde hiçbir hak vermez (kaynakta TRADEMARKS.md).</string>
+    <string name="licenses_body">iDroid+ özgür yazılımdır: GNU Genel Kamu Lisansı\'nın 3. sürümü veya (isteğinize bağlı olarak) daha yeni bir sürümü altında dağıtabilir ve değiştirebilirsiniz. Hiçbir garanti vermez.</string>
     <string name="licenses_gpl">GNU Genel Kamu Lisansı</string>
     <string name="licenses_notices">Bileşen bildirimleri</string>
     <string name="licenses_components">Diğerlerinden bileşenler</string>
@@ -312,7 +314,7 @@
     <string name="licenses_missing">Bu derlemede %1$s yok.</string>
 
     <!-- New versions (UpdateCheck). -->
-    <string name="update_title">iDroid %1$s kullanılabilir (bu sürüm %2$s)</string>
+    <string name="update_title">iDroid+ %1$s kullanılabilir (bu sürüm %2$s)</string>
     <string name="update_title_beta">Beta derlemesi %1$s kullanılabilir (bu sürüm %2$s)</string>
     <string name="update_no_notes">Bu sürümün sürüm notu yok.</string>
     <string name="update_download">İndir</string>

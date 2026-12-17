@@ -13,7 +13,7 @@
     <string name="back">戻る</string>
     <string name="retry">再確認</string>
 
-    <string name="welcome_title">iDroid へようこそ</string>
+    <string name="welcome_title">iDroid+ へようこそ</string>
     <string name="welcome_body">iDroid は、iPhone のオペレーティングシステムである iOS をこのアプリ内で実行します。</string>
     <string name="welcome_note">ファームウェアは Apple のサーバーからダウンロードされ、初回のみ準備処理を行います（処理中はアプリを閉じても構いません）。これは Apple のソフトウェアであり、ダウンロードすることで Apple のライセンス条件に従って使用することに同意したものとみなされます。</string>
     <string name="welcome_start">始める</string>
@@ -282,13 +282,15 @@
     <string name="logs_collecting">ログを収集中…</string>
     <string name="logs_failed">ログを収集できませんでした：%1$s</string>
     <string name="settings_licenses">ライセンス</string>
-    <string name="about_body">iDroid は、iPhone のシステムである iOS を Android アプリ内で、このデバイスのプロセッサ上で直接実行します。</string>
+    <string name="about_body">iDroid+ は、iPhone のシステムである iOS を Android アプリ内で、このデバイスのプロセッサ上で直接実行します。</string>
     <string name="about_site">ウェブサイト</string>
     <string name="about_source">ソースコード</string>
     <string name="about_releases">すべてのリリース</string>
-    <string name="about_firmware">iOS ファームウェアは Apple のソフトウェアであり、Apple のサーバーからダウンロードされ Apple のライセンスのもとで使用されます。iDroid 自体には一切含まれていません。iDroid は Apple および Google とは無関係です。</string>
-    <string name="about_trademark">iDroid の名称とロゴは本プロジェクトに帰属します。コードのライセンスはこれらに対する権利を付与しません（ソース内の TRADEMARKS.md を参照）。</string>
-    <string name="licenses_body">iDroid はフリーソフトウェアです。GNU 一般公衆利用許諾書（GPL）バージョン 3 または（任意で）それ以降のバージョンの条件のもとで再配布・改変できます。無保証で提供されます。</string>
+    <string name="about_upstream">Upstream project</string>
+    <string name="about_upstream_body">iDroid+ is based on the upstream iDroid project. Delayed upstream updates are normal because the maintainer has limited time.</string>
+    <string name="about_firmware">iOS ファームウェアは Apple のソフトウェアであり、Apple のサーバーからダウンロードされ Apple のライセンスのもとで使用されます。iDroid+ 自体には一切含まれていません。iDroid+ は Apple および Google とは無関係です。</string>
+    <string name="about_trademark">iDroid+ の名称とロゴは本プロジェクトに帰属します。コードのライセンスはこれらに対する権利を付与しません（ソース内の TRADEMARKS.md を参照）。</string>
+    <string name="licenses_body">iDroid+ はフリーソフトウェアです。GNU 一般公衆利用許諾書（GPL）バージョン 3 または（任意で）それ以降のバージョンの条件のもとで再配布・改変できます。無保証で提供されます。</string>
     <string name="licenses_gpl">GNU 一般公衆利用許諾書</string>
     <string name="licenses_notices">各コンポーネントの権利表記</string>
     <string name="licenses_components">サードパーティ製コンポーネント</string>
@@ -296,7 +298,7 @@
     <string name="licenses_missing">このビルドには %1$s が含まれていません。</string>
 
     <!-- New versions (UpdateCheck). -->
-    <string name="update_title">iDroid %1$s が利用可能です（現在 %2$s）</string>
+    <string name="update_title">iDroid+ %1$s が利用可能です（現在 %2$s）</string>
     <string name="update_title_beta">ベータ版 %1$s が利用可能です（現在 %2$s）</string>
     <string name="update_no_notes">このリリースにはリリースノートがありません。</string>
     <string name="update_download">ダウンロード</string>

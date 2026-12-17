@@ -10,6 +10,7 @@
 - 本项目保留了 Android 应用包名 `com.antutu.ABenchMark`，以便在相同签名密钥下覆盖安装旧版本。
 - 针对国产手机环境调整包名，是为了匹配国产系统在性能调度、兼容性判断与资源分配方面的策略，从而尽量激发手机的最大性能。
 - 本项目是上游的优化和轻量修改版本，更适用于中国境内手机；其他机型也可运行，但可能仍需按实际环境微调。
+- 当前项目仓库：[https://github.com/hmascs/iDroid-plus](https://github.com/hmascs/iDroid-plus)；当前项目网站：[https://hmascs.github.io/iDroid-plus/](https://hmascs.github.io/iDroid-plus/)。软件更新检查与下载链接均指向当前项目的 Releases；关于页仍保留上游项目网站 `https://idroid.run/` 与上游源代码仓库 `https://github.com/tiann/iDroid`，并明确标注为“上游项目”。关于页与更新提示中的软件名称统一为 `iDroid+`。
 
 ## 已同步的上游更新
 
@@ -68,6 +69,13 @@
 - 当 ikernel 无法连接 `dnsproxyd` 时，DNS 查询会回退到启动器的 Android 解析器桥接服务；该桥接在两端校验应用 UID，并遵循默认网络的私人 DNS 策略。
 - 网络诊断信息按进程做数量限制，避免日志与请求数据无限增长。
 - 保留 Android DNS 配置注入与访客本机回环服务隔离机制。
+
+### 项目链接与更新
+
+- 更新检查的 GitHub 仓库、Releases 订阅、APK 下载地址与反馈问题入口均指向当前项目 `hmascs/iDroid-plus`；APK 资产名改为与当前项目发布一致的 `iDroid-plus-<版本>.apk` 与测试版 `iDroid-plus-beta.apk`，发版工作流同步调整。
+- 设置“关于”页分为当前项目与“上游项目”两组：当前项目提供网站、源代码与所有版本，上游项目保留 `idroid.run` 与 `tiann/iDroid` 并明确标注，避免与上游混淆。
+- “关于”与“更新”中的软件名称、发行说明标题、User-Agent 及中英文/多语言文案统一为 `iDroid+`。
+- `site/` 站点改为 iDroid+ 项目网站，发布到 GitHub Pages `https://hmascs.github.io/iDroid-plus/`；保留上游项目网站与上游仓库链接并添加说明。
 
 ### 性能分析工具
 

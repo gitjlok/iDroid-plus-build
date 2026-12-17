@@ -23,6 +23,8 @@
 - [x] 优化 `hostlink.cpp` 光标图像发送缓冲复用，消除光标更新时的临时分配与拷贝
 - [x] 优化 IOKit 属性查询与序列化：线程本地复用属性名、XML、序列化与 OOL 缓冲，`ool_reply` 交换缓冲区实现零复制，`get_properties` 避免整字典复制
 - [x] 优化 `VolumeLink` 收发缓冲区复用，并合并 `MainActivity` 音量状态的高频磁盘写入（`onStop` 时刷新）
+- [x] 将软件更新源、源代码仓库与项目网站定向到当前项目 `hmascs/iDroid-plus` 与 `hmascs.github.io/iDroid-plus`，关于页保留上游项目网站 `idroid.run` 与上游仓库 `tiann/iDroid` 并标注为上游项目
+- [x] 关于页与更新提示中的软件名称统一改为 `iDroid+`，同步中英文及多语言资源、更新资产命名与发版工作流
 
 ## 进行中
 
@@ -46,3 +48,4 @@
 
 - 2026-12-18：建立清单；本轮完成启动动画文本布局缓存、鼠标坐标数组复用与 `PanelLink` 控制包暂存缓冲复用；Java 全量编译通过，Native 构建无变更，Python 主机测试 43 项通过，翻译测试 7 项通过，`PanelOutboxTest` 通过。
 - 2026-12-18：完成显示锁评估（保留互斥锁）、`hostlink` 光标图像缓冲复用、IOKit 属性查询/序列化线程本地缓冲与零复制 OOL 回复、`VolumeLink` 缓冲区复用及音量状态写入合并；Java 全量编译通过，`display.c` NDK 编译通过，`kernel-check` 与 `android` 两套 ikernel 构建通过，Python 主机测试 43 项通过，翻译测试 7 项通过，`PanelOutboxTest` 通过。
+- 2026-12-18：将更新检查与下载链接改为当前项目 `hmascs/iDroid-plus`（资产名 `iDroid-plus-<版本>.apk`），关于页拆分为当前项目与“上游项目”分组（保留 `idroid.run` 与 `tiann/iDroid`），统一关于/更新文案为 `iDroid+`，建立并发布 `site/` 到 GitHub Pages 项目网站 `https://hmascs.github.io/iDroid-plus/`。

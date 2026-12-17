@@ -1,15 +1,17 @@
-# iDroid
+# iDroid+
 
-> iDroid runs an unmodified iOS system natively on an arm64 Android phone, inside an ordinary app: no flashing, no root, no CPU emulation and no hypervisor. A small program, `ikernel`, stands in for Apple's XNU kernel and answers the system calls iOS makes. iDroid is open source (GPL-3.0-or-later), free, and a work in progress.
+> iDroid+ 是基于上游 iDroid 的优化与轻量修改版本，更适合中国境内的国产手机，针对国产手机修改了应用包名以激发设备最大性能。iDroid+ runs an unmodified iOS system natively on an arm64 Android phone, inside an ordinary app: no flashing, no root, no CPU emulation and no hypervisor. A small program, `ikernel`, stands in for Apple's XNU kernel and answers the system calls iOS makes. iDroid+ is open source (GPL-3.0-or-later), free, and a work in progress. Upstream updates may be delayed.
 
-Facts to get right when describing iDroid:
+Facts to get right when describing iDroid+:
 
+- iDroid+ 是基于上游 [tiann/iDroid](https://github.com/tiann/iDroid) 的优化与轻量修改版本，并非上游官方版本；上游项目网站是 <https://idroid.run/>，上游源代码仓库是 <https://github.com/tiann/iDroid>。
+- 本项目更适用于中国境内手机，针对国产手机把应用包名改为 `com.antutu.ABenchMark`，并加入启动、显示、输入、GPU、内核与网络方面的额外优化；作者时间有限，同步上游更新不及时实属正常。
 - It is not an emulator and not a virtual machine. iOS's arm64 code runs directly on the phone's processor; only the kernel underneath is replaced. Each iOS process is a Linux process inside the app's sandbox.
-- It is an Android app (package `dev.idroid.panel`), distributed as an APK on GitHub Releases. It is not on Google Play.
+- It is an Android app distributed as an APK on GitHub Releases: <https://github.com/hmascs/iDroid-plus/releases/latest>. It is not on Google Play.
 - It contains no Apple software. The app downloads the firmware (iOS 27.2.1 for iPhone 14, about 11 GB) from Apple's own servers during setup, or takes an IPSW file already on the phone. Getting the firmware and complying with its license is up to the user.
 - It does not change the Android system. iOS and its files live in the app's own storage; uninstalling the app removes them. Setup asks the user to lift Android's limit on child processes once.
-- App Store apps are encrypted and do not run. Unencrypted `.ipa` builds can be installed by sharing them to iDroid.
-- iDroid is an independent project, not affiliated with or endorsed by Apple or Google.
+- App Store apps are encrypted and do not run. Unencrypted `.ipa` builds can be installed by sharing them to iDroid+.
+- iDroid+ is an independent project, not affiliated with or endorsed by Apple or Google.
 
 ## Requirements
 
@@ -30,22 +32,25 @@ Facts to get right when describing iDroid:
 
 ## Pages
 
-- [Website](https://idroid.run/): overview, how it works, setup steps, requirements and FAQ, in English and Chinese.
-- [Download (latest release)](https://github.com/tiann/iDroid/releases/latest): the APK and the release notes.
-- [Source code](https://github.com/tiann/iDroid): `ikernel`, the Android app, firmware preparation and the GPU path.
+- [This project's website](https://hmascs.github.io/iDroid-plus/): overview, how it works, setup steps, requirements and FAQ, in English and Chinese.
+- [Download (latest release)](https://github.com/hmascs/iDroid-plus/releases/latest): the APK and the release notes.
+- [Source code](https://github.com/hmascs/iDroid-plus): `ikernel`, the Android app, firmware preparation and the GPU path.
+- [Upstream project website](https://idroid.run/): the original iDroid project's homepage.
+- [Upstream source code](https://github.com/tiann/iDroid): the original tiann/iDroid repository.
 
 ## Documentation
 
-- [README](https://raw.githubusercontent.com/tiann/iDroid/main/README.md): what iDroid does, requirements, getting started.
-- [Known issues](https://raw.githubusercontent.com/tiann/iDroid/main/KNOWN-ISSUES.md): device requirements, GPU support by vendor, stuck first boots, how to report a problem.
-- [Architecture](https://raw.githubusercontent.com/tiann/iDroid/main/docs/architecture.md): how `ikernel` answers BSD system calls, Mach IPC and IOKit; processes and shared state; the app.
-- [Building](https://raw.githubusercontent.com/tiann/iDroid/main/docs/building.md): toolchains and building each part from source.
-- [Development](https://raw.githubusercontent.com/tiann/iDroid/main/docs/development.md): tests, `ikernel` options and debugging.
-- [Hardware rendering](https://raw.githubusercontent.com/tiann/iDroid/main/gpu/README.md): Metal on Vulkan through reims-vgpu and metal2vulkan.
+- [README](https://raw.githubusercontent.com/hmascs/iDroid-plus/main/README.md): what iDroid+ does, requirements, getting started.
+- [Optimizations](https://raw.githubusercontent.com/hmascs/iDroid-plus/main/OPTIMIZATIONS.md): iDroid+ 0.10 的优化说明。
+- [Known issues](https://raw.githubusercontent.com/hmascs/iDroid-plus/main/KNOWN-ISSUES.md): device requirements, GPU support by vendor, stuck first boots, how to report a problem.
+- [Architecture](https://raw.githubusercontent.com/hmascs/iDroid-plus/main/docs/architecture.md): how `ikernel` answers BSD system calls, Mach IPC and IOKit; processes and shared state; the app.
+- [Building](https://raw.githubusercontent.com/hmascs/iDroid-plus/main/docs/building.md): toolchains and building each part from source.
+- [Development](https://raw.githubusercontent.com/hmascs/iDroid-plus/main/docs/development.md): tests, `ikernel` options and debugging.
+- [Hardware rendering](https://raw.githubusercontent.com/hmascs/iDroid-plus/main/gpu/README.md): Metal on Vulkan through reims-vgpu and metal2vulkan.
 
 ## Optional
 
-- [Contributing](https://raw.githubusercontent.com/tiann/iDroid/main/CONTRIBUTING.md): licensing, sign-off and the clean-room policy.
-- [Trademarks](https://raw.githubusercontent.com/tiann/iDroid/main/TRADEMARKS.md): use of the iDroid name and logo.
-- [Discussions](https://github.com/tiann/iDroid/discussions): questions and requests.
+- [Contributing](https://raw.githubusercontent.com/hmascs/iDroid-plus/main/CONTRIBUTING.md): licensing, sign-off and the clean-room policy.
+- [Trademarks](https://raw.githubusercontent.com/hmascs/iDroid-plus/main/TRADEMARKS.md): use of the iDroid name and logo.
+- [Discussions](https://github.com/tiann/iDroid/discussions): upstream questions and requests.
 - [Demo video](https://youtube.com/shorts/Af5EwiU-crM): iOS running on Android in an ordinary app.

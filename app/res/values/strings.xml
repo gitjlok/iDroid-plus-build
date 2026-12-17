@@ -325,13 +325,15 @@
     <string name="logs_collecting">Collecting the logs…</string>
     <string name="logs_failed">Could not collect the logs: %1$s</string>
     <string name="settings_licenses">Licenses</string>
-    <string name="about_body">iDroid runs the system of an iPhone, iOS, inside an Android app, directly on this device\'s processor.</string>
+    <string name="about_body">iDroid+ is an optimized, lightly modified version of the upstream iDroid project, more suitable for phones in mainland China. It runs the system of an iPhone, iOS, inside an Android app, directly on this device\'s processor.</string>
     <string name="about_site">Website</string>
     <string name="about_source">Source code</string>
     <string name="about_releases">All releases</string>
-    <string name="about_firmware">The iOS firmware is Apple\'s software, downloaded from Apple\'s servers and used under Apple\'s license; iDroid contains none of it. iDroid is not affiliated with Apple or Google.</string>
-    <string name="about_trademark">The name iDroid and its picture are the project\'s: the license of the code grants no rights to them (TRADEMARKS.md in the source).</string>
-    <string name="licenses_body">iDroid is free software: you can pass it on and change it under the GNU General Public License, version 3 or (at your option) any later version. It comes with no warranty.</string>
+    <string name="about_upstream">Upstream project</string>
+    <string name="about_upstream_body">iDroid+ is based on the upstream iDroid project. Delayed upstream updates are normal because the maintainer has limited time.</string>
+    <string name="about_firmware">The iOS firmware is Apple\'s software, downloaded from Apple\'s servers and used under Apple\'s license; iDroid+ contains none of it. iDroid+ is not affiliated with Apple or Google.</string>
+    <string name="about_trademark">The name iDroid+ and its picture are this project\'s; the name and picture of upstream iDroid belong to the upstream project. The license of the code grants no rights to them (TRADEMARKS.md in the source).</string>
+    <string name="licenses_body">iDroid+ is free software: you can pass it on and change it under the GNU General Public License, version 3 or (at your option) any later version. It comes with no warranty.</string>
     <string name="licenses_gpl">GNU General Public License</string>
     <string name="licenses_notices">Notices of the parts</string>
     <string name="licenses_components">Parts from others</string>
@@ -339,8 +341,8 @@
     <string name="licenses_missing">This build has no %1$s.</string>
 
     <!-- New versions (UpdateCheck). -->
-    <string name="update_title">iDroid %1$s is available (this is %2$s)</string>
-    <string name="update_title_beta">Beta build %1$s is available (this is %2$s)</string>
+    <string name="update_title">iDroid+ %1$s is available (this is %2$s)</string>
+    <string name="update_title_beta">iDroid+ beta %1$s is available (this is %2$s)</string>
     <string name="update_no_notes">This release has no notes.</string>
     <string name="update_download">Download</string>
     <string name="update_later">Later</string>

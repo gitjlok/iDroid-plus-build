@@ -16,7 +16,7 @@
     <string name="back">上一步</string>
     <string name="retry">重新檢測</string>
 
-    <string name="welcome_title">歡迎使用 iDroid</string>
+    <string name="welcome_title">歡迎使用 iDroid+</string>
     <string name="welcome_body">iDroid 在這個 App 裡執行 iPhone 的系統 iOS。</string>
     <string name="welcome_note">韌體從 Apple 的伺服器下載並做準備，只需一次，期間可以離開 App。韌體是 Apple 的軟體，下載即表示你同意按 Apple 的許可協議使用它。</string>
     <string name="welcome_start">開始</string>
@@ -255,20 +255,22 @@
     <string name="logs_collecting">正在收集日誌…</string>
     <string name="logs_failed">收集日誌失敗：%1$s</string>
     <string name="settings_licenses">開源許可</string>
-    <string name="about_body">iDroid 在一個 Android App 裡執行 iPhone 的系統 iOS，直接跑在這臺裝置的處理器上。</string>
+    <string name="about_body">iDroid+ 在一個 Android App 裡執行 iPhone 的系統 iOS，直接跑在這臺裝置的處理器上。</string>
     <string name="about_site">網站</string>
     <string name="about_source">原始碼</string>
     <string name="about_releases">所有版本</string>
-    <string name="about_firmware">iOS 韌體是 Apple 的軟體，從 Apple 的伺服器下載，按 Apple 的許可協議使用；iDroid 本身不含任何韌體。iDroid 與 Apple、Google 均無關聯。</string>
-    <string name="about_trademark">iDroid 的名稱和圖示屬於本專案：程式碼的許可證不授予對它們的任何權利（見原始碼中的 TRADEMARKS.md）。</string>
-    <string name="licenses_body">iDroid 是自由軟體：你可以按 GNU 通用公共許可證第 3 版或（由你選擇）任何更新的版本分發和修改它。它不提供任何擔保。</string>
+    <string name="about_upstream">上游專案</string>
+    <string name="about_upstream_body">iDroid+ 是基於上游 iDroid 的優化與輕量修改版本。作者時間有限，上游更新同步不及時實屬正常，敬請理解。</string>
+    <string name="about_firmware">iOS 韌體是 Apple 的軟體，從 Apple 的伺服器下載，按 Apple 的許可協議使用；iDroid+ 本身不含任何韌體。iDroid+ 與 Apple、Google 均無關聯。</string>
+    <string name="about_trademark">iDroid+ 的名稱和圖示屬於本專案：程式碼的許可證不授予對它們的任何權利（見原始碼中的 TRADEMARKS.md）。</string>
+    <string name="licenses_body">iDroid+ 是自由軟體：你可以按 GNU 通用公共許可證第 3 版或（由你選擇）任何更新的版本分發和修改它。它不提供任何擔保。</string>
     <string name="licenses_gpl">GNU 通用公共許可證</string>
     <string name="licenses_notices">各元件的許可宣告</string>
     <string name="licenses_components">第三方元件</string>
     <string name="licenses_robot">Android 機器人（Google）</string>
     <string name="licenses_missing">這個版本沒有 %1$s。</string>
 
-    <string name="update_title">iDroid %1$s 已釋出（當前 %2$s）</string>
+    <string name="update_title">iDroid+ %1$s 已釋出（當前 %2$s）</string>
     <string name="update_title_beta">測試版 %1$s 已釋出（當前 %2$s）</string>
     <string name="update_no_notes">這個版本沒有更新說明。</string>
     <string name="update_download">下載</string>

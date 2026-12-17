@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://idroid.run/sitemap.xml
+Sitemap: https://hmascs.github.io/iDroid-plus/sitemap.xml

@@ -13,7 +13,7 @@
     <string name="back">Kembali</string>
     <string name="retry">Periksa lagi</string>
 
-    <string name="welcome_title">Selamat datang di iDroid</string>
+    <string name="welcome_title">Selamat datang di iDroid+</string>
     <string name="welcome_body">iDroid menjalankan iOS, sistem operasi untuk iPhone, di dalam aplikasi ini.</string>
     <string name="welcome_note">Firmware diunduh dari server Apple dan disiapkan sekali saja; Anda dapat meninggalkan aplikasi selama proses ini. Firmware adalah perangkat lunak milik Apple: dengan mengunduhnya, Anda setuju menggunakannya sesuai lisensi Apple.</string>
     <string name="welcome_start">Mulai</string>
@@ -312,13 +312,15 @@
     <string name="logs_collecting">Mengumpulkan log…</string>
     <string name="logs_failed">Tidak dapat mengumpulkan log: %1$s</string>
     <string name="settings_licenses">Lisensi</string>
-    <string name="about_body">iDroid menjalankan sistem iPhone, yaitu iOS, di dalam aplikasi Android, langsung di prosesor perangkat ini.</string>
+    <string name="about_body">iDroid+ menjalankan sistem iPhone, yaitu iOS, di dalam aplikasi Android, langsung di prosesor perangkat ini.</string>
     <string name="about_site">Situs web</string>
     <string name="about_source">Kode sumber</string>
     <string name="about_releases">Semua rilis</string>
-    <string name="about_firmware">Firmware iOS adalah perangkat lunak milik Apple yang diunduh dari server Apple dan digunakan sesuai lisensi Apple; iDroid tidak menyertakan bagian apa pun darinya. iDroid tidak berafiliasi dengan Apple maupun Google.</string>
-    <string name="about_trademark">Nama iDroid dan logonya adalah milik proyek ini: lisensi kode tidak memberikan hak atas keduanya (lihat TRADEMARKS.md di kode sumber).</string>
-    <string name="licenses_body">iDroid adalah perangkat lunak bebas: Anda dapat menyebarluaskan dan mengubahnya sesuai GNU General Public License versi 3 atau (sesuai pilihan Anda) versi yang lebih baru. Perangkat lunak ini disediakan tanpa jaminan apa pun.</string>
+    <string name="about_upstream">Upstream project</string>
+    <string name="about_upstream_body">iDroid+ is based on the upstream iDroid project. Delayed upstream updates are normal because the maintainer has limited time.</string>
+    <string name="about_firmware">Firmware iOS adalah perangkat lunak milik Apple yang diunduh dari server Apple dan digunakan sesuai lisensi Apple; iDroid+ tidak menyertakan bagian apa pun darinya. iDroid+ tidak berafiliasi dengan Apple maupun Google.</string>
+    <string name="about_trademark">Nama iDroid+ dan logonya adalah milik proyek ini: lisensi kode tidak memberikan hak atas keduanya (lihat TRADEMARKS.md di kode sumber).</string>
+    <string name="licenses_body">iDroid+ adalah perangkat lunak bebas: Anda dapat menyebarluaskan dan mengubahnya sesuai GNU General Public License versi 3 atau (sesuai pilihan Anda) versi yang lebih baru. Perangkat lunak ini disediakan tanpa jaminan apa pun.</string>
     <string name="licenses_gpl">GNU General Public License</string>
     <string name="licenses_notices">Pemberitahuan komponen</string>
     <string name="licenses_components">Komponen pihak ketiga</string>
@@ -326,7 +328,7 @@
     <string name="licenses_missing">Build ini tidak menyertakan %1$s.</string>
 
     <!-- New versions (UpdateCheck). -->
-    <string name="update_title">iDroid %1$s tersedia (saat ini %2$s)</string>
+    <string name="update_title">iDroid+ %1$s tersedia (saat ini %2$s)</string>
     <string name="update_title_beta">Build beta %1$s tersedia (saat ini %2$s)</string>
     <string name="update_no_notes">Rilis ini tidak memiliki catatan.</string>
     <string name="update_download">Unduh</string>

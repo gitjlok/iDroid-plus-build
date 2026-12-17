@@ -30,8 +30,10 @@ iDroid+ 在 Android 手机上以普通应用的方式原生运行未修改的 iO
 - 代码基线来自上游 [tiann/iDroid](https://github.com/tiann/iDroid)，并已同步上游 v0.10 及之后的 `main` 分支更新。
 - 本项目是在上游基础上的**优化与轻量修改版本**，保留了上游的核心能力与安全修复，同时叠加了面向国产手机的优化与个性化调整。
 - 具体改动清单、优化项目与验证记录见 [OPTIMIZATIONS.md](OPTIMIZATIONS.md)。
-- 上游项目主页：[https://github.com/tiann/iDroid](https://github.com/tiann/iDroid)
-- 上游官网：[https://idroid.run/](https://idroid.run/)
+- 当前项目仓库：[https://github.com/hmascs/iDroid-plus](https://github.com/hmascs/iDroid-plus)
+- 当前项目网站：[https://hmascs.github.io/iDroid-plus/](https://hmascs.github.io/iDroid-plus/)
+- 上游项目源代码仓库：[https://github.com/tiann/iDroid](https://github.com/tiann/iDroid)
+- 上游项目网站主页：[https://idroid.run/](https://idroid.run/)
 
 ## 版本与更新说明
 
