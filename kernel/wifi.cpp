@@ -217,8 +217,9 @@ bool give_guest(const A80211Req& req, const void* src, size_t n) {
   if (!req.req_data || req.req_len == 0) return true;
   size_t copy = std::min<size_t>(req.req_len, n);
   if (!vm::range_in_guest(req.req_data, req.req_len)) return false;
-  memset(gp<void>(req.req_data), 0, req.req_len);
-  memcpy(gp<void>(req.req_data), src, copy);
+  uint8_t* dst = gp<uint8_t>(req.req_data);
+  if (copy) memcpy(dst, src, copy);
+  if (req.req_len > copy) memset(dst + copy, 0, req.req_len - copy);
   return true;
 }
 
@@ -449,7 +450,12 @@ Sys fill_scan_entry(const A80211Req& req, const ScanEntry& e) {
   if (!req.req_data || req.req_len < 0x90) return Sys::fail(d::EINVAL_);
   if (!vm::range_in_guest(req.req_data, req.req_len)) return Sys::fail(d::EFAULT_);
 
-  std::vector<uint8_t> buf(req.req_len, 0);
+  // 复用线程本地缓冲，避免每次扫描结果查询都分配并清零整块临时数组。
+  static thread_local std::vector<uint8_t> tls_buf;
+  std::vector<uint8_t> local_buf;
+  std::vector<uint8_t>* pbuf = req.req_len <= 16384 ? &tls_buf : &local_buf;
+  pbuf->assign(req.req_len, 0);
+  std::vector<uint8_t>& buf = *pbuf;
   uint16_t caller_ie_room = 0;
   memcpy(&caller_ie_room, gp<uint8_t>(req.req_data) + 0x8a, 2);
   size_t max_ie = req.req_len > 0x8c ? std::min<size_t>(req.req_len - 0x8c, 1024) : 0;
@@ -653,7 +659,8 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
     case 207: {  // CHANNELS_INFO (10016 bytes)
       constexpr size_t kInfoSize = 10016;
       if (req.req_len < kInfoSize) return Sys::fail(d::EINVAL_);
-      std::vector<uint8_t> buf(kInfoSize, 0);
+      static thread_local std::vector<uint8_t> buf;
+      buf.assign(kInfoSize, 0);
       uint16_t count = static_cast<uint16_t>(kNumSupportedFreqs);
       memcpy(buf.data() + 12, &count, 2);
       for (size_t i = 0; i < kNumSupportedFreqs; ++i) {
@@ -666,7 +673,12 @@ Sys handle_get_a80211(uint64_t arg, A80211Req& req) {
     }
     case 27:    // SUPPORTED_CHANNELS
     case 254: { // SUPPORTED_CHANNELS_EXT
-      std::vector<uint8_t> buf(std::max<size_t>(req.req_len, 8 + kNumSupportedFreqs * sizeof(A80211Channel)), 0);
+      const size_t size = std::max<size_t>(req.req_len, 8 + kNumSupportedFreqs * sizeof(A80211Channel));
+      static thread_local std::vector<uint8_t> tls_buf;
+      std::vector<uint8_t> local_buf;
+      std::vector<uint8_t>* pbuf = size <= 16384 ? &tls_buf : &local_buf;
+      pbuf->assign(size, 0);
+      std::vector<uint8_t>& buf = *pbuf;
       uint32_t ver = 1;
       uint32_t count = static_cast<uint32_t>(kNumSupportedFreqs);
       memcpy(buf.data() + 0, &ver, 4);

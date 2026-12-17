@@ -1778,10 +1778,11 @@ void kick_timer() {
 // for a process which may never use a kqueue.
 void* watch_main(void*) {
   Task& t = g->tasks[g_task];
+  std::vector<uint64_t> overflow;
   while (true) {
     uint64_t batch[32];
     int nbatch = 0;
-    std::vector<uint64_t> overflow;
+    overflow.clear();
     uint32_t seq = 0;
     bool sleep_now = false;
     bool collect = false;

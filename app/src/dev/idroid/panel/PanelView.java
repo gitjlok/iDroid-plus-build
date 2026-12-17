@@ -1742,6 +1742,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private final float[] touchPoint = new float[2];  // used by Android's UI thread
+    // 复用事件变换矩阵，避免姿态旋转时每次触摸/悬停都分配 Matrix。
+    private final Matrix eventMatrix = new Matrix();
     private final boolean lowLatencyTouch = Device.isVivoSnapdragon8Elite();
 
     private int fingerOf(int pointerId, boolean assign) {
@@ -2168,15 +2170,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     public boolean onHoverEvent(MotionEvent e) {
         if (link == null || mac || !showsIos()) return super.onHoverEvent(e);
         if (e.getPointerCount() <= 0 || !isStylus(e, 0)) return super.onHoverEvent(e);
-        android.graphics.Matrix back = null;
+        boolean turned = false;
         if (hasPoseSource && canPose()) {
             synchronized (lock) {
                 if (away) return true;
-                if (posed) back = new android.graphics.Matrix(poseBack);
+                if (posed) {
+                    eventMatrix.set(poseBack);
+                    turned = true;
+                }
             }
         }
-        MotionEvent on = back == null ? e : MotionEvent.obtain(e);
-        if (back != null) on.transform(back);
+        MotionEvent on = turned ? MotionEvent.obtain(e) : e;
+        if (turned) on.transform(eventMatrix);
         try {
             switch (on.getActionMasked()) {
                 case MotionEvent.ACTION_HOVER_ENTER:
@@ -2208,16 +2213,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(e);
         if (mac && handleMouseEvent(e, getWidth(), getHeight(), false)) return true;
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
-        android.graphics.Matrix back = null;
+        boolean turned = false;
         if (hasPoseSource && canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
             synchronized (lock) {
                 if (away) return true;
-                if (posed) back = new android.graphics.Matrix(poseBack);
+                if (posed) {
+                    eventMatrix.set(poseBack);
+                    turned = true;
+                }
             }
         }
-        if (back == null) return touch(e);
+        if (!turned) return touch(e);
         MotionEvent on = MotionEvent.obtain(e);  // where the finger is on the panel as it is turned
-        on.transform(back);
+        on.transform(eventMatrix);
         try {
             return touch(on);
         } finally {

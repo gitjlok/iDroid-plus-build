@@ -1486,7 +1486,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       uint32_t nfds = static_cast<uint32_t>(a[1]);
       if (nfds > 4096) { *out = Sys::fail(d::EINVAL_); return true; }
       struct pollfd* gfds = gp<struct pollfd>(a[0]);
-      std::vector<struct pollfd> fds(gfds, gfds + nfds);
+      // 线程本地复用轮询数组，避免每次 poll 唤醒都重新分配。
+      static thread_local std::vector<struct pollfd> fds;
+      fds.clear();
+      if (nfds) fds.assign(gfds, gfds + nfds);
       for (auto& f : fds) f.events = static_cast<short>((f.events & 0x3f) | ((f.events & 0xc0) ? POLLIN : 0));
       int r = poll(fds.data(), nfds, static_cast<int>(a[2]));
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
@@ -1510,7 +1513,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       uint8_t* sets[3] = {a[1] ? gp<uint8_t>(a[1]) : nullptr, a[2] ? gp<uint8_t>(a[2]) : nullptr,
                           a[3] ? gp<uint8_t>(a[3]) : nullptr};
       static const short kEv[3] = {POLLIN, POLLOUT, POLLPRI};
-      std::vector<struct pollfd> fds;
+      // 复用线程本地数组，避免每次 select/pselect 转换都分配。
+      static thread_local std::vector<struct pollfd> fds;
+      fds.clear();
       for (int fd = 0; fd < nd; ++fd) {
         short ev = 0;
         for (int k = 0; k < 3; ++k)

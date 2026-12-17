@@ -676,6 +676,9 @@ void run_wifi_client_session(int fd, int wake, uint32_t* cmd_cursor) {
   size_t need = 4;
   uint32_t scan_seq = 0;
   uint32_t scan_count = 0;
+  // 复用扫描结果清洗缓冲，避免每次扫描回调都重新分配。
+  std::vector<wifi::ScanEntry> clean;
+  clean.reserve(wifi::kMaxScanResults);
 
   if (!flush_commands()) {
     wifi::set_client_connected(false);
@@ -753,8 +756,7 @@ void run_wifi_client_session(int fd, int wake, uint32_t* cmd_cursor) {
           }
         } else if (phase == RxPhase::kScanBody) {
           const auto* raw = reinterpret_cast<const wifi::ScanEntry*>(buf.data());
-          std::vector<wifi::ScanEntry> clean;
-          clean.reserve(scan_count);
+          clean.clear();
           for (uint32_t i = 0; i < scan_count; ++i) {
             if (valid_wifi_scan_entry(raw[i])) clean.push_back(raw[i]);
           }

@@ -2968,7 +2968,9 @@ class Host {
   // A read-only IOSurface view can reach the compositor before another context's
   // render pass finishes. The two queues do not order the first sample after that write.
   void wait_for_surface_writers(uint32_t context, uint32_t surface) {
-    std::vector<std::pair<uint64_t, uint64_t>> writes;
+    // 复用线程本地数组，避免每次只读表面检查都复制分配写入列表。
+    static thread_local std::vector<std::pair<uint64_t, uint64_t>> writes;
+    writes.clear();
     {
       std::lock_guard<std::mutex> hold(surface_lock_);
       auto it = surfaces_.find(surface);
@@ -3269,7 +3271,9 @@ class Host {
     }
     b.syncing = true;
     // The writes named so far, each until its buffer is complete, retired, or its queue gone.
-    const std::vector<std::pair<uint64_t, uint64_t>> writes = b.writes;
+    // 复用线程本地数组，避免每次 CPU 锁表面都复制分配待完成写入列表。
+    static thread_local std::vector<std::pair<uint64_t, uint64_t>> writes;
+    writes.assign(b.writes.begin(), b.writes.end());
     const uint64_t serial = b.serial, offset = b.offset;
     b.written = false;
     hold.unlock();

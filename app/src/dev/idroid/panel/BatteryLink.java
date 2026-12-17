@@ -14,8 +14,6 @@ import android.os.Build;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.File;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 
 /**
  * The client end of ikernel's battery link (kernel/hostlink.h): Android's BatteryManager is
@@ -82,7 +80,7 @@ final class BatteryLink {
     }
 
     private void put(byte[] record) {
-        int magic = ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN).getInt(0);
+        int magic = getIntLE(record, 0);
         synchronized (lock) {
             byte[] was = last.get(magic);
             if (was != null && java.util.Arrays.equals(was, record)) return;
@@ -90,6 +88,17 @@ final class BatteryLink {
             fresh.add(magic);
             lock.notifyAll();
         }
+    }
+
+    private static int getIntLE(byte[] b, int at) {
+        return (b[at] & 0xff) | (b[at + 1] & 0xff) << 8 | (b[at + 2] & 0xff) << 16 | (b[at + 3] & 0xff) << 24;
+    }
+
+    private static void putIntLE(byte[] b, int at, int v) {
+        b[at] = (byte) v;
+        b[at + 1] = (byte) (v >>> 8);
+        b[at + 2] = (byte) (v >>> 16);
+        b[at + 3] = (byte) (v >>> 24);
     }
 
     private void begin() {
@@ -161,18 +170,19 @@ final class BatteryLink {
         int microampHours = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
         int charge = microampHours == Integer.MIN_VALUE || microampHours <= 0 ? -1 : microampHours / 1000;
         int cycles = Build.VERSION.SDK_INT >= 34 ? i.getIntExtra(BatteryManager.EXTRA_CYCLE_COUNT, -1) : -1;
-        ByteBuffer b = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
-        b.putInt(MAGIC);
-        b.putInt(percent);
-        b.putInt(status);
-        b.putInt(plugged);
-        b.putInt(i.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true) ? 1 : 0);
-        b.putInt(i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0));
-        b.putInt(i.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0));
-        b.putInt(current);
-        b.putInt(charge);
-        b.putInt(cycles);
-        put(b.array());
+        // 直接按小端写入 40 字节记录，避免每次电量广播都分配 ByteBuffer 包装对象。
+        byte[] record = new byte[40];
+        putIntLE(record, 0, MAGIC);
+        putIntLE(record, 4, percent);
+        putIntLE(record, 8, status);
+        putIntLE(record, 12, plugged);
+        putIntLE(record, 16, i.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true) ? 1 : 0);
+        putIntLE(record, 20, i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0));
+        putIntLE(record, 24, i.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0));
+        putIntLE(record, 28, current);
+        putIntLE(record, 32, charge);
+        putIntLE(record, 36, cycles);
+        put(record);
     }
 
     /**
@@ -183,10 +193,11 @@ final class BatteryLink {
     private void run() {
         Device device = null;
         int attempt = 0;
+        java.io.ByteArrayOutputStream reports = new java.io.ByteArrayOutputStream();
         while (true) {
-            java.io.ByteArrayOutputStream reports = new java.io.ByteArrayOutputStream();
             LocalSocket s;
             int seenPoke;
+            reports.reset();
             synchronized (lock) {
                 while (fresh.isEmpty()) {
                     try {
@@ -209,10 +220,9 @@ final class BatteryLink {
                     if (e.getKey() == MAGIC && device == Device.WATCH && !watchOnCharger(app)) {
                         // Keep the cached Android reading intact for the next device.
                         record = record.clone();
-                        ByteBuffer b = ByteBuffer.wrap(record).order(ByteOrder.LITTLE_ENDIAN);
-                        b.putInt(8, BatteryManager.BATTERY_STATUS_DISCHARGING);
-                        b.putInt(12, 0); // unplugged
-                        b.putInt(28, -Math.abs(b.getInt(28))); // current flows out
+                        putIntLE(record, 8, BatteryManager.BATTERY_STATUS_DISCHARGING);
+                        putIntLE(record, 12, 0); // unplugged
+                        putIntLE(record, 28, -Math.abs(getIntLE(record, 28))); // current flows out
                     }
                     reports.write(record, 0, record.length);
                 }

@@ -426,7 +426,9 @@ ssize_t icmp_send_packet(int fd, const uint8_t* buf, size_t len, int flags,
     if (getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &pl) == 0 && peer.sin_family == AF_INET)
       dst_ip = peer.sin_addr.s_addr;
   }
-  std::vector<uint8_t> cbuf;
+  // 复用线程本地控制消息缓冲，避免每次 ICMP 发送都重新分配。
+  static thread_local std::vector<uint8_t> cbuf;
+  cbuf.clear();
   bool has_ttl_cmsg = false;
   uint8_t cmsg_ttl = 0;
   if (extra_cmsg && !extra_cmsg->empty()) {
@@ -636,7 +638,8 @@ ssize_t icmp_recv_packet(int fd, uint8_t* dst_buf, size_t dst_cap, int flags,
     }
   }
 
-  std::vector<uint8_t> raw(65536);
+  // 复用线程本地接收缓冲，避免每次 ICMP 接收都分配 64 KiB。
+  static thread_local std::vector<uint8_t> raw(65536);
   sockaddr_storage src_sa{};
   iovec iov{raw.data(), raw.size()};
   alignas(cmsghdr) uint8_t cbuf[128] = {};
@@ -1304,12 +1307,9 @@ void handle_message(CtlSocket& s, const uint8_t* data, size_t len) {
   const bool self_only = identity::ios() && proc::cred().euid != 0;
   const int32_t self_pid = proc::self_pid();
 
-  auto snapshot_all = [&]() {
-    std::vector<proc::NetSnapshot> snaps(proc::kMaxProcs);
-    int n = proc::snapshot_net(snaps.data(), proc::kMaxProcs);
-    snaps.resize(n);
-    return snaps;
-  };
+  // 复用线程本地快照数组，避免每次 nstat 查询都分配并初始化 512 项快照。
+  static thread_local std::vector<proc::NetSnapshot> snaps(proc::kMaxProcs);
+  auto snapshot_all = [&]() { return proc::snapshot_net(snaps.data(), proc::kMaxProcs); };
 
   auto matches = [&](const NstatWatch& w, const proc::NetSnapshot& sn) {
     if (self_only && sn.pid != self_pid) return false;
@@ -1341,8 +1341,9 @@ void handle_message(CtlSocket& s, const uint8_t* data, size_t len) {
           }
         }
         if (!dup) s.watches.push_back(NstatWatch{provider, filter, target_pid});
-        auto snaps = snapshot_all();
-        for (const auto& sn : snaps) {
+        const int nsnaps = snapshot_all();
+        for (int i = 0; i < nsnaps; ++i) {
+          const auto& sn = snaps[i];
           if (!matches(NstatWatch{provider, filter, target_pid}, sn)) continue;
           uint64_t ref = make_srcref(provider, sn.pid);
           ensure_announced(s, provider, filter, ref);
@@ -1371,10 +1372,11 @@ void handle_message(CtlSocket& s, const uint8_t* data, size_t len) {
       uint64_t srcref = 0;
       memcpy(&srcref, data + 16, 8);
       uint32_t rtype = hdr.type == 1004 ? 10004 : hdr.type == 1005 ? 10003 : hdr.type == 1007 ? 10006 : 10008;
-      auto snaps = snapshot_all();
+      const int nsnaps = snapshot_all();
       if (srcref == kSrcRefAll) {
         for (const auto& w : s.watches) {
-          for (const auto& sn : snaps) {
+          for (int i = 0; i < nsnaps; ++i) {
+            const auto& sn = snaps[i];
             if (!matches(w, sn)) continue;
             uint64_t ref = make_srcref(w.provider, sn.pid);
             ensure_announced(s, w.provider, w.filter, ref);
@@ -1387,7 +1389,8 @@ void handle_message(CtlSocket& s, const uint8_t* data, size_t len) {
         int32_t pid = static_cast<int32_t>(srcref & 0xffffffffu);
         bool sent_one = false;
         if ((!self_only || pid == self_pid) && !is_removed(s, srcref)) {
-          for (const auto& sn : snaps) {
+          for (int i = 0; i < nsnaps; ++i) {
+            const auto& sn = snaps[i];
             if (sn.pid == pid && (prov == 2 || prov == 4)) {
               emit_source(s.peer, rtype, hdr.context, prov, sn);
               sent_one = true;
@@ -1890,15 +1893,17 @@ constexpr uint32_t darwin_cmsg_align(uint32_t n) { return (n + 3) & ~3u; }
 int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
   if (!vm::range_in_guest(addr, len)) return d::EFAULT_;
   const uint8_t* p = gp<uint8_t>(addr);
-  std::vector<int> fds;
-  fds.reserve(kMaxPassedFds);
   struct HostCmsg {
     int level = 0;
     int type = 0;
     uint32_t plen = 0;
     uint8_t payload[24]{};
   };
-  std::vector<HostCmsg> items;
+  // 复用线程本地转换缓冲，避免每次发送/接收辅助数据都分配数组。
+  static thread_local std::vector<int> fds;
+  static thread_local std::vector<HostCmsg> items;
+  fds.clear();
+  items.clear();
   bool have_tos = false;
 
   for (uint32_t at = 0; at + kDarwinCmsgHeader <= len;) {
@@ -2180,10 +2185,13 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     msg.msg_name = peer.ptr();
     msg.msg_namelen = peer.len;
   }
-  std::vector<uint8_t> control;
+  // 复用线程本地的控制消息与扁平缓冲，避免每次收发都重新分配。
+  static thread_local std::vector<uint8_t> control;
+  static thread_local std::vector<uint8_t> flat;
+  control.clear();
   if (!receive) {
     if (net_ctl_fd(fd)) {
-      std::vector<uint8_t> flat;
+      flat.clear();
       for (int32_t i = 0; i < h.count; ++i) {
         if (h.iov[i].iov_len > 65536 - flat.size()) return Sys::fail(d::EINVAL_);
         uint64_t base = reinterpret_cast<uint64_t>(h.iov[i].iov_base);
@@ -2197,7 +2205,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       if (h.control && h.control_len) {
         if (int e = control_to_host(h.control, h.control_len, control)) return Sys::fail(e);
       }
-      std::vector<uint8_t> flat;
+      flat.clear();
       for (int32_t i = 0; i < h.count; ++i) {
         if (h.iov[i].iov_len > 65536 - flat.size()) return Sys::fail(d::EINVAL_);
         if (h.iov[i].iov_len) {
@@ -2245,7 +2253,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   if (is_icmp_v4_fd(fd)) {
     size_t total_cap = 0;
     for (int32_t i = 0; i < h.count; ++i) total_cap += h.iov[i].iov_len;
-    std::vector<uint8_t> flat(std::min<size_t>(total_cap, 65536u));
+    flat.resize(std::min<size_t>(total_cap, 65536u));
     sockaddr_storage icmp_peer{};
     socklen_t icmp_peer_len = 0;
     bool icmp_trunc = false;

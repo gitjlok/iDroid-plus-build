@@ -162,13 +162,13 @@ struct In6Addr {
 };
 
 // The IPv6 addresses of the host interface behind en0.
-std::vector<In6Addr> en0_ipv6() {
-  std::vector<In6Addr> found;
+void en0_ipv6(std::vector<In6Addr>& found) {
+  found.clear();
   const uint32_t host = net_guest_ifindex_to_host(kEn0Index);
   char name[IF_NAMESIZE];
-  if (host <= 1 || !if_indextoname(host, name)) return found;
+  if (host <= 1 || !if_indextoname(host, name)) return;
   ifaddrs* list = nullptr;
-  if (getifaddrs(&list)) return found;
+  if (getifaddrs(&list)) return;
   for (auto* i = list; i; i = i->ifa_next) {
     if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET6 || !i->ifa_netmask || strcmp(i->ifa_name, name))
       continue;
@@ -178,7 +178,6 @@ std::vector<In6Addr> en0_ipv6() {
     found.push_back(a);
   }
   freeifaddrs(list);
-  return found;
 }
 
 // Darwin sockaddr_in6 (28 bytes).
@@ -219,9 +218,13 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   const NetIfInfo info = net_if_info();
   static constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
-  const std::vector<In6Addr> en0_v6 = (af == 0 || af == 30) ? en0_ipv6() : std::vector<In6Addr>{};
+  // 复用线程本地地址列表与输出缓冲，避免每次接口枚举都分配整块数据。
+  static thread_local std::vector<In6Addr> en0_v6;
+  if (af == 0 || af == 30) en0_ipv6(en0_v6);
+  else en0_v6.clear();
 
-  std::vector<uint8_t> out;
+  static thread_local std::vector<uint8_t> out;
+  out.clear();
   out.reserve(512);
   auto append_if = [&](uint16_t index, const char* ifname, uint8_t iftype, int32_t flags,
                        uint32_t mtu, const uint8_t* mac, uint8_t mac_len, bool has_ipv4,
@@ -322,7 +325,8 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
 Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   const NetIfInfo info = net_if_info();
-  std::vector<uint8_t> out;
+  static thread_local std::vector<uint8_t> out;
+  out.clear();
   const int32_t flags = 0x1 | 0x40 | 0x800 | (info.gateway ? 0x2 : 0);  // UP, DONE, STATIC, [GATEWAY]
   const bool want_flags = (op != 2 && op != 10) || (flags & flags_arg) != 0;
   if (want_flags && info.addr && info.has_default && (af == 0 || af == 2)) {
@@ -389,14 +393,15 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
     memcpy(d + 8, &mtu, 4);
     if (idx == 1 || idx == 4) interface_stats(d, true, idx == 1);
   };
+  static thread_local std::vector<uint8_t> out;
   if (n == 6 && name[3] == 2 && name[5] == 1) {  // IFMIB_IFDATA, idx, IFDATA_GENERAL
     if (name[4] != 1 && name[4] != 4) return Sys::fail(d::ENOENT_);
-    std::vector<uint8_t> out;
+    out.clear();
     append_mib(out, name[4]);
     return read_blob(out.data(), out.size(), oldp, oldlenp);
   }
   if (n == 6 && name[3] == 3 && name[4] == 0 && name[5] == 1) {  // IFMIB_IFALLDATA, 0, IFDATA_GENERAL
-    std::vector<uint8_t> out;
+    out.clear();
     append_mib(out, 1);
     append_mib(out, 4);
     return read_blob(out.data(), out.size(), oldp, oldlenp);
@@ -422,7 +427,8 @@ Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
 // to Android, requests don't change it. Return an error if no reply could be queued.
 Sys net_route_write(int fd, uint64_t buf, size_t len) {
   if (len < 92 || len > UINT16_MAX) return Sys::fail(d::EINVAL_);
-  std::vector<uint8_t> packet(len);
+  static thread_local std::vector<uint8_t> packet;
+  packet.resize(len);
   if (!copy_in(packet.data(), buf, len)) return Sys::fail(d::EFAULT_);
   uint16_t size;
   memcpy(&size, packet.data(), 2);
