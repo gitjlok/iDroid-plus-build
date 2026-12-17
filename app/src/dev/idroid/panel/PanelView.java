@@ -264,8 +264,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     static final String NOTCH_STYLE = "notch_style";  // "off", "island" or "notch"
     static final int CUTOUT_OFF = 0, CUTOUT_ISLAND = 1, CUTOUT_NOTCH = 2;
     // iPhone 14 Pro proportions: the island pill is ~378 x ~111 px on the 1179-px panel (32% x 9.4%
-    // of panel width), sitting just under the status bar. The notch is 485 x 101 px (41.5% x 8.6%).
-    static final float ISLAND_WIDTH_FRAC = 0.32f, ISLAND_HEIGHT_FRAC = 0.094f, ISLAND_MARGIN_FRAC = 0.03f;
+    // of panel width), sitting below the status bar top edge. The notch is 485 x 101 px (41.5% x 8.6%).
+    static final float ISLAND_WIDTH_FRAC = 0.32f, ISLAND_HEIGHT_FRAC = 0.094f, ISLAND_MARGIN_FRAC = 0.06f;
     static final float NOTCH_WIDTH_FRAC = 0.415f, NOTCH_HEIGHT_FRAC = 0.086f;  // iPhone 14: 485x101 px
     static final float NOTCH_CORNER = 0.4f;  // bottom corner radius, a share of the notch's height; top corners square
     private final SharedPreferences islandPrefs;
@@ -916,17 +916,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     if (q == 2) {  // upside-down: the camera is at the bottom
                         float pillBottom = bottom - w * ISLAND_MARGIN_FRAC;
                         if (!notch && useHole) {
-                            // Centre the pill on the hole so both its edges are covered.
+                            // Centre the pill on the hole so both its edges are covered, but keep the
+                            // pill clear of the edge so the island sits a little lower like the real one.
                             pillBottom = hole[1] + ph / 2f;
-                            pillBottom = Math.min(bottom, Math.max(top + ph, pillBottom));
+                            pillBottom = Math.min(bottom - w * ISLAND_MARGIN_FRAC,
+                                    Math.max(top + ph, pillBottom));
                         }
                         islandPill.set(pillLeft, notch ? bottom - ph : pillBottom - ph, pillLeft + pw, notch ? bottom : pillBottom);
                     } else {
                         float pillTop = top + w * ISLAND_MARGIN_FRAC;
                         if (!notch && useHole) {
-                            // Centre the pill on the hole so both its edges are covered.
+                            // Centre the pill on the hole so both its edges are covered, but keep the
+                            // pill clear of the edge so the island sits a little lower like the real one.
                             pillTop = hole[1] - ph / 2f;
-                            pillTop = Math.max(top, Math.min(top + h - ph, pillTop));
+                            pillTop = Math.max(top + w * ISLAND_MARGIN_FRAC,
+                                    Math.min(top + h - ph, pillTop));
                         }
                         islandPill.set(pillLeft, notch ? top : pillTop, pillLeft + pw, (notch ? top : pillTop) + ph);
                     }
