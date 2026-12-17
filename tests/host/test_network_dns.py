@@ -19,7 +19,25 @@ STUBS = {
         public Context getApplicationContext() { return this; }
         public <T> T getSystemService(Class<T> type) { return null; }
     """,
-    "android.net.Network": "",
+    "android.net.Network": """
+        public java.net.InetAddress[] getAllByName(String host) throws java.net.UnknownHostException { return new java.net.InetAddress[0]; }
+    """,
+    "android.net.LocalServerSocket": """
+        public LocalServerSocket(String name) throws java.io.IOException {}
+        public void close() throws java.io.IOException {}
+        public LocalSocket accept() throws java.io.IOException { return new LocalSocket(); }
+    """,
+    "android.net.LocalSocket": """
+        public static class Credentials { public int getUid() { return 0; } }
+        public Credentials getPeerCredentials() throws java.io.IOException { return new Credentials(); }
+        public void setSoTimeout(int timeout) throws java.io.IOException {}
+        public java.io.InputStream getInputStream() throws java.io.IOException { return new java.io.ByteArrayInputStream(new byte[0]); }
+        public java.io.OutputStream getOutputStream() throws java.io.IOException { return new java.io.ByteArrayOutputStream(); }
+        public void close() throws java.io.IOException {}
+    """,
+    "android.os.Process": """
+        public static int myUid() { return 0; }
+    """,
     "android.net.NetworkCapabilities": """
         public static final int TRANSPORT_VPN = 4;
         public static final int NET_CAPABILITY_NOT_VPN = 15;
@@ -315,11 +333,13 @@ class NetworkDnsTest(unittest.TestCase):
         cls.classes = Path(cls.tmp.name)
         for qualified, body in STUBS.items():
             package, name = qualified.rsplit(".", 1)
+            closeable = " implements java.io.Closeable" if name in ("LocalServerSocket", "LocalSocket") else ""
             (cls.classes / (name + ".java")).write_text(
-                f"package {package}; public class {name} {{{body}}}\n", encoding="utf-8")
+                f"package {package}; public class {name}{closeable} {{{body}}}\n", encoding="utf-8")
         (cls.classes / "NetworkDnsReplay.java").write_text(DRIVER, encoding="utf-8")
         subprocess.run(["javac", "--release", "8", "-Xlint:all", "-Xlint:-options", "-d", cls.classes,
-                        *cls.classes.glob("*.java"), PANEL / "NetworkLink.java"], check=True)
+                        *cls.classes.glob("*.java"), PANEL / "NetworkLink.java",
+                        PANEL / "AndroidDns.java"], check=True)
 
     def replay(self, scenario, policy="plain"):
         with tempfile.TemporaryDirectory() as home:

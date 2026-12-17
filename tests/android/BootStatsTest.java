@@ -70,7 +70,7 @@ public class BootStatsTest {
             throw new AssertionError("GPU after package flag");
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--sileo", "--tweaks", "--gpu", "@host")))
             throw new AssertionError("GPU after tweak flag");
-        for (String flag : new String[]{"--no-qos-nice", "--pacga-trap", "--avc-decoder", "--hevc-decoder"}) {
+        for (String flag : new String[]{"--no-qos-nice", "--pacga-trap", "--avc-decoder", "--hevc-decoder", "--fixed-refresh"}) {
             if (BootStats.optionWidth(flag) != 1) throw new AssertionError("expected width 1 for " + flag);
             if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", flag, "--gpu", "@host")))
                 throw new AssertionError("GPU host after " + flag);
@@ -99,6 +99,10 @@ public class BootStatsTest {
             if (BootStats.requestsGpu(java.util.Arrays.asList(command))) throw new AssertionError("CPU mode");
         }
         BootStats b = new BootStats(100, 500);
+        b.guestFilesReady(130);
+        b.gpuProbeFinished(160);
+        if (!b.timings().equals("guest_files_ms=30 gpu_probe_ms=60 kernel_started_ms=- panel_connected_ms=-"
+                + " first_frame_sample_ms=- home_ready_ms=-")) throw new AssertionError(b.timings());
         if (b.ended()) throw new AssertionError();
         BootStats failure = new BootStats(100, 0);
         failure.failed = true;

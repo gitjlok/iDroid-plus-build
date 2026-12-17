@@ -2486,12 +2486,30 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
   return bad;
 }
 
+// These Store clients use Network.framework independently of WebKit.
+bool store_client(std::string_view path) {
+  return path.ends_with("/AppStore.app/AppStore") || path.ends_with("/appstored") ||
+         path.ends_with("/itunesstored") || path.ends_with("/amsaccountsd") ||
+         path.ends_with("/jetpackassetd");
+}
+
+// Bound the per-process diagnostics and omit destinations and request data.
+void store_event(const char* stage, int fd, int error) {
+  static std::atomic<unsigned> events{0};
+  if (events.load(std::memory_order_relaxed) >= 32 || !store_client(g_exe_path)) return;
+  if (events.fetch_add(1, std::memory_order_relaxed) < 32)
+    logf("store-net %s %s fd=%d darwin_error=%d", strrchr(g_exe_path, '/') + 1, stage, fd, error);
+}
+
 Sys connect_socket(int fd, Address& dst) {
   if (!lo_routed(dst) && global_ipv6_unreachable(fd, dst.ptr())) {
     kevent::socket_ready(fd);
     return Sys::fail(d::err(ENETUNREACH));
   }
   Sys result = host(connect(fd, dst.ptr(), dst.len));
+  if (dst.storage.ss_family == AF_INET &&
+      reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443))
+    store_event("connect-443", fd, result.err);
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
   else kevent::socket_ready(fd);
   return result;
@@ -2522,7 +2540,9 @@ Sys socket_error(int fd, const uint64_t* a) {
   int value = 0;
   socklen_t size = sizeof value;
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
-  return option_result(a, value ? d::err(value) : 0, n);
+  const int translated = value ? d::err(value) : 0;
+  store_event("SO_ERROR", fd, translated);
+  return option_result(a, translated, n);
 }
 
 // SO_NREAD counts the first datagram or all readable stream bytes. Like SO_NWRITE
@@ -4129,9 +4149,43 @@ bool query_dnsproxyd_stream(int fd, const char* name, size_t name_len, uint8_t* 
   return true;
 }
 
+// If direct access to dnsproxyd is denied, the launcher can ask Android's
+// public resolver API on the app's default network, including Private DNS.
+static bool resolve4_android_bridge(const char* name, size_t name_len, uint8_t* out,
+                                   size_t cap, size_t* len) {
+  const uid_t uid = getuid();
+  sockaddr_un server{AF_UNIX, {}};
+  int size = snprintf(server.sun_path + 1, sizeof server.sun_path - 1, "idroid.dns.%u", uid);
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
+  timeval timeout{5, 0};
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+  ucred peer{};
+  socklen_t peer_len = sizeof peer;
+  bool connected = connect(fd, reinterpret_cast<sockaddr*>(&server),
+                           offsetof(sockaddr_un, sun_path) + 1 + size) == 0 &&
+                   getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) == 0 &&
+                   peer_len == sizeof peer && peer.uid == uid;
+  if (connected) {
+    uint8_t request[255];
+    request[0] = static_cast<uint8_t>(name_len);
+    memcpy(request + 1, name, name_len);
+    uint8_t count = 0;
+    uint8_t addresses[16 * 4];
+    if (send(fd, request, 1 + name_len, MSG_NOSIGNAL) == static_cast<ssize_t>(1 + name_len) &&
+        recv(fd, &count, 1, MSG_WAITALL) == 1 && count > 0 && count <= sizeof addresses / 4 &&
+        recv(fd, addresses, count * 4, MSG_WAITALL) == count * 4) {
+      *len = std::min<size_t>(cap / 4, count) * 4;
+      memcpy(out, addresses, *len);
+    }
+  }
+  close(fd);
+  return connected;
+}
+
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
-// socket for AF_INET / SOCK_STREAM results, with the app's default network,
-// falling back to /etc/resolv.conf UDP DNS queries on standard Linux hosts.
+// socket for AF_INET / SOCK_STREAM results with the app's default network.
 Sys resolve4(const uint64_t* a) {
   if (!a[5] || a[5] > 254) return Sys::fail(d::EINVAL_);
   char name[256] = {};
@@ -4181,7 +4235,8 @@ Sys resolve4(const uint64_t* a) {
   // answers nothing (a negative answer, or strict Private DNS refusing plain
   // queries) is Android's answer to respect, not a cue to retry over UDP.
   if (!used_android_dns) {
-    resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len);
+    if (!resolve4_android_bridge(name, a[5], stage, stage_cap, &out_len))
+      resolve4_linux_dns(name, a[5], stage, stage_cap, &out_len);
   }
   if (out_len && !copy_out(a[2], stage, out_len)) return Sys::fail(d::EFAULT_);
   if (!copy_out(a[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
@@ -4223,15 +4278,18 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
-      // WebKit retries QUIC path migration indefinitely without NECP flow
-      // registrations. Let its TCP candidate win before it starts migrating.
+      // WebKit retries QUIC migration without NECP flow registrations.
+      // Try the same TCP fallback for the Store's own HTTPS sessions.
       if (!e && dst.storage.ss_family == AF_INET &&
           reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443) &&
-          std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking")) {
+          (std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking") ||
+           store_client(g_exe_path))) {
         int type;
         socklen_t length = sizeof type;
-        if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)
+        if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM) {
           e = d::err(ENETUNREACH);
+          store_event("quic-fallback", fd, e);
+        }
       }
       if (!e && ep.src) {
         e = src.read(ep.src, ep.src_len, true);

@@ -105,6 +105,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     }
 
     static synchronized void start(Context context, File home) {
+        AndroidDns.start(context);
         ConnectivityManager cm = context.getApplicationContext().getSystemService(ConnectivityManager.class);
         if (cm == null || (current != null && current.file.getParentFile().equals(home))) return;
         try {

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -504,5 +505,68 @@ func TestClearSetAsideUndeletable(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "bb")); !os.IsNotExist(err) {
 		t.Errorf("the one after it is still there: %v", err)
+	}
+}
+
+func TestPrepareDataPreservesSetupAssistant(t *testing.T) {
+	for _, product := range []string{"iPhone OS", "iPadOS", "Watch OS"} {
+		t.Run(product, func(t *testing.T) {
+			base := t.TempDir()
+			root := filepath.Join(base, "root")
+			version := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
+			if err := os.MkdirAll(filepath.Dir(version), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := writePlist(version, map[string]any{
+				"ProductName": product, "ProductBuildVersion": "24B156",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			disk := filepath.Join(base, "disks/disk0s1")
+			if err := os.MkdirAll(filepath.Dir(disk), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(disk, []byte("existing disk fixture"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			prepare := func() {
+				t.Helper()
+				if err := prepareData(root, "", false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			prepare()
+			buddy := filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist")
+			if product == "Watch OS" {
+				for _, path := range []string{buddy, filepath.Join(filepath.Dir(buddy), "com.apple.nanobuddy.plist")} {
+					raw, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var prefs map[string]any
+					if _, err := plist.Unmarshal(raw, &prefs); err != nil || prefs["ForceNoBuddy"] != true {
+						t.Fatalf("%s: want pairing skipped, got %v (%v)", path, prefs, err)
+					}
+				}
+				return
+			}
+			if _, err := os.Lstat(buddy); !os.IsNotExist(err) {
+				t.Fatalf("fresh Data volume shouldn't have Setup Assistant preferences: %v", err)
+			}
+			for _, done := range []bool{false, true} {
+				if err := writePlist(buddy, map[string]any{"SetupDone": done, "Language": "zh-Hans"}); err != nil {
+					t.Fatal(err)
+				}
+				before, err := os.ReadFile(buddy)
+				if err != nil {
+					t.Fatal(err)
+				}
+				prepare()
+				after, err := os.ReadFile(buddy)
+				if err != nil || !bytes.Equal(before, after) {
+					t.Fatalf("preparing Data changed the setup preferences (SetupDone=%v): %v", done, err)
+				}
+			}
+		})
 	}
 }

@@ -164,7 +164,7 @@ final class Kernel {
         String macPanelSpec = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
-            int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
+            int quality = prefs.getInt(PhoneDisplay.SCALE, PhoneDisplay.DEFAULT_SCALE);
             int points = prefs.getInt(PhoneDisplay.WIDTH, 390);
             try {
                 display = Device.phoneDisplay(c, points, quality).effective(extra);
@@ -185,6 +185,7 @@ final class Kernel {
             GuestFiles.install(c, root, camera, sileoSetting);
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
+            boot.guestFilesReady(android.os.SystemClock.elapsedRealtime());
         };
         java.util.List<String> gpu;
         if (safe) {
@@ -200,6 +201,7 @@ final class Kernel {
                 awaitPrep.run();
             }
         }
+        boot.gpuProbeFinished(android.os.SystemClock.elapsedRealtime());
         boolean sileo = sileoSetting && SileoBootstrap.isInstalled(root);
         boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);
         if (sileo && !extra.contains("--sileo")) cmd.add("--sileo");
@@ -229,7 +231,7 @@ final class Kernel {
             // at either scale.
             if (cpuDisplay) display = lighter;
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
-            int scale = display == null ? 3 : display.scale;
+            int scale = display == null ? PhoneDisplay.DEFAULT_SCALE : display.scale;
             int previous = prefs.getInt("boot-scale", 0);
             if (previous != scale) {
                 if (PhoneDisplay.refreshScale(root, previous, scale))
@@ -241,10 +243,11 @@ final class Kernel {
                 cmd.add(display.spec());
             }
         }
+        Gpu.RefreshMode refresh = Gpu.RefreshMode.current(c);
         if (cpuDisplay) {
             // Drawn on the CPU there are no GPU options, --refresh included: at most ikernel's
             // default 60, whatever the screen allows, or Settings' refresh rate where lower.
-            int limited = Gpu.limitedRate(c);
+            int limited = Gpu.limitedRate(c, refresh);
             if (limited > 0) {
                 cmd.add("--refresh");
                 cmd.add(String.valueOf(limited));
@@ -268,6 +271,8 @@ final class Kernel {
         }
         int beforeExtra = cmd.size();
         cmd.addAll(extra);
+        if (refresh == Gpu.RefreshMode.FIXED)
+            cmd.add("--fixed-refresh");
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         if (device.ios()) Locales.reduceTransparency(c, root, cpuDisplay);
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
@@ -794,6 +799,29 @@ final class Kernel {
         long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
         while (panelAnswers(c) && android.os.SystemClock.uptimeMillis() < deadline)
             android.os.SystemClock.sleep(50);
+    }
+
+    /** Edit Setup Assistant's preferences with the guest stopped. */
+    static synchronized void reopenSetup(Context c, Device expected) throws IOException, InterruptedException {
+        if (Device.current(c) != expected || !expected.ios() || !hasFirmware(c)
+                || DownloadService.running() || Installer.busy()) {
+            throw new IOException("The selected guest is unavailable");
+        }
+        File tool = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!tool.isFile()) throw new IOException("fwprep is unavailable");
+        restart(c);
+        if (panelAnswers(c)) throw new IOException("The guest is still running");
+        File dir = home(c);
+        Process edit = new ProcessBuilder(tool.getPath(), "setup", "-root", new File(dir, "root").getPath())
+                .redirectErrorStream(true)
+                .redirectOutput(new File(dir, "fwprep-setup.log"))
+                .start();
+        try {
+            if (!edit.waitFor(15, java.util.concurrent.TimeUnit.SECONDS) || edit.exitValue() != 0)
+                throw new IOException("fwprep setup failed");
+        } finally {
+            if (edit.isAlive()) edit.destroyForcibly();
+        }
     }
 
     /** Whether `value` is a valid non-empty ASCII alphanumeric serial number. */

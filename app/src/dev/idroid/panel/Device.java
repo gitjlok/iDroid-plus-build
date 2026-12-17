@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.os.Build;
 
 import java.io.File;
 import java.io.IOException;
@@ -142,6 +143,12 @@ enum Device {
     boolean installed(Context c) {
         File home = subdirectory == null ? c.getFilesDir() : new File(c.getFilesDir(), subdirectory);
         return new File(home, "root/sbin/launchd").exists();
+    }
+
+    static boolean isVivoSnapdragon8Elite() {
+        return Build.VERSION.SDK_INT >= 31
+                && ("vivo".equalsIgnoreCase(Build.MANUFACTURER) || "iqoo".equalsIgnoreCase(Build.MANUFACTURER))
+                && Build.SOC_MODEL.regionMatches(true, 0, "SM8750", 0, 6);
     }
 
     /** Resolve the same physical panel for the settings preview and both guest renderers. */

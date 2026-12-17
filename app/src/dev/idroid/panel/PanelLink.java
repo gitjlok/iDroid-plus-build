@@ -7,7 +7,6 @@ import android.os.Process;
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
-import java.io.OutputStream;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -20,6 +19,7 @@ import java.nio.ByteOrder;
 final class PanelLink {
     private static final int FRAME = 0x42464449;  // 'IDFB'
     static final int POWER = 0x57504449;  // 'IDPW': also the first thing a server sends
+    private static final int FIXED_REFRESH = 1 << 20;  // set in the POWER packet's brightness field
     private static final int TOUCH = 0x43544449;  // 'IDTC'
     private static final int TRACKPAD = 0x50544449;  // 'IDTP'
     private static final int POINTER = 0x54504449;  // 'IDPT'
@@ -57,7 +57,7 @@ final class PanelLink {
         /** A frame: width * height RGBA pixels, valid until return. True if the bitmap path used it. */
         boolean onFrame(int width, int height, ByteBuffer pixels);
         /** Power and maximum refresh rate from the same display notification. */
-        void onPower(PanelLink source, boolean on, int hz);
+        void onPower(PanelLink source, boolean on, int hz, boolean fixedRefresh);
         void onBrightness(PanelLink source, int percent);
         void onConnection(PanelLink source, boolean connected);
         default void onCursorImage(int width, int height, ByteBuffer pixels) {}
@@ -307,6 +307,7 @@ final class PanelLink {
         ByteBuffer cursorPixels = null;
         byte[] header = new byte[16];
         int attempt = 0;
+        ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
         while (running) {
             boolean notified = false;
             try (HostSocket s = HostSocket.connect(path)) {
@@ -328,18 +329,22 @@ final class PanelLink {
                 notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 int power = -1, rate = -1, percent = -1;
+                boolean fixedRefresh = false;
                 while (running) {
                     in.readFully(header);
                     // stop() can retire this reader during a read. Don't allocate a
                     // picture for a retired link, or dispatch pixels it just finished.
                     if (!running) return;
-                    ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
+                    h.rewind();
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt(), c = h.getInt();
                     if (magic == POWER) {
-                        if (a != power || b != rate) {
+                        boolean fixed = (c & FIXED_REFRESH) != 0;
+                        c &= ~FIXED_REFRESH;
+                        if (a != power || b != rate || fixed != fixedRefresh) {
                             power = a;
                             rate = b;
-                            listener.onPower(this, a != 0, b);
+                            fixedRefresh = fixed;
+                            listener.onPower(this, a != 0, b, fixed);
                         }
                         int level = c > 0 && c <= 65537 ? ((c - 1) * 100 + 32768) / 65536 : -1;
                         if (level != percent) {
@@ -419,9 +424,8 @@ final class PanelLink {
             }
             if (len == 0) continue;
             try {
-                OutputStream out = s.getOutputStream();
-                out.write(batch, 0, len);
-                out.flush();
+                // LocalSocket writes directly to the socket. The guest can read the batch immediately.
+                s.getOutputStream().write(batch, 0, len);
             } catch (IOException e) {
                 if (!running) return;
                 // The reader notices the broken connection and reconnects.

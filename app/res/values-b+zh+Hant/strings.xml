@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
+    <string name="settings_guest_setup">重新啟用（設定輔助程式）</string>
+    <string name="settings_guest_setup_detail">重新進入系統設定輔助程式，保留資料</string>
+    <string name="settings_guest_setup_confirm">要重新啟動 %1$s 並進入設定輔助程式嗎？App 和檔案都會保留。</string>
+    <string name="settings_guest_setup_restart">重新啟動並進入設定輔助程式</string>
+    <string name="settings_guest_setup_failed">無法重新進入設定輔助程式。</string>
     <string name="status_first_boot">正在首次啟動 iOS</string>
     <string name="status_first_boot_detail">大約需要一分鐘，以後啟動會更快。</string>
     <string name="status_failed">iOS 沒有啟動</string>

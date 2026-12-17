@@ -64,22 +64,22 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 			return err
 		}
 	}
-	// The Setup Assistant has run: what a device looks like after its first-boot setup
-	// (SetupDone and friends in com.apple.purplebuddy), so SpringBoard goes to the Home
-	// Screen instead of launching Setup. ForceNoBuddy is the firmware's own switch for the
-	// mini buddies an update would queue. Written every time (the migrators rewrite this file).
-	if err := writePlist(filepath.Join(v, "mobile/Library/Preferences/com.apple.purplebuddy.plist"), map[string]any{
-		"SetupDone": true, "SetupFinishedAllSteps": true, "SetupState": "SetupUsingAssistant", "SetupVersion": 11,
-		"ForceNoBuddy": true, "SetupLastExit": time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), "setupMigratorVersion": 13,
-		"HSA2UpgradeMiniBuddy3Ran": true, "PaymentMiniBuddy4Ran": true, "Language": "en-US", "Locale": "en_US"}); err != nil {
-		return err
-	}
+	// iOS and iPadOS own their Setup Assistant preferences. A freshly restored volume runs
+	// the assistant, and a later preparation preserves both in-progress and completed setup.
 	// A watch's setup is pairing with a phone, which there is none of here. ForceNoBuddy in
 	// com.apple.nanobuddy is the firmware's own switch for it ("PSSetupAssistantNeedsToRun
 	// is NO due to ForceNoBuddy", and the same for NanoRegistry's wish to pair and for the
 	// paired sync): Carousel goes to the watch face.
-	if isWatch(root) {
-		if err := writePlist(filepath.Join(v, "mobile/Library/Preferences/com.apple.nanobuddy.plist"), map[string]any{
+	watch := isWatch(root)
+	if watch {
+		prefsDir := filepath.Join(v, "mobile/Library/Preferences")
+		if err := writePlist(filepath.Join(prefsDir, "com.apple.purplebuddy.plist"), map[string]any{
+			"SetupDone": true, "SetupFinishedAllSteps": true, "SetupState": "SetupUsingAssistant", "SetupVersion": 11,
+			"ForceNoBuddy": true, "SetupLastExit": time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), "setupMigratorVersion": 13,
+			"HSA2UpgradeMiniBuddy3Ran": true, "PaymentMiniBuddy4Ran": true, "Language": "en-US", "Locale": "en_US"}); err != nil {
+			return err
+		}
+		if err := writePlist(filepath.Join(prefsDir, "com.apple.nanobuddy.plist"), map[string]any{
 			"ForceNoBuddy": true, "SetupDone": true}); err != nil {
 			return err
 		}
@@ -124,7 +124,7 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := ensureOwnJobs(root); err != nil {
 		return err
 	}
-	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), isWatch(root))
+	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), watch)
 }
 
 // Auto-removable optional wallpaper proxy apps (no Home Screen icons) that PosterBoard

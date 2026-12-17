@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -974,7 +975,13 @@ void sync_display_timing() {
   for (auto& n : g_nodes) {
     if (n.cls != "IOMobileFramebufferShim") continue;
     Value* timings = find_mut(n.props, "TimingElements");
-    if (!timings || timings->t != Value::kArray || timings->arr.empty()) continue;
+    const bool has_timings = timings && timings->t == Value::kArray && !timings->arr.empty();
+    // iOS's synthesized framebuffer can have no TimingElements property.
+    if (hz && (has_timings || hostlink::g_fixed_refresh))
+      set_prop(n.props, "IOMFBDisplayRefresh", make_num(hz, 32));
+    if (!has_timings) continue;
+    // set_prop may grow n.props and invalidate the prior pointer.
+    timings = find_mut(n.props, "TimingElements");
     Value& elem = timings->arr[0];
     if (g_panel_width && g_panel_height) {
       if (Value* ha = find_mut(elem, "HorizontalAttributes")) {
@@ -1005,7 +1012,6 @@ void sync_display_timing() {
         set_prop(*va, "SyncRate", make_num(rate16, 32));
         set_prop(*va, "PreciseSyncRate", make_num(rate16, 32));
       }
-      set_prop(n.props, "IOMFBDisplayRefresh", make_num(hz, 32));
     }
     if (identity::mac()) {
       Value layers;
@@ -1604,20 +1610,39 @@ struct SwapEvent {
 };
 // One of a swap's layers: its surface, the rectangle of it shown and where on the panel, in
 // pixels (x, y, width, height; a zero width is the whole surface, or the whole panel).
+// The SwapEnd record has room for four layers and five events of each kind.
+// Keep those entries inline so decoding a frame does not grow a heap buffer.
+template <typename T, size_t Capacity>
+struct SwapList {
+  std::array<T, Capacity> entries{};
+  size_t count = 0;
+  bool empty() const { return count == 0; }
+  // Used for the consumed event list. Clearing also releases any owned entries.
+  void clear() { while (count) entries[--count] = {}; }
+  const T* begin() const { return entries.data(); }
+  const T* end() const { return entries.data() + count; }
+  void push_back(T value) { entries[count++] = std::move(value); }
+};
+
+struct SwapSurfaceRelease {
+  uint32_t id = 0;
+  void operator()(void*) const { iosurface::unhold(id); }
+};
+
 struct SwapLayer {
   uint32_t surface;
   uint32_t src[4], dst[4];
   // A reference to the surface from SwapEnd until the swap is off the glass, as the display
   // takes one: the compositor may let go of a video's frame once it has given it.
-  std::shared_ptr<void> held;
+  std::unique_ptr<void, SwapSurfaceRelease> held;
   bool ycbcr = false;        // the surface is YCbCr the scaler reads: a video's frames
   bool presentable = false;  // valid_picture_layout() held when the layer was pinned
 };
 struct Swap {
   uint32_t id = 0;
   uint32_t surface = 0;
-  std::vector<SwapLayer> layers;  // bottom first
-  std::vector<SwapEvent> waits, signals;
+  SwapList<SwapLayer, 4> layers;  // bottom first
+  SwapList<SwapEvent, 5> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
   bool held = false;       // extra queue reference if no layer holds the eventless swap's surface
@@ -1878,7 +1903,7 @@ void* show_swaps(void*) {
   // can run on a guest worker that will later take unrelated work.
   pthread_setname_np(pthread_self(), "display-swap");
   setpriority(PRIO_PROCESS, 0, -8);
-  std::vector<SwapEvent> shown;  // the signals of the swap on the glass
+  SwapList<SwapEvent, 5> shown;  // the signals of the swap on the glass
   bool settle = false;
   for (;;) {
     Swap swap;
@@ -4087,11 +4112,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               void* base;
               const uint32_t id = layer.surface;
               if (iosurface::hold(id, &lp, &base)) {
-                layer.held = std::shared_ptr<void>(base, [id](void*) { iosurface::unhold(id); });
+                layer.held = {base, SwapSurfaceRelease{id}};
                 layer.ycbcr = lp.plane_count != 0 && scaler::knows(lp);
                 layer.presentable = valid_picture_layout(lp);
               }
-              swap.layers.push_back(layer);
+              swap.layers.push_back(std::move(layer));
             }
           if (inband.size() >= 0x2d0 + delta) {
             for (int slot = 0; slot < 5; ++slot) {

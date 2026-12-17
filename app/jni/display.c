@@ -539,16 +539,22 @@ static int next_is_frame(int fd) {
 // Listener only. Neither the UI nor the release callbacks need to wait for a commit.
 static int superseded(int fd) {
   pthread_mutex_lock(&g_pace);
-  if (!g_pace_end) {
+  const int64_t now = g_pace_end ? mono_ns() : 0;
+  if (now >= g_pace_end) {
+    g_pace_end = 0;
     pthread_mutex_unlock(&g_pace);
     return 0;
   }
-  const int64_t now = mono_ns();
   // At matching rates a frame that arrives during the wait is the next tick,
   // not backlog. Coalesce only frames already queued before the wait.
   const int matched = g_matched;
-  const int queued = matched && next_is_frame(fd);
-  if (g_pending && now < g_pace_end) {
+  if (matched && next_is_frame(fd)) {
+    // Release this obsolete buffer now. The last frame in the burst still waits
+    // on the previous commit, with its original deadline.
+    pthread_mutex_unlock(&g_pace);
+    return 1;
+  }
+  if (g_pending) {
     // Charge time spent drawing the next frame against the wait. A slow page transition
     // must not start a fresh refresh-long timeout after the previous frame's deadline.
     int64_t limit = g_commit_deadline < g_pace_end ? g_commit_deadline : g_pace_end;
@@ -564,7 +570,7 @@ static int superseded(int fd) {
   if (mono_ns() >= g_pace_end) g_pace_end = 0;
   int pacing = g_pace_end != 0;
   pthread_mutex_unlock(&g_pace);
-  return pacing && (matched ? queued : next_is_frame(fd));
+  return pacing && !matched && next_is_frame(fd);
 }
 
 static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
@@ -654,7 +660,9 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
                   uint32_t flags) {
   if (!g_layer) return;
   ASurfaceTransaction* t = ASurfaceTransaction_create();
+  const int showing_frame = buffer && (!g_on_screen || g_hidden);
   if (buffer) {
+    const int resized = width != g_frame_width || height != g_frame_height;
     pthread_mutex_lock(&g_pace);
     const int64_t now = g_pace_end ? mono_ns() : 0;
     uintptr_t ticket = now < g_pace_end ? ++g_ticket : 0;
@@ -668,7 +676,7 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
       *frame = (struct FrameRelease){.generation = g_generation, .seq = seq,
                                      .forward_fence = (flags & kDisplayReleaseFences) != 0};
       set(t, g_layer->control, buffer, fence, frame, on_buffer_release);
-      if (!g_on_screen || g_hidden) {  // the first frame, or the first since the host hid the layer
+      if (showing_frame) {
         struct Shown* shown = calloc(1, sizeof *shown);
         if (shown) {
           shown->generation = g_generation;
@@ -687,20 +695,25 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
       ++g_layer->holds;
       ASurfaceTransaction_setOnComplete(t, shown, on_complete);
     }
-    ASurfaceTransaction_setBufferTransparency(t, g_layer->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
-    ASurfaceTransaction_setBufferDataSpace(t, g_layer->control, ADATASPACE_SRGB);
-    ARect source = {0, 0, (int32_t)width, (int32_t)height};
-    ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
-    if (g_width > 0 && g_height > 0)
+    // The layer retains these properties across buffers. setPanel updates the
+    // destination rectangle and transform when Android's layout changes.
+    if (!g_on_screen) {
+      ASurfaceTransaction_setBufferTransparency(t, g_layer->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+      ASurfaceTransaction_setBufferDataSpace(t, g_layer->control, ADATASPACE_SRGB);
+      ASurfaceTransaction_setZOrder(t, g_layer->control, 1);
+    }
+    if ((showing_frame || resized) && g_width > 0 && g_height > 0) {
+      ARect source = {0, 0, (int32_t)width, (int32_t)height};
+      ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
       ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, g_transform);
+    }
     g_on_screen = 1;
     g_hidden = 0;
     g_on_screen_seq = seq;
-    if (width != g_frame_width || height != g_frame_height) g_size_changed = 1;
+    if (resized) g_size_changed = 1;
     g_frame_width = width, g_frame_height = height;
   }
-  set_shown(t);
-  ASurfaceTransaction_setZOrder(t, g_layer->control, 1);
+  if (!buffer || showing_frame) set_shown(t);
   set_rate(t);
   ASurfaceTransaction_apply(t);
   ASurfaceTransaction_delete(t);
@@ -799,8 +812,10 @@ static void serve(int fd) {
         continue;
       }
       int skip = superseded(fd);
-      int64_t t0 = mono_ns();
+      const int report_work = g_hint_session && g_hint_report_work;
+      const int64_t t0 = report_work ? mono_ns() : 0;
       pthread_mutex_lock(&g_lock);
+      const int64_t want = g_hint_target_ns;
       struct Buffer* b = NULL;
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
@@ -839,7 +854,7 @@ static void serve(int fd) {
       if (g_hint_session && want != g_hint_applied_ns && g_hint_update_target &&
           g_hint_update_target(g_hint_session, want) == 0)
         g_hint_applied_ns = want;
-      if (g_hint_session && g_hint_report_work) {
+      if (report_work) {
         int64_t dt = mono_ns() - t0;
         if (dt > 0) g_hint_report_work(g_hint_session, dt);
       }
@@ -1139,10 +1154,16 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
-  g_left = left, g_top = top, g_width = width, g_height = height;
-  g_transform = transform_for_quarter_turns(quarter_turns);
-  g_shown = on;
+  const int32_t transform = transform_for_quarter_turns(quarter_turns);
   if (!on) pace(0, 0, 0);
+  if (left == g_left && top == g_top && width == g_width && height == g_height &&
+      transform == g_transform && on == g_shown) {
+    pthread_mutex_unlock(&g_lock);
+    return;
+  }
+  g_left = left, g_top = top, g_width = width, g_height = height;
+  g_transform = transform;
+  g_shown = on;
   if (g_layer) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     if (g_on_screen && g_width > 0 && g_height > 0) {

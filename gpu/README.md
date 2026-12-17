@@ -344,6 +344,26 @@ including stops between swipes. The first presentation of a ready buffer counts 
 as does a refresh. A changing period or a lost window invalidates the run. This measures
 presentation cadence. Timing from finger down to lift also needs the input timestamps.
 
+To capture a drag performed by hand, start iDroid and leave it in the foreground, then run
+`python3 gpu/perf/capture.py latency.txt --seconds 8` and swipe during the capture.
+For a repackaged build pass `--package` with its manifest package name. This uses adb's
+SurfaceFlinger latency snapshots and does not send input, clear frame history or restart iOS.
+Use separate output files for the baseline and candidate. Start each run at the same
+point in the same gesture sequence. The report includes the display period, presentation
+rate, gap percentiles and ready-to-present times. Gaps include pauses between gestures.
+
+For a comparison with known interaction times, give each capture its own windows.
+Offsets are in milliseconds from the first presentation in that capture. Use an
+input or rendering trace to place the bounds, and keep any stall inside the gesture.
+Repeat the options for multiple gestures. The report uses the full selected duration
+for the rate, including any time without frames, and does not count the gaps between
+selected windows as long frames. Refresh samples still describe the whole capture.
+
+```sh
+python3 gpu/perf/capture.py candidate.txt --compare baseline.txt \
+    --baseline-window 350 1350 --window 420 1420
+```
+
 Run `python3 gpu/perf/gaps.py build/gpu/latency.txt --min-ms 50` to count gaps at least
 50 ms long and locate the five longest. The offsets start at the first presentation.
 The final timestamp is the next frame's actual presentation in nanoseconds. Its

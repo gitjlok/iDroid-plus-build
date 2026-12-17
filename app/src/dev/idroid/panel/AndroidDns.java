@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.idroid.panel;
+
+import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
+import android.net.Network;
+import android.os.Process;
+import android.util.Log;
+
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
+/** Resolver for ROMs that deny ikernel direct access to dnsproxyd. */
+final class AndroidDns {
+    private static final int MAX_ADDRESSES = 16;
+    private static boolean running;
+
+    static synchronized void start(Context context) {
+        if (running) return;
+        ConnectivityManager manager = context.getApplicationContext().getSystemService(ConnectivityManager.class);
+        if (manager == null) return;
+        try {
+            LocalServerSocket listener = new LocalServerSocket("idroid.dns." + Process.myUid());
+            running = true;
+            new Thread(() -> serve(listener, manager), "guest-dns").start();
+        } catch (IOException e) {
+            Log.w("iDroid", "Cannot open Android DNS bridge", e);
+        }
+    }
+
+    private static void serve(LocalServerSocket listener, ConnectivityManager manager) {
+        ThreadPoolExecutor workers = new ThreadPoolExecutor(0, 8, 30, TimeUnit.SECONDS,
+                new SynchronousQueue<>(), task -> new Thread(task, "guest-dns-query"));
+        try (LocalServerSocket server = listener) {
+            while (true) {
+                LocalSocket client = server.accept();
+                try {
+                    if (client.getPeerCredentials().getUid() == Process.myUid()) {
+                        workers.execute(() -> resolve(client, manager));
+                        continue;
+                    }
+                } catch (IOException | RejectedExecutionException ignored) { }
+                close(client);
+            }
+        } catch (IOException e) {
+            Log.w("iDroid", "Android DNS bridge stopped", e);
+        } finally {
+            workers.shutdown();
+            synchronized (AndroidDns.class) { running = false; }
+        }
+    }
+
+    private static void resolve(LocalSocket client, ConnectivityManager manager) {
+        try (LocalSocket socket = client) {
+            socket.setSoTimeout(1000);
+            DataInputStream request = new DataInputStream(socket.getInputStream());
+            int length = request.readUnsignedByte();
+            if (length == 0 || length > 254) return;
+            byte[] name = new byte[length];
+            request.readFully(name);
+            byte[] reply = new byte[1 + 4 * MAX_ADDRESSES];
+            Network network = manager.getActiveNetwork();
+            if (network != null) {
+                try {
+                    InetAddress[] answers = network.getAllByName(new String(name, StandardCharsets.UTF_8));
+                    for (InetAddress answer : answers) {
+                        if (!(answer instanceof Inet4Address)) continue;
+                        System.arraycopy(answer.getAddress(), 0, reply, 1 + 4 * reply[0], 4);
+                        if (++reply[0] == MAX_ADDRESSES) break;
+                    }
+                } catch (UnknownHostException ignored) { }
+            }
+            OutputStream output = socket.getOutputStream();
+            output.write(reply, 0, 1 + 4 * reply[0]);
+        } catch (IOException | SecurityException ignored) { } // The guest may have timed out.
+    }
+
+    private static void close(LocalSocket socket) {
+        try { socket.close(); } catch (IOException ignored) { }
+    }
+}

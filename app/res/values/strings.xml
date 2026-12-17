@@ -264,6 +264,11 @@
     <string name="settings_serial_restart_detail">The new serial number takes effect on the next boot. Restarting %1$s powers off the running session.</string>
     <string name="settings_serial_restart_now">Restart</string>
     <string name="settings_device_busy">A firmware is being downloaded or installed. Pause it or let it finish first.</string>
+    <string name="settings_guest_setup">Run Setup Assistant again</string>
+    <string name="settings_guest_setup_detail">Reopen the guest setup screens and keep your data</string>
+    <string name="settings_guest_setup_confirm">Restart %1$s into Setup Assistant? Your apps and files will be kept.</string>
+    <string name="settings_guest_setup_restart">Restart into setup</string>
+    <string name="settings_guest_setup_failed">Could not reopen Setup Assistant.</string>
     <string name="settings_delete_system">Delete a system</string>
     <string name="settings_delete_system_detail">Free the storage an installed system takes</string>
     <string name="settings_delete_system_choose">Delete which system?</string>
@@ -291,6 +296,8 @@
     <string name="settings_refresh">Refresh rate</string>
     <string name="settings_refresh_auto">Auto</string>
     <string name="settings_refresh_auto_detail">Auto: draws as fast as this screen refreshes</string>
+    <string name="settings_refresh_fixed">Fixed refresh rate</string>
+    <string name="settings_refresh_fixed_detail">Requests one display mode up to 120 Hz</string>
     <string name="settings_refresh_60">60 Hz</string>
     <string name="settings_refresh_60_detail">60 Hz: steadier motion and less battery use</string>
     <string name="settings_refresh_30">30 Hz (low-end devices)</string>

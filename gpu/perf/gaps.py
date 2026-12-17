@@ -10,16 +10,21 @@ import sys
 from present import presentations
 
 
-def report(pairs, min_ms):
-    waits = sorted(shown - ready for shown, ready in pairs if ready is not None)
-    print(f"ready to present: {len(waits)}/{len(pairs)} frames", end="")
+def report(pairs, min_ms, *, windows=None):
+    segments = [pairs] if windows is None else windows
+    waits = sorted(shown - ready for segment in segments for shown, ready in segment if ready is not None)
+    count = sum(len(segment) for segment in segments)
+    print(f"ready to present: {len(waits)}/{count} frames", end="")
     if waits:
         p95 = waits[math.ceil(0.95 * len(waits)) - 1]
         print(f", median {statistics.median(waits) / 1e6:.2f} ms, p95 {p95 / 1e6:.2f} ms", end="")
     print()
-    gaps = [(end - start, start, end, ready) for (start, _), (end, ready) in zip(pairs, pairs[1:])
+    gaps = [(end - start, start, end, ready) for segment in segments
+            for (start, _), (end, ready) in zip(segment, segment[1:])
             if end - start >= min_ms * 1_000_000]
-    print(f"gaps >= {min_ms} ms: {len(gaps)}/{len(pairs) - 1} (including idle time)")
+    intervals = sum(max(0, len(segment) - 1) for segment in segments)
+    scope = "within selected windows" if windows is not None else "including idle time"
+    print(f"gaps >= {min_ms} ms: {len(gaps)}/{intervals} ({scope})")
     origin = pairs[0][0]
     for gap, start, end, ready in sorted(gaps, key=lambda row: -row[0])[:5]:
         wait = "unknown" if ready is None else f"{(end - ready) / 1e6:.2f} ms"

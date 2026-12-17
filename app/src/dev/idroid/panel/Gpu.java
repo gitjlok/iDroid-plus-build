@@ -162,6 +162,7 @@ final class Gpu {
      */
     static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter,
             boolean enableCamera, Runnable beforeOptions) {
+        RefreshMode refresh = RefreshMode.current(c);
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -212,7 +213,7 @@ final class Gpu {
                 if (a.probe != Probe.SERVICES) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
                 cmd.add(SOCKET);
                 long from = log.length();
-                Process p = launch(cmd, dir, log, a.small);
+                Process p = launch(cmd, dir, log, a);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
@@ -233,7 +234,7 @@ final class Gpu {
                     }
                     if (a.probe == Probe.SERVICES)
                         return serviceOptions(home, true, device == Device.PHONE && enableCamera);
-                    List<String> o = options(c, home, a.small, enableCamera);
+                    List<String> o = options(c, home, a.small, enableCamera, refresh, a.probe == Probe.APPS);
                     if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
@@ -307,7 +308,7 @@ final class Gpu {
                 List<String> cmd = a.command(c, host);
                 Collections.addAll(cmd, "-v", SOCKET + "-probe");
                 long from = log.length();
-                Process p = launch(cmd, dir, log, a.small);
+                Process p = launch(cmd, dir, log, a);
                 boolean up = listens(p, log, from, SOCKET + "-probe");
                 if (!up && p.isAlive()) timedOut = true;
                 boolean ended = end(p);
@@ -542,7 +543,7 @@ final class Gpu {
     }
 
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
-    private static Process launch(List<String> cmd, File dir, File log, boolean small) throws IOException {
+    private static Process launch(List<String> cmd, File dir, File log, Attempt attempt) throws IOException {
         File mesaCache = new File(dir, ".cache/mesa");
         mesaCache.mkdirs();
         ProcessBuilder b = new ProcessBuilder(cmd)
@@ -553,7 +554,9 @@ final class Gpu {
         b.environment().put("XDG_CACHE_HOME", new File(dir, ".cache").getPath());
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());
         b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "512M");
-        if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
+        // Android builds of Mesa disable the shader disk cache by default.
+        if (attempt.driver == Driver.TURNIP) b.environment().put("MESA_SHADER_CACHE_DISABLE", "false");
+        if (attempt.small) b.environment().put("M2V_SMALL_FLOOR", "1");
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         return b.start();
     }
@@ -618,7 +621,8 @@ final class Gpu {
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
-    private static List<String> options(Context c, File home, boolean small, boolean enableCamera) {
+    private static List<String> options(Context c, File home, boolean small, boolean enableCamera,
+                                        RefreshMode refresh, boolean cpuScanout) {
         List<String> o = serviceOptions(home, false, enableCamera);
         if (Device.current(c) != Device.MAC) {
             Collections.addAll(o, "--system-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
@@ -642,20 +646,21 @@ final class Gpu {
         // Settings' refresh rate lowers that rate, for this boot, the same way: the guest then
         // paces its frames at the limit and PanelView asks the panel for its reported rate.
         // Keep 60 Hz on small-floor GPUs (e.g. 2-core Mali-G57) so high-refresh panels do not saturate them.
-        float allowed = allowedRate(c, small);
-        int limit = RefreshMode.current(c).hz;
+        int ceiling = refresh == RefreshMode.FIXED ? (cpuScanout ? 60 : 120) : 0;
+        float allowed = allowedRate(c, small, ceiling);
+        int limit = refresh.hz;
         if (limit > 0 && allowed > limit) allowed = limit;
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
     }
 
     /**
-     * The refresh rate Settings gives iOS from the next boot: as fast as the screen allows, or
-     * lowered to 60 or 30 Hz (steadier motion and less battery; the least work for a slow
-     * processor). The one source of the guest's --refresh, with allowedRate.
+     * The refresh rate and window policy selected for the next boot. Fixed mode picks a
+     * supported rate up to 120 Hz, or up to 60 Hz with CPU scanout.
      */
     enum RefreshMode {
         AUTO(R.string.settings_refresh_auto, R.string.settings_refresh_auto_detail, 0),
+        FIXED(R.string.settings_refresh_fixed, R.string.settings_refresh_fixed_detail, 0),
         HZ60(R.string.settings_refresh_60, R.string.settings_refresh_60_detail, 60),
         HZ30(R.string.settings_refresh_30, R.string.settings_refresh_30_detail, 30);
 
@@ -676,9 +681,13 @@ final class Gpu {
         static RefreshMode current(Context c) {
             android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
             String saved = prefs.getString(PREF, null);
-            if (saved == null) return prefs.getBoolean(LEGACY_CAP_60, false) ? HZ60 : AUTO;
-            try { return valueOf(saved); }
-            catch (IllegalArgumentException e) { return AUTO; }
+            RefreshMode fallback = Device.current(c).ios() ? FIXED : AUTO;
+            if (saved == null) return prefs.getBoolean(LEGACY_CAP_60, false) ? HZ60 : fallback;
+            try {
+                RefreshMode mode = valueOf(saved);
+                return mode == FIXED && !Device.current(c).ios() ? AUTO : mode;
+            }
+            catch (IllegalArgumentException e) { return fallback; }
         }
 
         void save(Context c) {
@@ -690,8 +699,9 @@ final class Gpu {
      * ikernel's --refresh for a boot that draws on the CPU, where options() is not used: the
      * limit where it is under what the screen allows, otherwise 0, nothing to pass.
      */
-    static int limitedRate(Context c) {
-        int limit = RefreshMode.current(c).hz;
+    static int limitedRate(Context c, RefreshMode refresh) {
+        if (refresh == RefreshMode.FIXED) return Math.round(allowedRate(c, false, 60));
+        int limit = refresh.hz;
         return limit > 0 && allowedRate(c, false) > limit ? limit : 0;
     }
 
@@ -700,9 +710,14 @@ final class Gpu {
      * connected presentation display, uses that external display's active mode rate
      * (capped at 60 Hz under battery saver); otherwise uses DEFAULT_DISPLAY's highest
      * mode at its current resolution at or under the peak the system allows (`saver`:
-     * capped at 60 Hz). 0 with no display.
+     * capped at 60 Hz). On vivo and iQOO Snapdragon 8 Elite devices, prefer an available
+     * high-refresh mode within iOS's usual refresh range. 0 with no display.
      */
     static float allowedRate(Context c, boolean saver) {
+        return allowedRate(c, saver, 0);
+    }
+
+    private static float allowedRate(Context c, boolean saver, int ceiling) {
         Display d = Device.current(c) == Device.MAC ? MacExternalDisplay.pickDisplay(c) : null;
         boolean external = d != null;
         if (d == null) {
@@ -715,15 +730,22 @@ final class Gpu {
         float active = now.getRefreshRate();
         if (external) return saver ? Math.min(active, 60f) : active;
         float peak = Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0);
+        if (ceiling > 0) peak = peak == 0 ? ceiling : Math.min(peak, ceiling);
         if (saver) peak = Math.min(peak == 0 ? 60 : peak, 60);
         float allowed = 0;
+        float preferred = 0;
         // No known cap (no setting): keep the fastest mode at this resolution, as
         // before. With a cap but no mode fitting under it, clamp to the cap.
-        for (Display.Mode m : d.getSupportedModes())
-            if (m.getPhysicalWidth() == now.getPhysicalWidth()
-                    && m.getPhysicalHeight() == now.getPhysicalHeight()
-                    && (peak == 0 || m.getRefreshRate() <= peak + 1))
-                allowed = Math.max(allowed, m.getRefreshRate());
+        for (Display.Mode m : d.getSupportedModes()) {
+            if (m.getPhysicalWidth() != now.getPhysicalWidth()
+                    || m.getPhysicalHeight() != now.getPhysicalHeight()) continue;
+            float hz = m.getRefreshRate();
+            if (peak != 0 && hz > peak + 1) continue;
+            allowed = Math.max(allowed, hz);
+            int rounded = Math.round(hz);
+            if (rounded >= 80 && rounded <= 120) preferred = Math.max(preferred, hz);
+        }
+        if (preferred > 0 && Math.round(allowed) > 120 && Device.isVivoSnapdragon8Elite()) return preferred;
         if (allowed == 0) allowed = peak == 0 ? active : Math.min(active, peak);
         return allowed;
     }

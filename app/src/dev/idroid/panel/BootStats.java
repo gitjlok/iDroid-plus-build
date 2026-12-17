@@ -6,6 +6,7 @@ package dev.idroid.panel;
 final class BootStats {
     final long start;
     long launched = -1, connected = -1, ready = -1, first = -1, last = -1;
+    private long guestFilesReady = -1, gpuProbeFinished = -1;
     long sampled = -1, fps = -1;
     int displayHz;
     boolean failed, gpu, serviceGpu;
@@ -50,7 +51,8 @@ final class BootStats {
     static int optionWidth(String arg) {
         return "--no-qos-nice".equals(arg) || "--sileo".equals(arg)
                 || "--tweaks".equals(arg) || "--avc-decoder".equals(arg)
-                || "--hevc-decoder".equals(arg) || "--pacga-trap".equals(arg) ? 1 : 2;
+                || "--hevc-decoder".equals(arg) || "--pacga-trap".equals(arg)
+                || "--fixed-refresh".equals(arg) ? 1 : 2;
     }
 
     /** Keep developer arguments intact while excluding iPhone-only flags on other guests. */
@@ -86,6 +88,25 @@ final class BootStats {
 
     synchronized boolean ended() {
         return failed || (child != null && !child.isAlive());
+    }
+
+    synchronized void guestFilesReady(long now) {
+        guestFilesReady = now;
+    }
+
+    synchronized void gpuProbeFinished(long now) {
+        gpuProbeFinished = now;
+    }
+
+    /** Elapsed milestones for this boot. A dash indicates a milestone still pending. */
+    synchronized String timings() {
+        return "guest_files_ms=" + elapsed(guestFilesReady) + " gpu_probe_ms=" + elapsed(gpuProbeFinished)
+                + " kernel_started_ms=" + elapsed(launched) + " panel_connected_ms=" + elapsed(connected)
+                + " first_frame_sample_ms=" + elapsed(first) + " home_ready_ms=" + elapsed(ready);
+    }
+
+    private String elapsed(long time) {
+        return time < start ? "-" : Long.toString(time - start);
     }
     private long frames, since;
 
