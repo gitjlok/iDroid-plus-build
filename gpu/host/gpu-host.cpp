@@ -999,15 +999,21 @@ class Host {
       uint32_t type = 0;
       bool inline_bytes = false;
       uint32_t length = 0;
+      uint32_t offset = 0;  // 在 reply_arena 中的偏移
       std::array<uint8_t, sizeof(RgfxComplete)> small;
-      std::vector<uint8_t> bytes;
-      const uint8_t* data() const { return inline_bytes ? small.data() : bytes.data(); }
+      const uint8_t* data(const std::vector<uint8_t>& arena) const {
+        return inline_bytes ? small.data() : arena.data() + offset;
+      }
       uint32_t size() const { return length; }
     };
     // 复用容量，避免每次控制环中断都分配回复数组与日志数组。
     std::vector<PendingReply> pending_replies;
     pending_replies.reserve(64);
+    std::vector<uint8_t> reply_arena;
+    reply_arena.reserve(4096);
     std::vector<std::string> deferred_logs;
+    std::vector<uint8_t> bytes;
+    bytes.reserve(256);
     for (;;) {
       {
         std::unique_lock<std::mutex> hold(irq_lock_);
@@ -1015,6 +1021,7 @@ class Host {
         serviced = raised_;
       }
       pending_replies.clear();
+      reply_arena.clear();
       bool copied = false;
       auto flush_control = [&]() {
         if (copied) {
@@ -1030,11 +1037,12 @@ class Host {
               if (it != waiters_.end()) {
                 if (it->second.seed && msg.type == RGFX_EVT_PIPELINE_REFLECTION) {
                   if (shared_pipelines_)
-                    shared_pipelines_->seed(msg.data(), msg.size(), it->second.seed_order++);
+                    shared_pipelines_->seed(msg.data(reply_arena), msg.size(), it->second.seed_order++);
                   continue;
                 }
                 if (it->second.type == msg.type) {
-                  it->second.reply.assign(msg.data(), msg.data() + msg.size());
+                  const uint8_t* d = msg.data(reply_arena);
+                  it->second.reply.assign(d, d + msg.size());
                   it->second.done = true;
                   it->second.changed.notify_one();
                 }
@@ -1042,14 +1050,15 @@ class Host {
               }
               if (msg.size() < sizeof(RgfxMsgHeader)) continue;
               RgfxMsgHeader mh = {};
-              memcpy(&mh, msg.data(), sizeof mh);
+              const uint8_t* d = msg.data(reply_arena);
+              memcpy(&mh, d, sizeof mh);
               bool refused = false;
               uint8_t refused_key[DeferredAnswers::kKeyBytes] = {};
-              if (deferred_answers_.answer(mh, msg.data() + sizeof(RgfxMsgHeader),
+              if (deferred_answers_.answer(mh, d + sizeof(RgfxMsgHeader),
                                            msg.size() - static_cast<uint32_t>(sizeof(RgfxMsgHeader)),
                                            &refused, refused_key)) {
                 if (shared_pipelines_)
-                  shared_pipelines_->answered(msg.data(), msg.size(), refused ? refused_key : nullptr);
+                  shared_pipelines_->answered(d, msg.size(), refused ? refused_key : nullptr);
                 deferred_answered = true;
               }
             }
@@ -1057,8 +1066,8 @@ class Host {
           }
           if (deferred_answered) deferred_changed_.notify_all();
         }
+        reply_arena.clear();
       };
-      std::vector<uint8_t> bytes;
       for (;;) {
         uint64_t produced = load64(ring0_complete() + kProducer);
         while (consumed_ != produced) {
@@ -1113,8 +1122,9 @@ class Host {
             msg.length = static_cast<uint32_t>(sizeof complete);
             memcpy(msg.small.data(), &complete, sizeof complete);
           } else {
-            msg.bytes = std::move(bytes);
-            msg.length = static_cast<uint32_t>(msg.bytes.size());
+            msg.offset = static_cast<uint32_t>(reply_arena.size());
+            reply_arena.insert(reply_arena.end(), bytes.begin(), bytes.end());
+            msg.length = static_cast<uint32_t>(bytes.size());
           }
           if (pending_replies.size() >= 64) flush_control();
         }

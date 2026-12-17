@@ -217,6 +217,9 @@ struct Ipc {
   uint32_t host_special[64];  // host special ports set by launchd (port ids, a send right each)
   uint64_t io_object[kMaxIoObjects];  // the port of each registry entry, by its node: a port_key (0: none yet)
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
+  // 位图：已分配端口为 1，溢出或定时器重建时只遍历活跃端口，避免在全局锁下扫描整个
+  // 数兆字节的端口表造成突发卡顿。所有修改都在 g->lock 内完成。
+  uint32_t port_used_bits[kMaxPorts / 32];
   Port ports[kMaxPorts];
   Task tasks[kMaxTasks];
 };
@@ -372,11 +375,21 @@ bool check_recv_port_limit(int t) {
   return false;
 }
 
+void mark_port_used(uint32_t id, bool used) {
+  uint32_t& word = g->port_used_bits[id >> 5];
+  const uint32_t mask = 1u << (id & 31);
+  if (used)
+    word |= mask;
+  else
+    word &= ~mask;
+}
+
 void free_port(uint32_t id) {
   Port& p = g->ports[id];
   if (!p.used) return;
   set_recv_task(p, -1);
   p.used = false;
+  mark_port_used(id, false);
   g->port_free_q[g->port_free_tail] = id;
   g->port_free_tail = (g->port_free_tail + 1) & (kMaxPorts - 1);
 }
@@ -448,6 +461,7 @@ uint32_t alloc_port(Kind kind) {
     if (++p.gen == 0) p.gen = 1;
     p.seq.fetch_add(1, std::memory_order_release);
     p.used = true;
+    mark_port_used(id, true);
     p.alive = true;
     p.kind = kind;
     p.recv_task = -1;
@@ -1731,13 +1745,24 @@ void* timer_main(void*) {
       uint64_t now = commpage::absolute_time();
       const bool rebuild = g_ntimers == kRebuildTimers;
       if (rebuild) g_timers_by_id = true;
-      const uint32_t count = rebuild ? g->port_hi - 1 : g_ntimers;
       uint32_t kept = 0;
-      for (uint32_t k = 0; k < count; ++k) {
-        const uint32_t id = rebuild ? k + 1 : g_timers[k];
-        if (!timer_look(id, now, &next)) continue;
+      auto look = [&](uint32_t id) {
+        if (!timer_look(id, now, &next)) return;
         if (kept < kTimerList) g_timers[kept] = id;
         ++kept;
+      };
+      if (rebuild) {
+        const uint32_t words = (g->port_hi + 31) / 32;
+        for (uint32_t w = 0; w < words; ++w) {
+          uint32_t bits = g->port_used_bits[w];
+          while (bits) {
+            const uint32_t id = (w << 5) + static_cast<uint32_t>(__builtin_ctz(bits));
+            bits &= bits - 1;
+            if (id) look(id);
+          }
+        }
+      } else {
+        for (uint32_t k = 0; k < g_ntimers; ++k) look(g_timers[k]);
       }
       g_ntimers = kept > kTimerList ? kRebuildTimers : kept;
       g_timer_next_deadline = next;
@@ -1792,10 +1817,17 @@ void* watch_main(void*) {
       t.fileports_pending = false;
       if (t.ring_overflow) {
         t.ring_overflow = false;
-        for (uint32_t id = 1; id < g->port_hi; ++id) {
-          const Port& p = g->ports[id];
-          if (p.used && p.hook_task == g_task && (p.kind == Kind::kSet || (p.head && p.recv_task == g_task)))
-            overflow.push_back(p.hook_cookie);
+        const uint32_t words = (g->port_hi + 31) / 32;
+        for (uint32_t w = 0; w < words; ++w) {
+          uint32_t bits = g->port_used_bits[w];
+          while (bits) {
+            const uint32_t id = (w << 5) + static_cast<uint32_t>(__builtin_ctz(bits));
+            bits &= bits - 1;
+            if (!id) continue;
+            const Port& p = g->ports[id];
+            if (p.used && p.hook_task == g_task && (p.kind == Kind::kSet || (p.head && p.recv_task == g_task)))
+              overflow.push_back(p.hook_cookie);
+          }
         }
       }
       while (nbatch < 32 && t.ring_head != t.ring_tail) {

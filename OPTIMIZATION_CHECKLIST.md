@@ -45,6 +45,7 @@
 - [x] 继续降低运行期抖动：GPU 宿主 CPU 放置/帧提示扫描改用无 stdio 缓冲的 `open/read` 栈缓冲、线性查找与复用亲和性检查数组，`DisplayOut` 已发送缓冲改用预分配向量；Wi-Fi 扫描打包复用缓冲并用无分配 UTF-8/MAC 解析；`IOSurface` KV、`memobj` 切片与 `net_ctl` 写入复用线程本地缓冲与槽位
 - [x] 进一步减少绘制与链路高频分配：`WatchCase` 缓存表壳/背板/表冠/侧键着色器并复用投影角点数组；`DisplayLink` 缓存面板几何与透明度以跳过重复 JNI 调用；`HostSocket` 缓存输出流；内核缩放器复用 YUV 采样权重缓冲，`PROC_PIDLISTFDS` 复用描述符列表
 - [x] 继续减少视频、电量与网络创建路径分配：`AvcProtocol` 待配对时间戳改用定长 `long` 数组消除每帧装箱；`BatteryLink` 复用草稿数组并跳过未变化广播；内核环回 socket 别名列表改用栈数组优先
+- [x] 降低高负载下的突发卡顿：内核 IPC 端口表新增活跃端口位图，通知环溢出与定时器重建不再在全局锁下扫描完整端口表；`hostlink` 条件变量改用单调时钟等待；GPU 宿主服务线程用复用字节区统一存放控制环非内联回复，`FrameHint` 预留帧耗时数组容量
 
 ## 进行中
 
@@ -89,3 +90,4 @@
 - 2026-12-18：继续降低运行期抖动：GPU 宿主 CPU 放置/帧提示扫描改用 `open/read` 栈缓冲、线性查找与复用亲和性检查数组，`DisplayOut` 已发送缓冲改用预分配向量，完成环回复复用字节向量；Wi-Fi 扫描/报告打包复用缓冲并改用无分配 UTF-8/MAC 解析与直接小端读取命令；`IOSurface` KV 读写与槽位、`memobj` VMA 切片、`net_ctl` `writev` 扁平缓冲改用线程本地复用。验证：Java 全量编译通过（261 个类），全部 Java 主机测试通过，UTF-8/MAC 辅助函数对照校验通过，Python 主机测试 43 项通过，翻译测试 7 项通过，`build/kernel-check` 与 `build/android` 均构建通过，`gpu-host.cpp` NDK `-Werror` 语法检查通过，`gpuperftest` 与 `framehinttest` 主机测试通过。
 - 2026-12-18：优化表壳每帧着色器与角点分配（`WatchCase` 布局时缓存着色器并复用角点数组）、`DisplayLink` 面板几何与透明度缓存跳过重复 JNI、`HostSocket` 输出流复用、内核缩放器 YUV 权重缓冲与 `PROC_PIDLISTFDS` 描述符列表线程本地复用。验证：Java 全量编译通过（263 个类），全部 Java 主机测试通过，Python 主机测试 43 项通过，翻译测试 7 项通过，`display.c` NDK 编译通过，`build/kernel-check` 与 `build/android` 两套 ikernel 构建通过，`scripts/test-host.sh build` 全部主机测试二进制构建通过。
 - 2026-12-18：`AvcProtocol` 待配对时间戳改为定长 `long` 数组消除每个视频帧的 `Long` 装箱与哈希节点分配；`BatteryLink` 电量广播复用草稿数组并跳过未变化记录；内核 `lo_convert` 环回 socket 别名优先使用栈数组。验证：Java 全量编译通过，全部 Java 主机测试（含 `AvcProtocolTest`）与 `HostPrivilegeTest` 通过，Python 主机测试 43 项通过，翻译测试 7 项通过，`display.c` NDK 编译通过，`build/kernel-check` 与 `build/android` 两套 ikernel 构建通过，`scripts/test-host.sh build` 全部主机测试二进制构建通过。
+- 2026-12-18：针对 iOS/iPadOS 突然卡顿继续深度优化：内核 IPC 端口表新增活跃端口位图，`watch_main` 通知环溢出与 `timer_main` 定时器重建改为只遍历已分配端口，不再在全局 IPC 锁下扫描完整 65536 项端口表；`hostlink` 条件变量改用 `CLOCK_MONOTONIC` 等待避免校时导致节流异常；GPU 宿主服务线程将非内联回复改为复用字节区偏移存储，`FrameHint` 帧耗时数组预留容量。验证：Java 全量编译通过，全部 Java 主机测试与 `HostPrivilegeTest` 通过，Python 主机测试 43 项通过，GPU 帧率测试 18 项通过（1 项设备测试跳过），翻译测试 7 项通过，翻译资源检查通过，`display.c` NDK 编译通过，`build/kernel-check` 与 `build/android` 两套 ikernel 构建通过，`scripts/test-host.sh build` 通过，`gpu-host.cpp` 经 NDK `-Werror` 语法检查通过。

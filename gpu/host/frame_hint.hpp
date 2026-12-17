@@ -140,13 +140,17 @@ class FrameHint {
   };
 
   // `say` writes a line of the host's log.
-  explicit FrameHint(void (*say)(const char* fmt, ...)) : say_(say) { defaults(); }
+  explicit FrameHint(void (*say)(const char* fmt, ...)) : say_(say) {
+    defaults();
+    times_.reserve(kTimes);
+  }
 
   // A test's: the service and the process as `seams` gives them, with `manager` its own.
   FrameHint(void (*say)(const char* fmt, ...), const Seams& seams, void* manager)
       : say_(say), seams_(seams), manager_(manager) {
     defaults();
     loaded_ = true;
+    times_.reserve(kTimes);
   }
 
   // The placement scan has already read every comm. Pass its result to the

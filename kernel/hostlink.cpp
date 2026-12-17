@@ -86,6 +86,15 @@ constexpr uint32_t kStylusMagic = 0x4e504449;        // 'IDPN'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
+// 条件变量使用单调时钟，避免系统时间被校准时定时等待提前醒来或长时间不醒。
+__attribute__((constructor)) static void init_hostlink_cond() {
+  pthread_condattr_t attr;
+  if (pthread_condattr_init(&attr) == 0) {
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_cond, &attr);
+    pthread_condattr_destroy(&attr);
+  }
+}
 uint32_t g_changes = 0;  // changed() calls (under g_lock)
 uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (under g_lock)
 std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
@@ -363,7 +372,7 @@ void* serve_client(void* arg) {
       const uint64_t gap = 1000 / kMaxFps;
       if (now - scanned_at < gap) {
         struct timespec until;
-        clock_gettime(CLOCK_REALTIME, &until);
+        clock_gettime(CLOCK_MONOTONIC, &until);
         const uint64_t rem_ns = (gap - (now - scanned_at)) * 1000000ULL;
         until.tv_sec += static_cast<time_t>((until.tv_nsec + rem_ns) / 1000000000ULL);
         until.tv_nsec = static_cast<long>((until.tv_nsec + rem_ns) % 1000000000ULL);
