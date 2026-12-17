@@ -1498,6 +1498,18 @@ class Reader {
     p_ += n * 8ull;
     return v;
   }
+  // Fills a reusable scalar buffer instead of allocating one per call.
+  void scalars(std::vector<uint64_t>& v) {
+    uint32_t n = u32();
+    v.resize(n);
+    if (n) memcpy(v.data(), p_, n * 8ull);
+    p_ += n * 8ull;
+  }
+  void inband(std::string& s) {
+    uint32_t n = u32();
+    s.assign(reinterpret_cast<const char*>(p_), n);
+    p_ += (n + 3) & ~3u;
+  }
 
   bool interest(std::string& type, uint64_t (&refs)[8], bool wide) {
     if (end_ - p_ < 8) return false;
@@ -1617,6 +1629,9 @@ struct SwapList {
   std::array<T, Capacity> entries{};
   size_t count = 0;
   bool empty() const { return count == 0; }
+  size_t size() const { return count; }
+  T& front() { return entries[0]; }
+  const T& front() const { return entries[0]; }
   // Used for the consumed event list. Clearing also releases any owned entries.
   void clear() { while (count) entries[--count] = {}; }
   const T* begin() const { return entries.data(); }
@@ -3793,9 +3808,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         for (uint32_t k = 0; k < nref && k < 8; ++k) rd.u64();
       }
       uint32_t selector = rd.u32();
-      std::vector<uint64_t> scalars = rd.scalars();
-      std::string inband = rd.inband();
+      // Swaps and GPU calls take this path every frame: reuse the scalar/in-band
+      // buffers on the calling host thread instead of allocating each call.
+      static thread_local std::vector<uint64_t> t_scalars;
+      static thread_local std::vector<uint64_t> t_oscal;
+      static thread_local std::string t_inband;
+      static thread_local std::vector<uint8_t> t_obytes;
+      rd.scalars(t_scalars);
+      std::vector<uint64_t>& scalars = t_scalars;
+      rd.inband(t_inband);
       uint64_t ool_in = rd.u64(), ool_in_size = rd.u64();
+      // Keep large OOL inputs out of the reusable string so its capacity stays small.
+      std::string big_inband;
+      if (ool_in_size > 4096) big_inband.swap(t_inband);
+      std::string& inband = ool_in_size > 4096 ? big_inband : t_inband;
       uint32_t inband_out = rd.u32(), scalar_out = rd.u32();
       // A struct output of more than 4096 bytes is written at ool_output, in the caller.
       uint64_t ool_addr = rd.u64();
@@ -3813,7 +3839,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       };
       if (event_port) {
         if (scalar_out > 16) scalar_out = 16;
-        std::vector<uint64_t> oscal(scalar_out);
+        t_oscal.resize(scalar_out);
+        std::vector<uint64_t>& oscal = t_oscal;
         int32_t r = gpu::event_method(rq.kobj_data & ~gpu::kEventPortTag, selector, scalars, oscal);
         if (r) {
           ILOG(kMissing, "GPU event port %llu method %u -> %#x",
@@ -3863,8 +3890,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (inband_out > 4096) inband_out = 4096;
       if (scalar_out > 16) scalar_out = 16;
-      std::vector<uint8_t> obytes(inband_out);
-      std::vector<uint64_t> oscal(scalar_out);
+      t_obytes.resize(inband_out);
+      std::vector<uint8_t>& obytes = t_obytes;
+      t_oscal.resize(scalar_out);
+      std::vector<uint64_t>& oscal = t_oscal;
       if (!g_nodes[cn.node].socket.empty()) {
         // A package's service: its daemon answers (iokit_package.h).
         if (async) { out.ret = kIOReturnUnsupported; return true; }
@@ -3924,25 +3953,23 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
         }
       } else if (conforms(g_nodes[cn.node], gpu::kServiceClass)) {
-        std::vector<uint8_t> so;
         int32_t r = gpu::method(cn.type, selector, scalars, inband, ool_addr && ool_out ? ool_out : inband_out,
-                                oscal, so);
+                                oscal, obytes);
         if (r) {
           ILOG(kMissing, "GPU client %#x method %u -> %#x", cn.type, selector, r);
           out.ret = r;
           return true;
         }
         if (ool_addr && ool_out) {
-          if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size())) {
+          if (obytes.size() > ool_out || !vm::range_in_guest(ool_addr, obytes.size())) {
             out.ret = kIOReturnBadArgument;
             return true;
           }
-          memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
-          ool_written = so.size();
+          memcpy(reinterpret_cast<void*>(ool_addr), obytes.data(), obytes.size());
+          ool_written = obytes.size();
           inband_out = 0;
         } else {
-          obytes = so;
-          inband_out = static_cast<uint32_t>(so.size());
+          inband_out = static_cast<uint32_t>(obytes.size());
         }
       } else if (cls == "AppleM2ScalerCSCDriver" && !async) {
         // CPU scaler::transfer does not wait on or signal IOSurfaceSharedEvent ports carried in

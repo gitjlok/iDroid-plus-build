@@ -70,6 +70,13 @@ static struct Layer* g_layer;
 static int g_left, g_top, g_width, g_height;  // the panel's rectangle on the surface
 static int32_t g_transform = ANATIVEWINDOW_TRANSFORM_IDENTITY;
 static int g_shown = 1;                       // the panel is on
+// Properties persist on a SurfaceControl between transactions; cache them so the
+// per-frame transaction only carries what actually changed.
+static int g_layer_visible = -1;              // last applied visibility: -1 unknown, 0 hide, 1 show
+static float g_layer_alpha = -1.0f;           // last applied buffer alpha on g_layer->control
+static int g_cursor_layer_visible = -1;       // last applied visibility: -1 unknown, 0 hide, 1 show
+static ARect g_cursor_src, g_cursor_dst;      // last applied cursor geometry
+static float g_cursor_alpha = -1.0f;          // last applied buffer alpha on g_cursor_control
 static int g_has_surface;                     // Android currently gave us a Surface (even if layer setup failed)
 static float g_alpha = 0;                     // how much the layer shows (Java's boot animation is under it)
 static int64_t g_frames;                      // frames the host has sent, all told
@@ -631,6 +638,13 @@ static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
 
+static void hide_cursor(ASurfaceTransaction* t) {
+  if (g_cursor_layer_visible != 0) {
+    ASurfaceTransaction_setVisibility(t, g_cursor_control, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+    g_cursor_layer_visible = 0;
+  }
+}
+
 // Positions and shows or hides the hardware cursor layer (g_lock held).
 static void set_cursor_state(ASurfaceTransaction* t) {
   if (!g_cursor_control) return;
@@ -640,7 +654,7 @@ static void set_cursor_state(ASurfaceTransaction* t) {
                        g_cursor_w > 0 && g_cursor_h > 0 &&
                        g_cursor_img_w > 0 && g_cursor_img_h > 0;
   if (!can_show) {
-    ASurfaceTransaction_setVisibility(t, g_cursor_control, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+    hide_cursor(t);
     return;
   }
   const double sx = (double)g_width / g_cursor_panel_w;
@@ -660,7 +674,7 @@ static void set_cursor_state(ASurfaceTransaction* t) {
   const double dw = dr - dl;
   const double dh = db - dt;
   if (cr <= cl || cb <= ct || dw <= 0.0 || dh <= 0.0) {
-    ASurfaceTransaction_setVisibility(t, g_cursor_control, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+    hide_cursor(t);
     return;
   }
   const int32_t iw = (int32_t)g_cursor_img_w;
@@ -674,15 +688,27 @@ static void set_cursor_state(ASurfaceTransaction* t) {
   const int32_t dst_r = (int32_t)(cr + 0.5);
   const int32_t dst_b = (int32_t)(cb + 0.5);
   if (sr <= sl || sb <= st || dst_r <= dst_l || dst_b <= dst_t) {
-    ASurfaceTransaction_setVisibility(t, g_cursor_control, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+    hide_cursor(t);
     return;
   }
   ARect source = {sl, st, sr, sb};
   ARect dest = {dst_l, dst_t, dst_r, dst_b};
-  ASurfaceTransaction_setGeometry(t, g_cursor_control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
-  ASurfaceTransaction_setZOrder(t, g_cursor_control, 2);
-  ASurfaceTransaction_setVisibility(t, g_cursor_control, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
-  ASurfaceTransaction_setBufferAlpha(t, g_cursor_control, g_alpha);
+  if (g_cursor_layer_visible != 1 ||
+      memcmp(&source, &g_cursor_src, sizeof source) != 0 ||
+      memcmp(&dest, &g_cursor_dst, sizeof dest) != 0) {
+    ASurfaceTransaction_setGeometry(t, g_cursor_control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+    g_cursor_src = source;
+    g_cursor_dst = dest;
+  }
+  if (g_cursor_layer_visible != 1) {
+    ASurfaceTransaction_setZOrder(t, g_cursor_control, 2);
+    ASurfaceTransaction_setVisibility(t, g_cursor_control, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+    g_cursor_layer_visible = 1;
+  }
+  if (g_cursor_alpha != g_alpha) {
+    ASurfaceTransaction_setBufferAlpha(t, g_cursor_control, g_alpha);
+    g_cursor_alpha = g_alpha;
+  }
 }
 
 // Called on a new layer or a new image (g_lock held). Until there is a cursor
@@ -691,6 +717,9 @@ static void attach_cursor_image(void) {
   if (!g_layer || !g_parent || !g_cursor_buffer) return;
   if (!g_cursor_control) g_cursor_control = ASurfaceControl_create(g_parent, "iDroid cursor");
   if (!g_cursor_control) return;
+  // Apply every cursor property on this transaction for the new control/image.
+  g_cursor_layer_visible = -1;
+  g_cursor_alpha = -1.0f;
   ASurfaceTransaction* t = ASurfaceTransaction_create();
   ASurfaceTransaction_setBuffer(t, g_cursor_control, g_cursor_buffer, -1);
   ASurfaceTransaction_setBufferTransparency(t, g_cursor_control,
@@ -703,9 +732,15 @@ static void attach_cursor_image(void) {
 // Shows or hides the layer, and how much (g_lock held, g_layer there).
 static void set_shown(ASurfaceTransaction* t) {
   int visible = g_shown && g_on_screen && !g_hidden && g_alpha > 0;
-  ASurfaceTransaction_setVisibility(t, g_layer->control,
-                                    visible ? ASURFACE_TRANSACTION_VISIBILITY_SHOW : ASURFACE_TRANSACTION_VISIBILITY_HIDE);
-  if (visible) ASurfaceTransaction_setBufferAlpha(t, g_layer->control, g_alpha);
+  if (g_layer_visible != visible) {
+    ASurfaceTransaction_setVisibility(t, g_layer->control,
+                                      visible ? ASURFACE_TRANSACTION_VISIBILITY_SHOW : ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+    g_layer_visible = visible;
+  }
+  if (visible && g_layer_alpha != g_alpha) {
+    ASurfaceTransaction_setBufferAlpha(t, g_layer->control, g_alpha);
+    g_layer_alpha = g_alpha;
+  }
   set_cursor_state(t);
 }
 
@@ -1081,6 +1116,10 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     ASurfaceTransaction_reparent(t, g_layer->control, new_parent);
     if (g_cursor_control) ASurfaceTransaction_reparent(t, g_cursor_control, new_parent);
     if (g_parent && g_parent_owned) ASurfaceTransaction_reparent(t, g_parent, NULL);
+    g_layer_visible = -1;
+    g_layer_alpha = -1.0f;
+    g_cursor_layer_visible = -1;
+    g_cursor_alpha = -1.0f;
     g_rate_set = 0;  // a new display surface may target a different refresh rate
     set_shown(t);
     set_rate(t);
@@ -1101,6 +1140,8 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
         ASurfaceTransaction_reparent(t, g_cursor_control, NULL);
         ASurfaceControl_release(g_cursor_control);
         g_cursor_control = NULL;
+        g_cursor_layer_visible = -1;
+        g_cursor_alpha = -1.0f;
       }
       ASurfaceTransaction_reparent(t, g_layer->control, NULL);
       if (g_parent && g_parent_owned) ASurfaceTransaction_reparent(t, g_parent, NULL);
@@ -1115,6 +1156,8 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
       ASurfaceTransaction_delete(t);
       layer_drop(g_layer);
       g_layer = NULL;
+      g_layer_visible = -1;
+      g_layer_alpha = -1.0f;
     } else if (g_parent && g_parent_owned) {
       ASurfaceTransaction* t = ASurfaceTransaction_create();
       ASurfaceTransaction_reparent(t, g_parent, NULL);
@@ -1139,6 +1182,8 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
         g_layer = calloc(1, sizeof *g_layer);
         g_layer->control = control;
         g_layer->holds = 1;
+        g_layer_visible = -1;
+        g_layer_alpha = -1.0f;
         g_parent = new_parent;
         g_window = new_window;
         g_parent_owned = new_owned;

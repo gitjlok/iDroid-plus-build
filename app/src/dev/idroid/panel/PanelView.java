@@ -241,6 +241,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         updateControls();
     };
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private final RectF cursorDst = new RectF();
+    private final Paint cursorAlphaPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private Bitmap cursorBitmap;  // guarded by lock (CPU fallback)
     private byte[] cursorRgba;    // guarded by lock
     private int cursorImgW, cursorImgH;  // guarded by lock
@@ -1177,17 +1179,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                                         && cursorPanelW > 0 && cursorPanelH > 0 && cursorW > 0 && cursorH > 0) {
                                     float sx = screen.width() / cursorPanelW;
                                     float sy = screen.height() / cursorPanelH;
-                                    RectF dst = new RectF(
+                                    cursorDst.set(
                                             screen.left + cursorX * sx,
                                             screen.top + cursorY * sy,
                                             screen.left + (cursorX + cursorW) * sx,
                                             screen.top + (cursorY + cursorH) * sy);
                                     if (shown < 1f) {
-                                        Paint cp = new Paint(bitmapPaint);
-                                        cp.setAlpha((int) (255 * shown));
-                                        c.drawBitmap(cursorBitmap, null, dst, cp);
+                                        cursorAlphaPaint.setAlpha((int) (255 * shown));
+                                        c.drawBitmap(cursorBitmap, null, cursorDst, cursorAlphaPaint);
                                     } else {
-                                        c.drawBitmap(cursorBitmap, null, dst, bitmapPaint);
+                                        c.drawBitmap(cursorBitmap, null, cursorDst, bitmapPaint);
                                     }
                                 }
                                 if (splashStart != 0) drawSplash(c, splashTime(now), frame != null ? 1 - shown : 1);

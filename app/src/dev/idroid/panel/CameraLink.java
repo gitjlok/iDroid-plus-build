@@ -570,6 +570,24 @@ final class CameraLink implements Closeable {
             private boolean sending;
             private Image pending;
             private boolean shotAtAcquisition;
+            private ImageReader sendingSource;
+            private final Runnable finish = () -> {
+                sending = false;
+                ImageReader source = sendingSource;
+                sendingSource = null;
+                if (tag == 1) onImageAvailable(source);
+                else if (pending != null) {
+                    Image latest = pending;
+                    pending = null;
+                    if (current == client && source == reader) send(source, latest);
+                    else latest.close();
+                }
+            };
+            private final Runnable write = () -> {
+                try { out.write(frame); }
+                catch (IOException e) { disconnect(client.socket); }
+                handler.post(finish);
+            };
 
             @Override public void onImageAvailable(ImageReader source) {
                 if (current != client || (source != reader && source != stillReader)) return;
@@ -607,20 +625,8 @@ final class CameraLink implements Closeable {
                     }
                 }
                 sending = true;
-                sender.post(() -> {
-                    try { out.write(frame); }
-                    catch (IOException e) { disconnect(client.socket); }
-                    handler.post(() -> {
-                        sending = false;
-                        if (tag == 1) onImageAvailable(source);
-                        else if (pending != null) {
-                            Image latest = pending;
-                            pending = null;
-                            if (current == client && source == reader) send(source, latest);
-                            else latest.close();
-                        }
-                    });
-                });
+                sendingSource = source;
+                sender.post(write);
             }
         }, handler);
         return images;

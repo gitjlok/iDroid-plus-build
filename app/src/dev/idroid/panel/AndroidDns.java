@@ -25,6 +25,9 @@ import java.util.concurrent.TimeUnit;
 /** Resolver for ROMs that deny ikernel direct access to dnsproxyd. */
 final class AndroidDns {
     private static final int MAX_ADDRESSES = 16;
+    private static final ThreadLocal<byte[]> NAME = ThreadLocal.withInitial(() -> new byte[254]);
+    private static final ThreadLocal<byte[]> REPLY =
+            ThreadLocal.withInitial(() -> new byte[1 + 4 * MAX_ADDRESSES]);
     private static boolean running;
 
     static synchronized void start(Context context) {
@@ -68,13 +71,15 @@ final class AndroidDns {
             DataInputStream request = new DataInputStream(socket.getInputStream());
             int length = request.readUnsignedByte();
             if (length == 0 || length > 254) return;
-            byte[] name = new byte[length];
-            request.readFully(name);
-            byte[] reply = new byte[1 + 4 * MAX_ADDRESSES];
+            byte[] name = NAME.get();
+            request.readFully(name, 0, length);
+            byte[] reply = REPLY.get();
+            reply[0] = 0;
             Network network = manager.getActiveNetwork();
             if (network != null) {
                 try {
-                    InetAddress[] answers = network.getAllByName(new String(name, StandardCharsets.UTF_8));
+                    InetAddress[] answers = network.getAllByName(
+                            new String(name, 0, length, StandardCharsets.UTF_8));
                     for (InetAddress answer : answers) {
                         if (!(answer instanceof Inet4Address)) continue;
                         System.arraycopy(answer.getAddress(), 0, reply, 1 + 4 * reply[0], 4);

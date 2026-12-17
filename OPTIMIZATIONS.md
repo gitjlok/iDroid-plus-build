@@ -34,7 +34,11 @@
 - 运动传感器（加速度计、陀螺仪、磁力计、设备姿态）采样复用 48 字节暂存缓冲区，写入有界传感器事件池后再复制入队；连接重置时同步回收传感器事件缓冲，避免高频采样产生大量短命对象。
 - 指针移动、滚轮滚动与 Apple Pencil 手写笔事件同样复用 48 字节暂存缓冲区，普通输入事件采用有界对象池复用，避免高频触控板/手写笔事件反复分配 `ByteBuffer` 与事件对象。
 - 显示路径复用帧暂存缓冲区，采用带截止时间的帧合并节流策略，跳过不必要的 `ASurfaceTransaction` 属性写入，并在布局未变化时跳过空的 `setPanel` 事务。
+- 缓存主画面层与硬件光标层已提交的可见性、透明度和光标几何属性，每帧事务只携带实际变化的字段；光标静止或隐藏时不再重复写入 SurfaceFlinger 属性。
 - 显示合成的 `FrameRelease` 与 `Shown` 回调上下文改为有界对象池复用，避免 60–120 Hz 刷新下每帧反复 `malloc/free`，同时保留原有的延迟释放与栅栏回调逻辑。
+- CPU 渲染路径复用光标目标矩形与透明度画笔，避免鼠标/触控板移动时每次重绘都创建临时 `RectF` 和 `Paint`。
+- 相机预览发送链路为每个图像读取器复用写入与完成回调 `Runnable`，消除预览帧率下每帧创建多个 lambda/消息任务对象的开销。
+- Android DNS 桥接线程复用域名查询与应答缓冲区，降低高频域名解析时的内存分配。
 - 保留刷新率模式：自动、固定（最高 120 Hz，CPU 扫描输出时最高 60 Hz）、60 Hz 与 30 Hz。固定刷新标志通过 `POWER` 报文亮度字段的第 20 位紧凑传递；即使帧缓冲没有 `TimingElements`，也会正确设置 `IOMFBDisplayRefresh`。
 - 在 vivo/iQOO 骁龙 8 Elite 机型上，若屏幕存在更高刷新率模式，会优先选择 80–120 Hz 范围内的高刷模式；同时启用低延迟触控处理。
 - 保留固定刷新模式下关闭触控帧率加速与帧率节能平衡的窗口设置，减少帧率波动。
@@ -47,7 +51,9 @@
 
 ### 内核与网络
 
-- SwapEnd 记录最多 4 个图层与 5 个事件，采用内联 `SwapList` 与 `unique_ptr<SwapSurfaceRelease>`，消除每帧解码时的堆内存分配，同时保留上游对可呈现图层的跟踪逻辑。
+- SwapEnd 记录最多 4 个图层与 5 个事件，采用内联 `SwapList` 与 `unique_ptr<SwapSurfaceRelease>`，消除每帧解码时的堆内存分配，同时保留上游对可呈现图层的跟踪逻辑；补齐 `size()`/`front()` 访问器，确保内核完整编译通过。
+- IOKit 热路径按宿主线程复用标量参数、输入结构、输出标量与输出结构缓冲区，GPU 方法调用直接把结果写入复用缓冲区，避免每个 `io_connect_method` 频繁分配/释放多组 `std::vector` 与 `std::string`。
+- GPU 共享事件方法改用栈上参数数组并复用空输出缓冲区，消除每次共享事件导入/导出时的临时向量分配。
 - 当 ikernel 无法连接 `dnsproxyd` 时，DNS 查询会回退到启动器的 Android 解析器桥接服务；该桥接在两端校验应用 UID，并遵循默认网络的私人 DNS 策略。
 - 网络诊断信息按进程做数量限制，避免日志与请求数据无限增长。
 - 保留 Android DNS 配置注入与访客本机回环服务隔离机制。
@@ -63,8 +69,10 @@
 当前代码树中可在主机端运行的测试均已通过：
 
 - 使用 `javac --release 8` 编译 CI 主机测试集并运行全部 Java 测试，包括 `BundleAssetsTest`（全新安装、升级修复、stamp 快速跳过、APK 清单摘要与回退路径）、`PanelOutboxTest`（含暂存缓冲复用后队列数据不变性验证）、`BootStatsTest`、`MacDesktopTest` 等。
-- `app/jni/display.c` 已使用 NDK Clang 完成语法编译检查。
-- `python3 -m pytest tests/host/test_*.py gpu/perf/test_*.py`：60 项通过，1 项仅限设备的测试跳过。
+- 使用 Android SDK、隐藏 API 桩与运行时库完整编译 `app/src` 全部 Java 源码通过。
+- `app/jni/display.c` 已使用 NDK Clang 编译生成目标文件通过。
+- 使用 NDK 工具链完整配置并构建 `ikernel`（全部 47 个目标）通过。
+- `python3 -m pytest tests/host/test_*.py gpu/perf/test_*.py`：60 项通过，1 项仅限设备的测试跳过，87 个子测试通过。
 - `python3 tests/android/test_translations.py`：7 项测试通过。
 
 真实设备上的启动延迟、相机延迟、显示模式与呈现帧率仍需连接 ADB 的实机验证。可使用采集工具配合成对手势窗口进行可重复对比：
