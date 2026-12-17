@@ -319,6 +319,7 @@ void* serve_client(void* arg) {
     return nullptr;
   }
   std::vector<uint8_t> out;
+  std::vector<uint8_t> cursor_copy;  // reused by cursor image updates
   uint64_t sent_hash = 0, scanned_at = 0;
   int sent_power = -1;
   uint32_t sent_brightness = 0;
@@ -332,7 +333,6 @@ void* serve_client(void* arg) {
   };
   while (true) {
     uint32_t hdr[4] = {};
-    std::vector<uint8_t> cursor_copy;
     bool gone = false;
     bool power_changed = false;
     int sensor = 0;
@@ -392,7 +392,7 @@ void* serve_client(void* arg) {
       hdr[1] = g_cursor_w;
       hdr[2] = g_cursor_h;
       hdr[3] = sent_cursor_img;
-      cursor_copy = g_cursor_rgba;
+      cursor_copy.assign(g_cursor_rgba.begin(), g_cursor_rgba.end());
     } else if (cursor_pos_changed) {
       sent_cursor_pos = g_cursor_pos_seq;
       hdr[0] = kCursorPosMagic;

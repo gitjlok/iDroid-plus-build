@@ -41,6 +41,19 @@ public final class MainActivity extends Activity {
     // What the phone last told iOS. Kept on disk: an app that starts again has no link that
     // went, and the phone's volume may have moved while it was not applying iOS's.
     private volatile float sentVolume = -1;
+    // While iOS's volume slider is dragged, coalesce its disk writes to the last value.
+    private volatile float pendingSentVolume = Float.NaN;
+    private final Runnable saveSentVolumeTask = new Runnable() {
+        @Override public void run() {
+            float v;
+            synchronized (MainActivity.this) {
+                v = pendingSentVolume;
+                pendingSentVolume = Float.NaN;
+            }
+            if (!Float.isNaN(v))
+                getSharedPreferences("volume", MODE_PRIVATE).edit().putFloat("sent", v).apply();
+        }
+    };
     private volatile long guestAt;   // when iOS's last came
     private volatile int volumeAtHide = -1;  // the phone's media step when iDroid went behind
     private volatile boolean linkDecided;  // this link's answer to whose volume is newer is in
@@ -1177,7 +1190,14 @@ public final class MainActivity extends Activity {
     }
 
     private void saveSentVolume(float v) {
-        getSharedPreferences("volume", MODE_PRIVATE).edit().putFloat("sent", v).apply();
+        synchronized (this) { pendingSentVolume = v; }
+        volumeHandler.removeCallbacks(saveSentVolumeTask);
+        volumeHandler.postDelayed(saveSentVolumeTask, 500);
+    }
+
+    private void flushSentVolume() {
+        volumeHandler.removeCallbacks(saveSentVolumeTask);
+        saveSentVolumeTask.run();
     }
 
     /**
@@ -1236,6 +1256,7 @@ public final class MainActivity extends Activity {
         if (volume != null) volume.stop();
         if (sound != null) sound.stop();
         link.stop();
+        flushSentVolume();
         if (homeReady != null) homeReady.stop();
         if (macExternal != null) macExternal.stop();
         link = new PanelLink(panel, this);

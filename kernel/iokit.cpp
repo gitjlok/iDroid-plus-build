@@ -327,10 +327,13 @@ void ser(std::vector<uint8_t>& o, const Value& v, bool last) {
   }
 }
 
-std::vector<uint8_t> serialize(const Value& v) {
-  std::vector<uint8_t> o = {0xd3, 0, 0, 0};
+void serialize_into(const Value& v, std::vector<uint8_t>& o) {
+  o.clear();
+  o.push_back(0xd3);
+  o.push_back(0);
+  o.push_back(0);
+  o.push_back(0);
   ser(o, v, true);
-  return o;
 }
 
 // IOKit's XML (OSSerialize): no plist wrapper.
@@ -1477,12 +1480,16 @@ class Reader {
   explicit Reader(const Request& rq) : p_(rq.data), end_(rq.data + rq.data_size) {}
   uint32_t u32() { uint32_t v; memcpy(&v, p_, 4); p_ += 4; return v; }
   uint64_t u64() { uint64_t v; memcpy(&v, p_, 8); p_ += 8; return v; }
-  std::string cstr() {  // c_string[*:N]: offset, count, bytes (count includes the NUL)
+  void cstr(std::string& s) {  // c_string[*:N]: offset, count, bytes (count includes the NUL)
     u32();
     uint32_t n = u32();
-    std::string s(reinterpret_cast<const char*>(p_), n);
+    s.assign(reinterpret_cast<const char*>(p_), n);
     p_ += (n + 3) & ~3u;
     while (!s.empty() && s.back() == 0) s.pop_back();
+  }
+  std::string cstr() {
+    std::string s;
+    cstr(s);
     return s;
   }
   std::string inband() {
@@ -1556,15 +1563,30 @@ bool prop_bytes(const Value& v, std::string* out) {
   }
 }
 
-// OOL replies keep their bytes alive until the reply is copied (synchronously).
-std::vector<uint8_t> g_ool;
+// OOL replies keep their bytes alive until the reply is copied (synchronously). Per-thread
+// buffers also let a request reuse its capacity and avoid a copy from the serializer.
+thread_local std::vector<uint8_t> g_ool;
 
-void ool_reply(ReplySpec& out, const std::vector<uint8_t>& bytes) {
-  g_ool = bytes;
+void ool_reply(ReplySpec& out, std::vector<uint8_t>& bytes) {
+  g_ool.swap(bytes);
   out.has_ool = true;
   out.ool = g_ool.data();
   out.ool_len = static_cast<uint32_t>(g_ool.size());
 }
+
+void ool_reply_none(ReplySpec& out) {
+  g_ool.clear();
+  out.has_ool = true;
+  out.ool = g_ool.data();
+  out.ool_len = 0;
+}
+
+// Property replies are queried periodically by the guest; reuse per-thread buffers.
+thread_local std::vector<uint8_t> t_prop_reply;
+thread_local std::string t_prop_xml;
+thread_local std::string t_prop_bytes;
+thread_local std::string t_prop_name;
+thread_local std::string t_prop_plane;
 
 // The display. A swap makes a surface the front buffer: the framebuffer holds it (it
 // stays mapped) until another takes its place, and the panel link reads it when it has
@@ -3492,29 +3514,32 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2812: {  // io_registry_entry_get_property_bytes(name, dataCnt)
       if (!need_node()) return true;
-      std::string nm = rd.cstr();
+      rd.cstr(t_prop_name);
       uint32_t cap = rd.u32();
       Value snapshot;
-      const Value* v = node_properties(node, snapshot).get(nm.c_str());
+      const Value* v = node_properties(node, snapshot).get(t_prop_name.c_str());
       if (!v) { out.ret = kIOReturnNoResources; return true; }
-      std::string bytes;
-      if (!prop_bytes(*v, &bytes)) { out.ret = kIOReturnBadArgument; return true; }
+      t_prop_bytes.clear();
+      if (!prop_bytes(*v, &t_prop_bytes)) { out.ret = kIOReturnBadArgument; return true; }
       // Too small a buffer gets nothing, as XNU copies nothing into it and says so.
-      if (bytes.size() > cap) { out.ret = kIOReturnIPCError; return true; }
-      out.inband(bytes.data(), static_cast<uint32_t>(bytes.size()));
+      if (t_prop_bytes.size() > cap) { out.ret = kIOReturnIPCError; return true; }
+      out.inband(t_prop_bytes.data(), static_cast<uint32_t>(t_prop_bytes.size()));
       return true;
     }
     case 2805: case 2879: case 2889: case 2855: {
       // get_property (XML, by name), get_property_bin(plane, name, options),
       // get_property_bin_buf(plane, name, options, buf, bufsize), get_property_recursively
       if (!need_node()) return true;
-      std::string plane, nm;
+      std::string& plane = t_prop_plane;
+      std::string& nm = t_prop_name;
+      plane.clear();
+      nm.clear();
       uint32_t options = 0;
       if (rq.id == 2805) {
-        nm = rd.cstr();
+        rd.cstr(nm);
       } else {
-        plane = rd.cstr();
-        nm = rd.cstr();
+        rd.cstr(plane);
+        rd.cstr(nm);
         options = rd.u32();
       }
       const Value* v = nullptr;
@@ -3551,63 +3576,72 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           (log_on(Log::kTrap) || !said_before(std::hash<std::string>()(nm) * 31 + static_cast<uint64_t>(node))))
         logf("IOKit property %s of %s: %s", nm.c_str(), g_nodes[node].name.c_str(), v ? "found" : "not found");
       if (!v) { out.ret = kIOReturnNotFound; return true; }
-      std::vector<uint8_t> bytes;
+      std::vector<uint8_t>& bytes = t_prop_reply;
+      bytes.clear();
       if (rq.id == 2805 || rq.id == 2855) {
-        std::string x;
-        xml(x, *v);
-        bytes.assign(x.begin(), x.end());
+        t_prop_xml.clear();
+        xml(t_prop_xml, *v);
+        bytes.assign(t_prop_xml.begin(), t_prop_xml.end());
         bytes.push_back(0);
       } else {
-        bytes = serialize(*v);
+        serialize_into(*v, bytes);
       }
+      const uint32_t size = static_cast<uint32_t>(bytes.size());
       if (rq.id == 2889) {
         uint64_t buf = rd.u64(), bufsize = rd.u64();
-        if (buf && bufsize >= bytes.size()) {
-          memcpy(reinterpret_cast<void*>(buf), bytes.data(), bytes.size());
-          ool_reply(out, {});
-          out.u64(bytes.size());
+        if (buf && bufsize >= size) {
+          memcpy(reinterpret_cast<void*>(buf), bytes.data(), size);
+          ool_reply_none(out);
+          out.u64(size);
           out.u32(0);
           return true;
         }
         ool_reply(out, bytes);
         out.u64(0);
-        out.u32(static_cast<uint32_t>(bytes.size()));
+        out.u32(size);
         return true;
       }
       ool_reply(out, bytes);
-      out.u32(static_cast<uint32_t>(bytes.size()));
+      out.u32(size);
       return true;
     }
     case 2811: case 2878: case 2888: {  // get_properties (XML), _bin, _bin_buf(buf, bufsize)
       if (!need_node()) return true;
       Value snapshot;
-      Value all = node_properties(node, snapshot);
-      if (all.t != Value::kDict) all.t = Value::kDict;
-      std::vector<uint8_t> bytes;
+      const Value& props = node_properties(node, snapshot);
+      Value dict;
+      const Value* all = &props;
+      if (props.t != Value::kDict) {
+        dict.t = Value::kDict;
+        all = &dict;
+      }
+      std::vector<uint8_t>& bytes = t_prop_reply;
+      bytes.clear();
       if (rq.id == 2811) {
-        std::string x;
-        xml(x, all);
-        bytes.assign(x.begin(), x.end());
+        t_prop_xml.clear();
+        xml(t_prop_xml, *all);
+        bytes.assign(t_prop_xml.begin(), t_prop_xml.end());
         bytes.push_back(0);
       } else {
-        bytes = serialize(all);
+        serialize_into(*all, bytes);
       }
+      const uint32_t size = static_cast<uint32_t>(bytes.size());
       if (rq.id == 2888) {
         uint64_t buf = rd.u64(), bufsize = rd.u64();
-        if (buf && bufsize >= bytes.size()) {
-          memcpy(reinterpret_cast<void*>(buf), bytes.data(), bytes.size());
-          ool_reply(out, {});
-          out.u64(bytes.size());
+        if (buf && bufsize >= size) {
+          memcpy(reinterpret_cast<void*>(buf), bytes.data(), size);
+          ool_reply_none(out);
+          out.u64(size);
           out.u32(0);
           return true;
         }
         ool_reply(out, bytes);
         out.u64(0);
-        out.u32(static_cast<uint32_t>(bytes.size()));
+        out.u32(size);
         return true;
       }
       ool_reply(out, bytes);
-      out.u32(static_cast<uint32_t>(bytes.size()));
+      out.u32(size);
       return true;
     }
     case 2863: {  // io_connect_map_memory_into_task(memory_type, task, address, size, flags)

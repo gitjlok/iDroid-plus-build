@@ -68,6 +68,7 @@ final class VolumeLink {
 
     private void run() {
         byte[] record = new byte[8];
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(record).order(java.nio.ByteOrder.LITTLE_ENDIAN);
         int attempt = 0;
         while (running) {
             LocalSocket s = new LocalSocket();
@@ -84,7 +85,7 @@ final class VolumeLink {
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 while (running) {
                     in.readFully(record);
-                    java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(record).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                    b.position(0);
                     int magic = b.getInt();
                     float volume = b.getFloat();
                     if (magic == MAGIC) listener.onVolume(volume, false);
@@ -111,12 +112,13 @@ final class VolumeLink {
     private void write(LocalSocket s) {
         try {
             OutputStream out = s.getOutputStream();
+            java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN);
             while (running && socket == s) {
                 Float v = outgoing.take();
                 if (!running || socket != s) break;
-                java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                b.clear();
                 b.putInt(MAGIC).putFloat(v);
-                out.write(b.array());
+                out.write(b.array(), 0, 8);
                 out.flush();
             }
         } catch (IOException | InterruptedException e) {
