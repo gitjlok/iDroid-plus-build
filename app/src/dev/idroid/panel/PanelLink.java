@@ -194,20 +194,39 @@ final class PanelLink {
         sendInput(true, nanos, packet(POINTER).putInt(buttons).putInt(flags).putFloat(x).putFloat(y));
     }
 
+    private final ByteBuffer sensorScratch = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN);
+    private final byte[] sensorScratchBytes = sensorScratch.array();
+
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
     void sensor(long nanos, int sensor, float x, float y, float z) {
         // Drop frequent samples when the writer falls behind touches. Keep orientation
         // events since the next one may not arrive until the phone turns.
-        ByteBuffer b = packet(SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z);
-        if (sensor == MotionSensors.ORIENTATION) sendInput(true, nanos, b);
-        else sendSensor(nanos, b);
+        // queueLock also guards the reusable staging buffer.
+        synchronized (queueLock) {
+            if (!running || socket == null) return;
+            sensorScratch.clear();
+            sensorScratch.putInt(SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z);
+            int length = sensorScratch.position();
+            if (sensor == MotionSensors.ORIENTATION) {
+                outbox.enqueueInput(true, nanos, sensorScratchBytes, length);
+            } else if (!outbox.enqueueSensor(nanos, sensorScratchBytes, length)) {
+                return;
+            }
+            queueLock.notify();
+        }
     }
 
     /** Device motion: attitude x, y, z, w, rotation rate, user acceleration (hostlink.h). */
     void deviceMotion(long nanos, float[] m) {
-        ByteBuffer b = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN).putInt(DEVICE_MOTION);
-        for (float v : m) b.putFloat(v);
-        sendSensor(nanos, b.putInt(0));
+        synchronized (queueLock) {
+            if (!running || socket == null) return;
+            sensorScratch.clear();
+            sensorScratch.putInt(DEVICE_MOTION);
+            for (float v : m) sensorScratch.putFloat(v);
+            sensorScratch.putInt(0);
+            if (outbox.enqueueSensor(nanos, sensorScratchBytes, sensorScratch.position()))
+                queueLock.notify();
+        }
     }
 
     void key(int usage, boolean down) {
@@ -265,15 +284,6 @@ final class PanelLink {
             if (!running || socket == null) return;
             outbox.enqueueInput(hasTime, nanos, packet.array());
             queueLock.notify();
-        }
-    }
-
-    private void sendSensor(long nanos, ByteBuffer packet) {
-        synchronized (queueLock) {
-            if (!running || socket == null) return;
-            if (outbox.enqueueSensor(nanos, packet.array())) {
-                queueLock.notify();
-            }
         }
     }
 

@@ -30,7 +30,9 @@
 
 - 面板读取线程复用 16 字节报文头缓冲区，避免每个数据包都创建新的 `ByteBuffer`。
 - 触控事件采用有界对象池；连接重置时回收队列中的触控缓冲区，减少重复分配。
+- 运动传感器（加速度计、陀螺仪、磁力计、设备姿态）采样复用 48 字节暂存缓冲区，写入有界传感器事件池后再复制入队；连接重置时同步回收传感器事件缓冲，避免高频采样产生大量短命对象。
 - 显示路径复用帧暂存缓冲区，采用带截止时间的帧合并节流策略，跳过不必要的 `ASurfaceTransaction` 属性写入，并在布局未变化时跳过空的 `setPanel` 事务。
+- 显示合成的 `FrameRelease` 与 `Shown` 回调上下文改为有界对象池复用，避免 60–120 Hz 刷新下每帧反复 `malloc/free`，同时保留原有的延迟释放与栅栏回调逻辑。
 - 保留刷新率模式：自动、固定（最高 120 Hz，CPU 扫描输出时最高 60 Hz）、60 Hz 与 30 Hz。固定刷新标志通过 `POWER` 报文亮度字段的第 20 位紧凑传递；即使帧缓冲没有 `TimingElements`，也会正确设置 `IOMFBDisplayRefresh`。
 - 在 vivo/iQOO 骁龙 8 Elite 机型上，若屏幕存在更高刷新率模式，会优先选择 80–120 Hz 范围内的高刷模式；同时启用低延迟触控处理。
 - 保留固定刷新模式下关闭触控帧率加速与帧率节能平衡的窗口设置，减少帧率波动。
@@ -58,7 +60,8 @@
 
 当前代码树中可在主机端运行的测试均已通过：
 
-- 使用 `javac --release 8` 编译 CI 主机测试集并运行全部 Java 测试，包括 `BundleAssetsTest`（全新安装、升级修复、stamp 快速跳过、APK 清单摘要与回退路径）、`PanelOutboxTest`、`BootStatsTest`、`MacDesktopTest` 等。
+- 使用 `javac --release 8` 编译 CI 主机测试集并运行全部 Java 测试，包括 `BundleAssetsTest`（全新安装、升级修复、stamp 快速跳过、APK 清单摘要与回退路径）、`PanelOutboxTest`（含暂存缓冲复用后队列数据不变性验证）、`BootStatsTest`、`MacDesktopTest` 等。
+- `app/jni/display.c` 已使用 NDK Clang 完成语法编译检查。
 - `python3 -m pytest tests/host/test_*.py gpu/perf/test_*.py`：60 项通过，1 项仅限设备的测试跳过。
 - `python3 tests/android/test_translations.py`：7 项测试通过。
 

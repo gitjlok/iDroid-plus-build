@@ -139,6 +139,34 @@ public final class PanelOutboxTest {
             out.reset();
             reference.reset();
         }
+
+        // Staging buffers may be reused immediately after enqueueing: queued copies must not change.
+        PanelOutbox copied = new PanelOutbox();
+        byte[] staging = new byte[48];
+        byte[] sample = pkt20(SENSOR, 7, 0, 1.5f, -2.5f);
+        System.arraycopy(sample, 0, staging, 0, sample.length);
+        check(copied.enqueueSensor(400L, staging, sample.length), "sensor copy accepted");
+        java.util.Arrays.fill(staging, (byte) 0x5A);
+        byte[] input = pkt20(POINTER, 3, 0, 4.5f, 5.5f);
+        System.arraycopy(input, 0, staging, 0, input.length);
+        copied.enqueueInput(true, 401L, staging, input.length);
+        java.util.Arrays.fill(staging, (byte) 0x6B);
+        int n8 = copied.drainBatch(buf);
+        check(n8 == 40, "expected copied pointer input, got " + n8);
+        ByteBuffer r8 = ByteBuffer.wrap(buf, 0, n8).order(ByteOrder.LITTLE_ENDIAN);
+        check(r8.getInt() == PanelOutbox.TIME && r8.getLong() == 401L, "copied pointer TIME");
+        r8.getLong();
+        check(r8.getInt() == POINTER && r8.getInt() == 3 && r8.getInt() == 0
+                && r8.getFloat() == 4.5f && r8.getFloat() == 5.5f,
+                "copied pointer bytes unchanged by staging reuse");
+        int n9 = copied.drainBatch(buf);
+        check(n9 == 40, "expected TIME(400)+copied sensor, got " + n9);
+        ByteBuffer r9 = ByteBuffer.wrap(buf, 0, n9).order(ByteOrder.LITTLE_ENDIAN);
+        check(r9.getInt() == PanelOutbox.TIME && r9.getLong() == 400L, "copied sensor TIME");
+        r9.getLong();
+        check(r9.getInt() == SENSOR && r9.getInt() == 7 && r9.getInt() == 0
+                && r9.getFloat() == 1.5f && r9.getFloat() == -2.5f,
+                "copied sensor bytes unchanged by staging reuse");
         System.out.println("PanelOutboxTest: passed");
     }
 }

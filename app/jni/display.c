@@ -276,6 +276,33 @@ struct FrameRelease {
   int fence;
 };
 
+// Frame and transaction callbacks run at display refresh rate; recycle their small
+// contexts instead of calling malloc/free for every frame. Fallbacks keep the pools bounded.
+enum { kFrameReleasePool = 16 };
+static struct FrameRelease* g_frame_release_pool[kFrameReleasePool];
+static int g_frame_release_pool_count;
+static pthread_mutex_t g_frame_release_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct FrameRelease* frame_release_alloc(void) {
+  struct FrameRelease* frame = NULL;
+  pthread_mutex_lock(&g_frame_release_pool_lock);
+  if (g_frame_release_pool_count > 0) frame = g_frame_release_pool[--g_frame_release_pool_count];
+  pthread_mutex_unlock(&g_frame_release_pool_lock);
+  return frame ? frame : malloc(sizeof *frame);
+}
+
+static void frame_release_free(struct FrameRelease* frame) {
+  if (!frame) return;
+  int pooled = 0;
+  pthread_mutex_lock(&g_frame_release_pool_lock);
+  if (g_frame_release_pool_count < kFrameReleasePool) {
+    g_frame_release_pool[g_frame_release_pool_count++] = frame;
+    pooled = 1;
+  }
+  pthread_mutex_unlock(&g_frame_release_pool_lock);
+  if (!pooled) free(frame);
+}
+
 // The generation check also covers a worker completing after the socket has been replaced.
 static int acknowledge(const struct FrameRelease* frame, int fence) {
   int error = 0;
@@ -431,7 +458,7 @@ static void on_buffer_release(void* context, int fence) {
   } else {
     defer_release(frame);
   }
-  free(frame);
+  frame_release_free(frame);
 }
 
 // A skipped frame or a legacy transaction already has its fence.
@@ -470,6 +497,33 @@ struct Shown {
   struct Layer* layer;  // held
 };
 
+enum { kShownPool = 8 };
+static struct Shown* g_shown_pool[kShownPool];
+static int g_shown_pool_count;
+static pthread_mutex_t g_shown_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct Shown* shown_alloc(void) {
+  struct Shown* shown = NULL;
+  pthread_mutex_lock(&g_shown_pool_lock);
+  if (g_shown_pool_count > 0) shown = g_shown_pool[--g_shown_pool_count];
+  pthread_mutex_unlock(&g_shown_pool_lock);
+  if (!shown) shown = malloc(sizeof *shown);
+  if (shown) memset(shown, 0, sizeof *shown);
+  return shown;
+}
+
+static void shown_free(struct Shown* shown) {
+  if (!shown) return;
+  int pooled = 0;
+  pthread_mutex_lock(&g_shown_pool_lock);
+  if (g_shown_pool_count < kShownPool) {
+    g_shown_pool[g_shown_pool_count++] = shown;
+    pooled = 1;
+  }
+  pthread_mutex_unlock(&g_shown_pool_lock);
+  if (!pooled) free(shown);
+}
+
 static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   struct Shown* shown = context;
   if (shown->replaced) {
@@ -484,7 +538,7 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   }
   layer_drop(shown->layer);
   pthread_mutex_unlock(&g_lock);
-  free(shown);
+  shown_free(shown);
   if (notify_shown) tell_java(g_on_layer_shown);
 }
 
@@ -672,12 +726,12 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     if (ticket) g_on_commit(t, (void*)ticket, on_commit);
     SetBufferWithRelease set = buffer_release_api();
     if (set) {
-      struct FrameRelease* frame = malloc(sizeof *frame);
+      struct FrameRelease* frame = frame_release_alloc();
       *frame = (struct FrameRelease){.generation = g_generation, .seq = seq,
                                      .forward_fence = (flags & kDisplayReleaseFences) != 0};
       set(t, g_layer->control, buffer, fence, frame, on_buffer_release);
       if (showing_frame) {
-        struct Shown* shown = calloc(1, sizeof *shown);
+        struct Shown* shown = shown_alloc();
         if (shown) {
           shown->generation = g_generation;
           shown->layer = g_layer;
@@ -687,7 +741,7 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
       }
     } else {
       ASurfaceTransaction_setBuffer(t, g_layer->control, buffer, fence);
-      struct Shown* shown = calloc(1, sizeof *shown);
+      struct Shown* shown = shown_alloc();
       shown->generation = g_generation;
       shown->replaced = g_on_screen;
       shown->replaced_seq = g_on_screen_seq;
@@ -1052,8 +1106,8 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
       if (g_parent && g_parent_owned) ASurfaceTransaction_reparent(t, g_parent, NULL);
       if (!set && g_on_screen && g_client >= 0) {
         // Removing the layer is the transaction that releases its last buffer.
-        struct Shown* shown = malloc(sizeof *shown);
-        *shown = (struct Shown){g_generation, g_on_screen_seq, 1, g_layer};
+        struct Shown* shown = shown_alloc();
+        if (shown) *shown = (struct Shown){g_generation, g_on_screen_seq, 1, g_layer};
         ++g_layer->holds;
         ASurfaceTransaction_setOnComplete(t, shown, on_complete);
       }

@@ -19,6 +19,8 @@ final class PanelOutbox {
     static final int MAX_SENSOR_BACKLOG = 8;
 
     private static final int MAX_SPARE_TOUCHES = 32;
+    private static final int MAX_SPARE_SENSORS = 16;
+    private static final int MIN_SENSOR_BUFFER = 48;
 
     private static final class Event {
         final boolean hasTime;
@@ -40,9 +42,20 @@ final class PanelOutbox {
         }
     }
 
+    private static final class SensorEvent {
+        final byte[] payload;
+        long nanos;
+        int length;
+
+        SensorEvent(byte[] payload) {
+            this.payload = payload;
+        }
+    }
+
     private final ArrayDeque<Event> inputQueue = new ArrayDeque<>();
-    private final ArrayDeque<Event> sensorQueue = new ArrayDeque<>();
+    private final ArrayDeque<SensorEvent> sensorQueue = new ArrayDeque<>();
     private final ArrayDeque<Event> spareTouches = new ArrayDeque<>();
+    private final ArrayDeque<SensorEvent> spareSensors = new ArrayDeque<>();
     private final ByteBuffer time = ByteBuffer.allocate(TIME_SIZE).order(ByteOrder.LITTLE_ENDIAN).putInt(TIME);
     private long sentTime;
 
@@ -60,9 +73,30 @@ final class PanelOutbox {
         inputQueue.addLast(new Event(hasTime, nanos, payload));
     }
 
+    /** Copies the first {@code length} bytes of {@code source} into the input queue. */
+    void enqueueInput(boolean hasTime, long nanos, byte[] source, int length) {
+        byte[] payload = new byte[length];
+        System.arraycopy(source, 0, payload, 0, length);
+        inputQueue.addLast(new Event(hasTime, nanos, payload));
+    }
+
     boolean enqueueSensor(long nanos, byte[] payload) {
+        return enqueueSensor(nanos, payload, payload.length);
+    }
+
+    /**
+     * Copies a sensor sample into a recycled buffer so a high-rate sensor source can reuse its
+     * packet staging buffer without allocating per sample.
+     */
+    boolean enqueueSensor(long nanos, byte[] source, int length) {
         if (sensorQueue.size() > MAX_SENSOR_BACKLOG) return false;
-        sensorQueue.addLast(new Event(true, nanos, payload));
+        SensorEvent event = spareSensors.pollFirst();
+        if (event == null || event.payload.length < length)
+            event = new SensorEvent(new byte[Math.max(MIN_SENSOR_BUFFER, length)]);
+        event.nanos = nanos;
+        event.length = length;
+        System.arraycopy(source, 0, event.payload, 0, length);
+        sensorQueue.addLast(event);
         return true;
     }
 
@@ -71,42 +105,66 @@ final class PanelOutbox {
     }
 
     void reset() {
-        // Recycle queued touches instead of allocating fresh buffers on reconnect.
+        // Recycle queued touches and sensor buffers instead of allocating again on reconnect.
         for (Event event : inputQueue) {
             if (event.touch != null && spareTouches.size() < MAX_SPARE_TOUCHES) spareTouches.addFirst(event);
         }
         inputQueue.clear();
+        for (SensorEvent event : sensorQueue) {
+            if (spareSensors.size() < MAX_SPARE_SENSORS) spareSensors.addFirst(event);
+        }
         sensorQueue.clear();
         sentTime = 0;
     }
 
     /**
-     * Drains one priority-ordered batch (input before sensors) into `batch`, framing any
+     * Drains one priority-ordered batch (input before sensors) into {@code batch}, framing any
      * required TIME packets in the exact order events will be written to the socket.
      *
      * Requires `batch.length` to be at least `TIME_SIZE + max_payload_size` (68 bytes).
      */
     int drainBatch(byte[] batch) {
-        ArrayDeque<Event> q = !inputQueue.isEmpty() ? inputQueue : sensorQueue;
         int len = 0;
-        while (!q.isEmpty()) {
-            Event next = q.peekFirst();
-            boolean emitTime = next.hasTime && next.nanos != sentTime;
-            int need = (emitTime ? TIME_SIZE : 0) + next.payload.length;
+        if (!inputQueue.isEmpty()) {
+            while (!inputQueue.isEmpty()) {
+                Event next = inputQueue.peekFirst();
+                boolean emitTime = next.hasTime && next.nanos != sentTime;
+                int need = (emitTime ? TIME_SIZE : 0) + next.payload.length;
+                if (len > 0 && len + need > batch.length) return len;
+                if (need > batch.length) {
+                    throw new IllegalArgumentException("batch buffer too small: " + batch.length + " < " + need);
+                }
+                inputQueue.pollFirst();
+                if (emitTime) {
+                    time.putLong(4, next.nanos);
+                    System.arraycopy(time.array(), 0, batch, len, TIME_SIZE);
+                    len += TIME_SIZE;
+                    sentTime = next.nanos;
+                }
+                System.arraycopy(next.payload, 0, batch, len, next.payload.length);
+                len += next.payload.length;
+                if (next.touch != null && spareTouches.size() < MAX_SPARE_TOUCHES) spareTouches.addFirst(next);
+            }
+            return len;
+        }
+        while (!sensorQueue.isEmpty()) {
+            SensorEvent next = sensorQueue.peekFirst();
+            boolean emitTime = next.nanos != sentTime;
+            int need = (emitTime ? TIME_SIZE : 0) + next.length;
             if (len > 0 && len + need > batch.length) break;
             if (need > batch.length) {
                 throw new IllegalArgumentException("batch buffer too small: " + batch.length + " < " + need);
             }
-            q.pollFirst();
+            sensorQueue.pollFirst();
             if (emitTime) {
                 time.putLong(4, next.nanos);
                 System.arraycopy(time.array(), 0, batch, len, TIME_SIZE);
                 len += TIME_SIZE;
                 sentTime = next.nanos;
             }
-            System.arraycopy(next.payload, 0, batch, len, next.payload.length);
-            len += next.payload.length;
-            if (next.touch != null && spareTouches.size() < MAX_SPARE_TOUCHES) spareTouches.addFirst(next);
+            System.arraycopy(next.payload, 0, batch, len, next.length);
+            len += next.length;
+            if (spareSensors.size() < MAX_SPARE_SENSORS) spareSensors.addFirst(next);
         }
         return len;
     }
