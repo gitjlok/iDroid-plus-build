@@ -100,14 +100,14 @@ final class Kernel {
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             if ((current == Device.PHONE || current == Device.MAC) && video == null)
                 video = VideoDecoderLink.reattach(home(c));
-            if (current.ios()) {
-                final int reattachBoot;
-                synchronized (bootLock) {
-                    reattachBoot = ++generation;
-                }
-                WifiLink.start(c);
-                watchReattached(c.getApplicationContext(), reattachBoot);
+            if (current.ios()) WifiLink.start(c);
+            final int reattachBoot;
+            synchronized (bootLock) {
+                reattachBoot = ++generation;
             }
+            // Watch every reattached system (phone, iPad, Watch and Mac): when its guest
+            // asks for a restart or shut down, ikernel writes ikernel.reboot and exits.
+            watchReattached(c.getApplicationContext(), reattachBoot, current, home(c));
             return State.RUNNING;
         }
         WifiLink.stop();
@@ -445,19 +445,20 @@ final class Kernel {
      * never takes the old one's last moments for the new one running.
      */
     static synchronized void switchTo(Context c, Device d) {
+        synchronized (bootLock) { ++generation; }  // old end watchers belong to the ended boot
         BackgroundService.stop();
         WifiLink.stop();
         ExitReport.finish();
-        killAll();
         stats = null;
         process = null;
         activeMacPanelSpec = null;
+        killAll();
         saveMacPanelSpec(c, null);
         // The processes are ending, not ended: the new device's system starts once the old
         // one's panel link is gone (its own socket), not beside the old one's last moments.
         long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
         while (panelAnswers(c) && android.os.SystemClock.uptimeMillis() < deadline)
-            android.os.SystemClock.sleep(50);
+            android.os.SystemClock.sleep(20);
         Device.select(c, d);
     }
 
@@ -751,11 +752,12 @@ final class Kernel {
         }
     }
 
-    private static void watchReattached(Context app, int boot) {
+    private static void watchReattached(Context app, int boot, Device device, File home) {
         final long[] identity = findInitialIkernelIdentity();
         Thread t = new Thread(() -> {
+            File ended = new File(home, "ikernel.reboot");
             while (true) {
-                android.os.SystemClock.sleep(1000);
+                android.os.SystemClock.sleep(250);
                 synchronized (bootLock) {
                     if (boot != generation || process != null) return;
                 }
@@ -764,14 +766,40 @@ final class Kernel {
                 } else if (panelAnswers(app)) {
                     continue;
                 }
+                boolean restart = false;
+                boolean marker = false;
                 synchronized (Kernel.class) {
                     synchronized (bootLock) {
                         if (boot != generation || process != null) return;
                         ++generation;
                     }
-                    WifiLink.stop();
-                    return;
+                    if (Device.current(app) != device) {
+                        WifiLink.stop();
+                        return;
+                    }
+                    // A guest started by another app process ends here too: launchd's
+                    // reboot() wrote halt/restart beside the root before ikernel exited.
+                    String how = null;
+                    try {
+                        how = new String(java.nio.file.Files.readAllBytes(ended.toPath()),
+                                java.nio.charset.StandardCharsets.US_ASCII).trim();
+                    } catch (IOException e) {
+                        // no marker: the system ended without a requested restart
+                    }
+                    ended.delete();
+                    if ("restart".equals(how)) {
+                        restart = true;
+                        marker = true;
+                    } else if ("halt".equals(how)) {
+                        marker = true;
+                    }
+                    if (!marker) Log.w(TAG, "reattached guest ended without a reboot marker");
+                    shutdown();
                 }
+                EndListener l = onEnd;
+                if (l != null) l.onEnd(restart);
+                else if (restart) boot(app);
+                return;
             }
         }, "ikernel-reattach-watch");
         t.setDaemon(true);
