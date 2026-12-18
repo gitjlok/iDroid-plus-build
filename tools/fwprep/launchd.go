@@ -18,7 +18,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v33\n"
+const launchdPruneVersion = "p1-2-v34\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -153,9 +153,8 @@ var launchdDisabledLabels = []string{
 	// Thread.
 	"com.apple.ThreadCommissionerService",
 
-	// Siri / Speech / AI / MicroLocation / AppIntents.
-	"com.apple.sirittsd",
-	"com.apple.corespeechd",
+	// MicroLocation / AppIntents. Siri's voice trigger (core speech) and speech
+	// synthesis (sirittsd) stay available on demand: see launchdReenabledLabels.
 	"com.apple.ospredictiond",
 	"com.apple.milod",
 
@@ -358,6 +357,14 @@ var launchdBackgroundLabels = map[string]bool{
 //	com.apple.dmd: ScreenTimeAgent opens a DMFConnection (CATXPCTransport) to com.apple.dmd
 //	and reconnects without a pause when that connection is invalidated: with dmd missing,
 //	ScreenTimeAgent and launchd together kept one processor busy for as long as iOS ran.
+//	com.apple.corespeechd, com.apple.sirittsd: Siri's speech stack. CoreSpeech is the daemon
+//	behind the "Hey Siri" voice trigger (it talks to the audio input and the assistant), and
+//	sirittsd synthesizes Siri's spoken replies. With corespeechd disabled Siri can only be
+//	invoked by hand and never wakes on the wake word. sirittsd stays strictly on demand;
+//	corespeechd keeps its RunAtLoad (launchdStartupLabels) so the wake-word listener is armed
+//	from boot instead of waiting for a client to ask for its Mach service. Neither keeps
+//	KeepAlive or LaunchEvents: if CoreSpeech cannot arm without the missing AOP hardware it
+//	exits once instead of crash-looping.
 //	com.apple.homed: Home needs the HomeKit service to finish loading its first screen.
 //	com.apple.rapportd: homed connects to com.apple.CompanionLink, which rapportd serves;
 //	with rapportd disabled, homed hammers that lookup in a retry storm and leaks Mach
@@ -386,6 +393,8 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.nanoregistrylaunchd",
 	"com.apple.dasd",
 	"com.apple.assistantd",
+	"com.apple.corespeechd",
+	"com.apple.sirittsd",
 	"com.apple.chronod",
 	"com.apple.locationd",
 	"com.apple.mobile.lockdown",
@@ -444,6 +453,9 @@ var launchdEagerLabels = map[string]bool{
 var launchdStartupLabels = map[string]bool{
 	"com.apple.remindd":      true,
 	"com.apple.mobiletimerd": true,
+	// CoreSpeech runs the "Hey Siri" voice trigger. It has to be listening from boot,
+	// not only once something asks for its Mach service after a wake word would arrive.
+	"com.apple.corespeechd": true,
 }
 
 // Core system daemons whose launchd.plist definitions stay completely untouched (eager

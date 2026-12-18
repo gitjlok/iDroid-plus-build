@@ -168,9 +168,11 @@ func TestDNSJob(t *testing.T) {
 // v25 disabled accessoryd. v26 still pruned the RunAtLoad of remindd and mobiletimerd (#740).
 // v27 kept com.apple.fileindexerd, which crash-loops on ENODEV during boot.
 // v28 kept lskdd, v29 followed, v30 keeps iCloud backup, media cloud and iCloud mail on demand;
-// v31 keeps iMessage/FaceTime account services and DeviceCheck on demand.
+// v31 keeps iMessage/FaceTime account services and DeviceCheck on demand; v32-v33 lower the
+// background priority of sync and indexing daemons; v34 keeps Siri's voice trigger and speech
+// synthesis daemons (corespeechd, sirittsd) on demand so "Hey Siri" can wake the assistant.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v28\n", "p1-2-v29\n", "p1-2-v30\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v28\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v31\n", "p1-2-v32\n", "p1-2-v33\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -1128,6 +1130,113 @@ func TestSharingdServesTheShareSheet(t *testing.T) {
 	}
 	if _, off := disabled["com.apple.sharingd"]; off {
 		t.Error("sharingd still disabled on a root that had it so")
+	}
+}
+
+// corespeechd and sirittsd are not disabled: CoreSpeech runs the "Hey Siri" voice trigger and
+// sirittsd speaks Siri's replies. Old roots get them back from disabled.plist. The cache keeps
+// both with their Mach services; corespeechd keeps RunAtLoad so the wake-word listener is armed
+// from boot, while sirittsd stays on demand.
+func TestSiriVoiceWakeDaemons(t *testing.T) {
+	labels := []string{"com.apple.corespeechd", "com.apple.sirittsd"}
+	disabledSet := map[string]bool{}
+	for _, l := range launchdDisabledLabels {
+		disabledSet[l] = true
+	}
+	reenabledSet := map[string]bool{}
+	for _, l := range launchdReenabledLabels {
+		reenabledSet[l] = true
+	}
+	for _, label := range labels {
+		if disabledSet[label] {
+			t.Errorf("%s is still in launchdDisabledLabels", label)
+		}
+		if !reenabledSet[label] {
+			t.Errorf("%s is missing from launchdReenabledLabels", label)
+		}
+	}
+
+	// Old roots with the daemons disabled get them cleared by disableDaemons.
+	db := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
+	if err := os.MkdirAll(db, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old, err := plist.MarshalIndent(map[string]any{
+		"com.apple.corespeechd": true,
+		"com.apple.sirittsd":    true,
+		"com.example.kept":      true,
+	}, plist.XMLFormat, "\t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableDaemons(db, false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disabled map[string]any
+	if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range labels {
+		if _, off := disabled[label]; off {
+			t.Errorf("%s still in disabled.plist after disableDaemons", label)
+		}
+	}
+	if disabled["com.example.kept"] != true {
+		t.Error("unrelated disabled override was lost")
+	}
+
+	// The pruned cache keeps both jobs with their Mach services, without eager start keys.
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(xpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	jobs := map[string]any{}
+	for _, label := range labels {
+		jobs["/System/Library/LaunchDaemons/"+label+".plist"] = map[string]any{
+			"Label":            label,
+			"ProgramArguments": []any{"/usr/libexec/" + label},
+			"MachServices":     map[string]any{label: true},
+			"RunAtLoad":        true,
+			"KeepAlive":        true,
+			"LaunchEvents":     map[string]any{"com.apple.xpc.launchd.event": true},
+		}
+	}
+	if err := writePlist(filepath.Join(xpc, "launchd.plist"), map[string]any{"LaunchDaemons": jobs}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatal(err)
+	}
+	pruned, _ := readDict(t, filepath.Join(xpc, "launchd.plist"))["LaunchDaemons"].(map[string]any)
+	for _, label := range labels {
+		key := "/System/Library/LaunchDaemons/" + label + ".plist"
+		job, ok := pruned[key].(map[string]any)
+		if !ok {
+			t.Fatalf("%s pruned out of the launchd cache", label)
+		}
+		if job["MachServices"].(map[string]any)[label] != true {
+			t.Errorf("%s lost its Mach service", label)
+		}
+		if label == "com.apple.corespeechd" {
+			if job["RunAtLoad"] != true {
+				t.Error("corespeechd lost RunAtLoad; the voice trigger would not be listening at boot")
+			}
+		} else if _, present := job["RunAtLoad"]; present {
+			t.Errorf("%s kept RunAtLoad; speech synthesis should start on demand", label)
+		}
+		for _, eager := range []string{"KeepAlive", "LaunchEvents"} {
+			if _, present := job[eager]; present {
+				t.Errorf("%s kept eager key %s", label, eager)
+			}
+		}
 	}
 }
 
