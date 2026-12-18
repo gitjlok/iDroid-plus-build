@@ -656,6 +656,22 @@ static void sep_keybag_save_locked() {
   sep_store_write_atomic(store, buf, sizeof buf);
 }
 
+// 经 SEP mailbox 的 scrd 端点读取密码类凭据（类型 5 优先，其次类型 13）。
+static bool sep_scrd_get_passcode(const uint8_t id[sep::kCredentialIdSize],
+                                  std::vector<uint8_t>& out) {
+  static constexpr uint32_t kTypes[2] = {sep::kCredTypePasscode, sep::kCredTypePasscodeAlt};
+  for (uint32_t type : kTypes) {
+    std::vector<uint8_t> req(sep::kCredentialIdSize + 4);
+    memcpy(req.data(), id, sep::kCredentialIdSize);
+    memcpy(req.data() + sep::kCredentialIdSize, &type, 4);
+    if (sep_transact(sep::kEndpointScrd, sep::kScrdGet, req.data(), req.size(), out) == sep::kOk &&
+        !out.empty())
+      return true;
+  }
+  out.clear();
+  return false;
+}
+
 // 将 Enclave 可变状态（sars 代次、ART 水位、xART 条目）原子写入数据卷。调用方须持有 SEP 锁。
 static void sep_enclave_save_locked() {
   std::string store;
@@ -4462,12 +4478,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             std::vector<uint8_t> handle;
             if (!sep_guest_read(ptr, len, handle, sep::kCredentialIdSize))
               return kIOReturnBadArgument;
-            shm::Hold hold(g_sep->lock);
-            uint8_t buf[sep::kCredentialMaxBytes];
-            size_t n = 0;
-            if (!sep_enclave().vault().get_passcode(handle.data(), buf, sizeof buf, n))
-              return aks::kReturnCredentialNotFound;
-            secret.assign(buf, buf + n);
+            std::vector<uint8_t> cred;
+            if (!sep_scrd_get_passcode(handle.data(), cred)) return aks::kReturnCredentialNotFound;
+            secret = std::move(cred);
             return int32_t{0};
           }
           if (!sep_guest_read(ptr, len, secret, sep::kMaxPasscode)) return kIOReturnBadArgument;
@@ -4506,14 +4519,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (pr) { out.ret = pr; return true; }
         std::vector<uint8_t> secret = vr.secret;
         if (vr.has_acm_handle && secret.empty()) {
-          shm::Hold hold(g_sep->lock);
-          uint8_t buf[sep::kCredentialMaxBytes];
-          size_t n = 0;
-          if (!sep_enclave().vault().get_passcode(vr.acm_handle, buf, sizeof buf, n)) {
+          std::vector<uint8_t> cred;
+          if (!sep_scrd_get_passcode(vr.acm_handle, cred)) {
             out.ret = aks::kReturnCredentialNotFound;
             return true;
           }
-          secret.assign(buf, buf + n);
+          secret = std::move(cred);
         }
         {
           shm::Hold hold(g_sep->keybag_lock);
@@ -4536,17 +4547,19 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         inband_out = kUuidSize;
         memcpy(obytes.data(), uuid, kUuidSize);
       } else if (cls == "AppleKeyStore" && selector == 10 && !inband.empty() && inband.size() <= 64) {
-        // aks_wrap_key(key, class, handle) -> wrapped key, class. 软件 SEP：用设备根派生的
-        // 流密钥加密 key，并把保护类、密钥标识与 MAC 一起封入；只有同一设备、同一保护类、
-        // 且封包未被篡改时才能解封（selector 11）。旧的纯标记 'IDKW' 格式仍可读以保持兼容。
+        // aks_wrap_key(key, class, handle) -> wrapped key, class. 软件 SEP：经 mailbox 的
+        // sks 端点用设备根封装 key（保护类、密钥标识与 MAC 一起封入），只有同一设备、
+        // 同一保护类且封包未被篡改时才能解封（selector 11）。旧 'IDKW' 格式仍可读。
         const uint32_t key_class = scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0;
-        uint8_t entropy[sep::kKeySize];
-        sep_random(entropy, sizeof entropy);  // 统一走 SEP 的 TRNG（与真实单 TRNG 一致）
-        sep::Drbg rng;
-        rng.reseed(entropy, sizeof entropy);
+        std::vector<uint8_t> req(4 + inband.size());
+        memcpy(req.data(), &key_class, 4);
+        memcpy(req.data() + 4, inband.data(), inband.size());
         std::vector<uint8_t> sealed;
-        sep::seal(sep_device_root(), key_class, reinterpret_cast<const uint8_t*>(inband.data()),
-                  inband.size(), rng, sealed);
+        if (sep_transact(sep::kEndpointSks, sep::kSksWrap, req.data(), req.size(), sealed) !=
+            sep::kOk) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
         if (inband_out < sealed.size()) {
           // 调用方只留了旧纯标记格式的缓冲：退回兼容格式，避免破坏只按旧大小分配的 guest。
           if (inband_out < 8 + inband.size()) { out.ret = kIOReturnNoSpace; return true; }
@@ -4565,11 +4578,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         uint32_t magic = 0;
         if (inband.size() >= 4) memcpy(&magic, inband.data(), 4);
         if (magic == sep::kSealedMagic) {
-          // 新的 SEP 认证封包：校验设备根、保护类与 MAC 后解封。
+          // 新的 SEP 认证封包：经 mailbox 的 sks 端点校验设备根、保护类与 MAC 后解封。
+          std::vector<uint8_t> req(4 + inband.size());
+          memcpy(req.data(), &cls_wanted, 4);
+          memcpy(req.data() + 4, inband.data(), inband.size());
           std::vector<uint8_t> plain;
-          const int32_t r = sep::unseal(sep_device_root(), cls_wanted,
-                                        reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), plain);
-          if (r != sep::kOk) { out.ret = kIOReturnBadArgument; return true; }
+          if (sep_transact(sep::kEndpointSks, sep::kSksUnwrap, req.data(), req.size(), plain) !=
+              sep::kOk) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
           if (inband_out < plain.size()) { out.ret = kIOReturnNoSpace; return true; }
           inband_out = static_cast<uint32_t>(plain.size());
           obytes.assign(plain.begin(), plain.end());
@@ -4767,14 +4785,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (inband_out < 21) { out.ret = kIOReturnBadArgument; return true; }
           inband_out = 21;
           obytes.assign(21, 0);
-          uint8_t ctx_id[sep::kCredentialIdSize];
-          int32_t cr = 0;
-          {
-            shm::Hold hold(g_sep->lock);
-            cr = sep_enclave().vault().create(sep_enclave().rng(), ctx_id);
+          std::vector<uint8_t> scrd_out;
+          const int32_t cr =
+              sep_transact(sep::kEndpointScrd, sep::kScrdCreate, nullptr, 0, scrd_out);
+          if (cr != sep::kOk || scrd_out.size() != sep::kCredentialIdSize) {
+            out.ret = kIOReturnNoMemory;
+            return true;
           }
-          if (cr) { out.ret = kIOReturnNoMemory; return true; }
-          memcpy(obytes.data(), ctx_id, sizeof ctx_id);  // 上下文标识来自 SEP TRNG
+          memcpy(obytes.data(), scrd_out.data(), sep::kCredentialIdSize);  // 标识来自 SEP
         } else if (selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4)) {
           // The commands of the client library (ACMLib's LibCall_*, by the id at +4; the
           // library's own code says which reply it reads).
@@ -4792,16 +4810,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             case 0x01: {
               // ACMContextCreateLegacy：16 字节句柄 + 1 字节标志（17 字节）。
               if (inband_out < 17) { out.ret = kIOReturnBadArgument; return true; }
-              uint8_t ctx_id[sep::kCredentialIdSize];
-              int32_t cr = 0;
-              {
-                shm::Hold hold(g_sep->lock);
-                cr = sep_enclave().vault().create(sep_enclave().rng(), ctx_id);
+              std::vector<uint8_t> scrd_out;
+              const int32_t cr =
+                  sep_transact(sep::kEndpointScrd, sep::kScrdCreate, nullptr, 0, scrd_out);
+              if (cr != sep::kOk || scrd_out.size() != sep::kCredentialIdSize) {
+                out.ret = kIOReturnNoMemory;
+                return true;
               }
-              if (cr) { out.ret = kIOReturnNoMemory; return true; }
               inband_out = 17;
               obytes.assign(17, 0);
-              memcpy(obytes.data(), ctx_id, sizeof ctx_id);
+              memcpy(obytes.data(), scrd_out.data(), sep::kCredentialIdSize);
               break;
             }
             case 0x16:
@@ -4813,9 +4831,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             case 0x02: {
               // ACMContextDelete(handle): drop the context and its credentials.
               if (inband.size() >= 8 + sep::kCredentialIdSize) {
-                shm::Hold hold(g_sep->lock);
-                sep_enclave().vault().remove(
-                    reinterpret_cast<const uint8_t*>(inband.data() + 8));
+                std::vector<uint8_t> scrd_out;
+                sep_transact(sep::kEndpointScrd, sep::kScrdDelete,
+                             reinterpret_cast<const uint8_t*>(inband.data() + 8),
+                             sep::kCredentialIdSize, scrd_out);
               }
               inband_out = 0;
               break;
@@ -4921,14 +4940,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 out.ret = kIOReturnBadArgument;
                 return true;
               }
-              bool ok = false;
-              {
-                shm::Hold hold(g_sep->lock);
-                ok = sep_enclave().vault().set(
-                    reinterpret_cast<const uint8_t*>(inband.data() + 8), type,
-                    reinterpret_cast<const uint8_t*>(inband.data() + 32), len);
+              std::vector<uint8_t> req(sep::kCredentialIdSize + 4 + len);
+              memcpy(req.data(), inband.data() + 8, sep::kCredentialIdSize);
+              memcpy(req.data() + sep::kCredentialIdSize, &type, 4);
+              if (len) memcpy(req.data() + sep::kCredentialIdSize + 4, inband.data() + 32, len);
+              std::vector<uint8_t> scrd_out;
+              if (sep_transact(sep::kEndpointScrd, sep::kScrdSet, req.data(), req.size(),
+                               scrd_out) != sep::kOk) {
+                out.ret = kIOReturnBadArgument;
+                return true;
               }
-              if (!ok) { out.ret = kIOReturnBadArgument; return true; }
               inband_out = 0;
               break;
             }
@@ -5007,10 +5028,23 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                   // 属性查询保持 fail-closed：返回 0 长度。
                   found = false;
                 } else {
-                  shm::Hold hold(g_sep->lock);
-                  const sep::CredentialVault& vault = sep_enclave().vault();
-                  found = (type && vault.get(id, type, data, sizeof data, n)) ||
-                          vault.get_passcode(id, data, sizeof data, n);
+                  if (type) {
+                    std::vector<uint8_t> req(sep::kCredentialIdSize + 4);
+                    memcpy(req.data(), id, sep::kCredentialIdSize);
+                    memcpy(req.data() + sep::kCredentialIdSize, &type, 4);
+                    std::vector<uint8_t> scrd_out;
+                    if (sep_transact(sep::kEndpointScrd, sep::kScrdGet, req.data(), req.size(),
+                                     scrd_out) == sep::kOk &&
+                        scrd_out.size() <= sizeof data) {
+                      n = scrd_out.size();
+                      if (n) memcpy(data, scrd_out.data(), n);
+                      found = true;
+                    }
+                  }
+                  if (!found) {
+                    shm::Hold hold(g_sep->lock);
+                    found = sep_enclave().vault().get_passcode(id, data, sizeof data, n);
+                  }
                 }
               }
               if (found) {

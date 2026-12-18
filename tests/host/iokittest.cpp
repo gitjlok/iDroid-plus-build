@@ -1465,6 +1465,104 @@ static void test_sep_state_file() {
   expect("SEP state: read-only query keeps record unchanged", file == before, 1);
 }
 
+// 系统侧 ↔ SEP mailbox 桥接：ACM 写入的凭据可经 scrd 端点读到，scrd 写入的凭据可被 ACM
+// 读回；AppleKeyStore selector 10 的封包能被 sks 端点解封，sks 的封包也能被 selector 11 解封。
+static void test_sep_mailbox_bridge() {
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleCredentialManager</string></dict>");
+  put32(type, 0);
+  const uint64_t iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const uint64_t node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  const uint64_t acm = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  std::string kmatch;
+  putCStr(kmatch, "<dict><key>IOProviderClass</key><string>AppleKeyStore</string></dict>");
+  const uint64_t kiter = ask_port(2804, mig::Kobj::kIoObject, 0, kmatch);
+  const uint64_t knode = ask_port(2802, mig::Kobj::kIoIterator, kiter);
+  const uint64_t aks = ask_port(2862, mig::Kobj::kIoObject, knode, type);
+  expect("mailbox bridge: open services", acm != ~0ull && aks != ~0ull, 1);
+  if (acm == ~0ull || aks == ~0ull) return;
+
+  auto cmd = [](uint8_t id) {
+    return std::string("DRCS") + static_cast<char>(id) + std::string("\0\0\x02", 3);
+  };
+  std::string reply, logged;
+  expect("mailbox bridge: create ACM context", acm_call(acm, cmd(0x24), 21, reply, logged), 0);
+  const std::string created = inbandFrom(reply);
+  uint8_t ctx[16] = {};
+  if (created.size() >= 16) memcpy(ctx, created.data(), 16);
+  std::string set = cmd(0x28);
+  set.append(reinterpret_cast<const char*>(ctx), 16);
+  put32(set, 5);  // kCredTypePasscode
+  put32(set, 6);
+  set.append("abcdef", 6);
+  expect("mailbox bridge: ACM stores credential", acm_call(acm, set, 0, reply, logged), 0);
+
+  // 经 scrd 端点读 ACM 写入的凭据。
+  uint32_t cred_type = idroid::sep::kCredTypePasscode;
+  std::vector<uint8_t> req(20);
+  memcpy(req.data(), ctx, 16);
+  memcpy(req.data() + 16, &cred_type, 4);
+  std::vector<uint8_t> out;
+  expect("mailbox bridge: scrd reads ACM credential",
+         iokit::sep_transact(idroid::sep::kEndpointScrd, idroid::sep::kScrdGet, req.data(),
+                             req.size(), out),
+         0);
+  expect("mailbox bridge: credential bytes match",
+         out.size() == 6 && memcmp(out.data(), "abcdef", 6) == 0, 1);
+
+  // 反向：经 scrd 创建上下文并写凭据，ACM 0x29 读回。
+  expect("mailbox bridge: scrd creates context",
+         iokit::sep_transact(idroid::sep::kEndpointScrd, idroid::sep::kScrdCreate, nullptr, 0,
+                             out),
+         0);
+  expect("mailbox bridge: scrd context id length", out.size(), size_t{16});
+  uint8_t ctx2[16] = {};
+  if (out.size() == 16) memcpy(ctx2, out.data(), 16);
+  std::vector<uint8_t> set2(20);
+  memcpy(set2.data(), ctx2, 16);
+  memcpy(set2.data() + 16, &cred_type, 4);
+  set2.insert(set2.end(), {'x', 'y', 'z'});
+  expect("mailbox bridge: scrd writes credential",
+         iokit::sep_transact(idroid::sep::kEndpointScrd, idroid::sep::kScrdSet, set2.data(),
+                             set2.size(), out),
+         0);
+  std::string get = cmd(0x29);
+  get.append(reinterpret_cast<const char*>(ctx2), 16);
+  put32(get, cred_type);
+  expect("mailbox bridge: ACM reads scrd credential", acm_call(acm, get, 16, reply, logged), 0);
+  expect("mailbox bridge: ACM returns scrd bytes", inbandFrom(reply) == "xyz" ? 0 : -1, 0);
+
+  // AKS selector 10 封包 → sks 端点解封；sks 封包 → selector 11 解封。
+  const uint8_t key[16] = {'B', 'R', 'I', 'D', 'G', 'E', '_', 'K', 'E', 'Y', '_', '0', '1', '2', '3', '4'};
+  auto w = call_method(aks, 10, {0, 10, 0}, key, sizeof key, 128, 1);
+  expect("mailbox bridge: AKS wrap", w.ret, 0);
+  const std::string wpay(w.payload.begin(), w.payload.end());
+  const std::string sealed = inbandFrom(wpay);
+  expect("mailbox bridge: AKS wrap returned sealed blob", sealed.empty() ? 0 : 1, 1);
+  std::vector<uint8_t> ureq(4 + sealed.size());
+  const uint32_t key_class = 10;
+  memcpy(ureq.data(), &key_class, 4);
+  memcpy(ureq.data() + 4, sealed.data(), sealed.size());
+  expect("mailbox bridge: sks unwraps AKS blob",
+         iokit::sep_transact(idroid::sep::kEndpointSks, idroid::sep::kSksUnwrap, ureq.data(),
+                             ureq.size(), out),
+         0);
+  expect("mailbox bridge: sks returns original key",
+         out.size() == sizeof key && memcmp(out.data(), key, sizeof key) == 0, 1);
+
+  std::vector<uint8_t> wreq(4 + sizeof key);
+  memcpy(wreq.data(), &key_class, 4);
+  memcpy(wreq.data() + 4, key, sizeof key);
+  expect("mailbox bridge: sks wraps key",
+         iokit::sep_transact(idroid::sep::kEndpointSks, idroid::sep::kSksWrap, wreq.data(),
+                             wreq.size(), out),
+         0);
+  const auto uw = call_method(aks, 11, {0, 10}, out.data(), out.size(), 128, 0);
+  expect("mailbox bridge: AKS unwraps sks blob", uw.ret, 0);
+  const std::string upay(uw.payload.begin(), uw.payload.end());
+  expect("mailbox bridge: AKS returns original key", inbandFrom(upay) == std::string(reinterpret_cast<const char*>(key), sizeof key) ? 0 : -1, 0);
+}
+
 // ACM 凭据上下文与软件 keybag 一样在进程间共享：子进程创建上下文并写入密码凭据，
 // 父进程用该 16 字节句柄走 AppleKeyStore selector 15 的 options bit2 路径设置密码。
 static void test_acm_vault_across_processes() {
@@ -1857,6 +1955,7 @@ int main() {
   test_aks_ref_key_dispatch();
   test_sep_state_across_processes();
   test_sep_state_file();
+  test_sep_mailbox_bridge();
   test_acm_vault_across_processes();
 
   // Battery interest registration must succeed when the battery link is enabled even
