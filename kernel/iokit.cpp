@@ -595,7 +595,8 @@ static void sep_ensure_init() {
       while ((n = fread(chunk, 1, sizeof chunk, f)) > 0 && buf.size() < (64u << 10))
         buf.insert(buf.end(), chunk, chunk + n);
       fclose(f);
-      if (buf.size() == sep::Enclave::kStateRecordSize) {
+      if (buf.size() == sep::Enclave::kStateRecordSize ||
+          buf.size() == sep::Enclave::kLegacyStateRecordSize) {
         reinterpret_cast<sep::Enclave*>(g_sep->enclave)->restore_state(buf.data(), buf.size());
       }
     }
@@ -624,6 +625,27 @@ static bool sep_random_bridge(uint8_t* dst, size_t len) {
   sep_random(dst, len);
   return true;
 }
+// ref-key 登记表桥接：AppleKeyStore selector 43 的创建/访问/删除都经 sks 端点落到 SEP。
+static int32_t sep_key_op(uint8_t op, const uint8_t* id) {
+  std::vector<uint8_t> out;
+  const int32_t r = sep_transact(sep::kEndpointSks, op, id, sep::Enclave::kKeyIdSize, out);
+  if (r == sep::kOk) return aks::kReturnSuccess;
+  if (r == sep::kNotFound) return aks::kReturnNotFound;
+  if (r == sep::kBadArgument) return aks::kReturnBadArgument;
+  return aks::kReturnError;
+}
+class SepKeyRegistry final : public aks::RefKeyRegistry {
+ public:
+  int32_t register_key(const uint8_t id[aks::kRefKeyIdSize]) override {
+    return sep_key_op(sep::kSksKeyRegister, id);
+  }
+  int32_t check_key(const uint8_t id[aks::kRefKeyIdSize]) override {
+    return sep_key_op(sep::kSksKeyCheck, id);
+  }
+  int32_t revoke_key(const uint8_t id[aks::kRefKeyIdSize]) override {
+    return sep_key_op(sep::kSksKeyRevoke, id);
+  }
+};
 static uint64_t sep_now_seconds() {
   struct timespec ts {};
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -4677,9 +4699,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         std::vector<uint8_t> resp;
         bool passcode_set = false, passcode_unlocked = true;
         sep_keybag_access(passcode_set, passcode_unlocked);
+        SepKeyRegistry key_registry;
         int32_t r = aks::ref_key_method(sep_device_root(), static_cast<int32_t>(scalars[0]),
                                         reinterpret_cast<const uint8_t*>(inband.data()), inband.size(),
-                                        resp, sep_random_bridge, passcode_set, passcode_unlocked);
+                                        resp, sep_random_bridge, passcode_set, passcode_unlocked,
+                                        &key_registry);
         if (r) {
           ILOG(kMissing, "AppleKeyStore ref_key -> %#x (in %zu)", r, inband.size());
           out.ret = r;

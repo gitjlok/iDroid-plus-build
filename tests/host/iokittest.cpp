@@ -1979,6 +1979,93 @@ static void test_acl_passcode_gate() {
   munmap(mem, 64);
 }
 
+// ref-key 吊销：selector 43 创建登记、删除吊销，删除后旧 ref-key blob 与旧密文都不能再用，
+// 吊销记录经 sks 端点写入 SEP 持久化状态（重启后仍生效），重复删除返回 NotFound。
+static void test_refkey_revocation() {
+  constexpr int32_t kNotFound = static_cast<int32_t>(0xe00002f0);
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleKeyStore</string></dict>");
+  put32(type, 0);
+  const uint64_t iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const uint64_t node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  const uint64_t conn = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  expect("refkey revoke: open AppleKeyStore", conn != ~0ull, 1);
+  if (conn == ~0ull) return;
+
+  using namespace aks;
+  auto der_s = [](const char* s) { std::vector<uint8_t> v; write_utf8(v, s); return v; };
+  auto der_i = [](int64_t n) { std::vector<uint8_t> v; write_int(v, n); return v; };
+  auto der_o = [](const uint8_t* p, size_t n) { std::vector<uint8_t> v; write_octet(v, p, n); return v; };
+  auto der_d = [](std::vector<std::pair<const char*, std::vector<uint8_t>>> kvs) {
+    std::vector<std::vector<uint8_t>> es;
+    for (const auto& kv : kvs)
+      es.push_back(make_dict_entry(kv.first, kv.second.data(), kv.second.size()));
+    std::vector<uint8_t> out;
+    write_dict(out, std::move(es));
+    return out;
+  };
+  const auto open_acl = der_d({{"dacl", {0x01, 0x01, 0xff}}});
+  const auto ed = der_d({{"acl", open_acl}});
+  const auto create_in = der_d({{"o", der_s("oc")}, {"bc", der_i(10)}, {"kt", der_i(0)}, {"ed", ed}});
+  auto c_rep = call_method(conn, 43, {0}, create_in.data(), create_in.size(), 4096);
+  expect("refkey revoke: create succeeds", c_rep.ret, 0);
+  uint32_t blob_len = 0;
+  if (c_rep.payload.size() >= 4) memcpy(&blob_len, c_rep.payload.data(), 4);
+  std::vector<uint8_t> blob;
+  if (c_rep.ret == 0 && 4 + blob_len <= c_rep.payload.size())
+    blob.assign(c_rep.payload.begin() + 4, c_rep.payload.begin() + 4 + blob_len);
+  expect("refkey revoke: blob payload present", blob.empty() ? 0 : 1, 1);
+
+  const uint8_t secret[16] = {'r', 'e', 'v', 'o', 'k', 'e', '_', 'k', 'e', 'y', '_', '1', '6', 'b', 'y', '!'};
+  const auto enc_in = der_d({{"o", der_s("oe")}, {"rk", blob}, {"d", der_o(secret, sizeof secret)}});
+  auto e_rep = call_method(conn, 43, {0}, enc_in.data(), enc_in.size(), 4096);
+  expect("refkey revoke: encrypt before delete succeeds", e_rep.ret, 0);
+  uint32_t cipher_len = 0;
+  if (e_rep.payload.size() >= 4) memcpy(&cipher_len, e_rep.payload.data(), 4);
+  std::vector<uint8_t> cipher;
+  if (e_rep.ret == 0 && 4 + cipher_len <= e_rep.payload.size())
+    cipher.assign(e_rep.payload.begin() + 4, e_rep.payload.begin() + 4 + cipher_len);
+  const auto dec_in = der_d({{"o", der_s("od")}, {"rk", blob}, {"d", cipher}});
+  expect("refkey revoke: decrypt before delete succeeds",
+         call_method(conn, 43, {0}, dec_in.data(), dec_in.size(), 4096).ret, 0);
+
+  // 创建已在 SEP 登记：sks 端点查询为有效。
+  ParsedRefKey parsed;
+  expect("refkey revoke: parse blob key id",
+         blob.empty() ? 0 : parse_ref_key_blob({blob.data(), blob.size()}, parsed, false, true), 0);
+  std::vector<uint8_t> sep_out;
+  expect("refkey revoke: key registered through sks endpoint",
+         iokit::sep_transact(idroid::sep::kEndpointSks, idroid::sep::kSksKeyCheck, parsed.key_id,
+                             sizeof parsed.key_id, sep_out),
+         0);
+
+  // 删除：SEP 吊销该 key id，旧 blob 不能再加密或解密，重复删除返回 NotFound。
+  const auto del_in = der_d({{"o", der_s("odel")}, {"rk", blob}});
+  expect("refkey revoke: delete succeeds",
+         call_method(conn, 43, {0}, del_in.data(), del_in.size(), 128).ret, 0);
+  expect("refkey revoke: sks check reports revoked",
+         iokit::sep_transact(idroid::sep::kEndpointSks, idroid::sep::kSksKeyCheck, parsed.key_id,
+                             sizeof parsed.key_id, sep_out),
+         idroid::sep::kNotFound);
+  expect("refkey revoke: decrypt with deleted key refused",
+         call_method(conn, 43, {0}, dec_in.data(), dec_in.size(), 4096).ret, kNotFound);
+  expect("refkey revoke: encrypt with deleted key refused",
+         call_method(conn, 43, {0}, enc_in.data(), enc_in.size(), 4096).ret, kNotFound);
+  expect("refkey revoke: second delete returns NotFound",
+         call_method(conn, 43, {0}, del_in.data(), del_in.size(), 128).ret, kNotFound);
+
+  // 状态记录已写入数据卷，尺寸为最新固定封包。
+  const std::string store = std::string(path::root()) + "/private/var/db/idroid/sep-state.bin";
+  size_t fsize = 0;
+  if (FILE* f = fopen(store.c_str(), "rb")) {
+    fseek(f, 0, SEEK_END);
+    fsize = static_cast<size_t>(ftell(f));
+    fclose(f);
+  }
+  expect("refkey revoke: state record persisted", fsize,
+         idroid::sep::Enclave::kStateRecordSize);
+}
+
 static void test_surface_copyout() {
   std::string match;
   putCStr(match, "<dict><key>IOProviderClass</key><string>IOSurfaceRoot</string></dict>");
@@ -2255,6 +2342,7 @@ int main() {
   test_touch_startup();
   test_keystore();
   test_aks_ref_key_dispatch();
+  test_refkey_revocation();
   test_sep_state_across_processes();
   test_sep_state_file();
   test_sep_mailbox_bridge();

@@ -358,7 +358,13 @@ inline constexpr uint8_t kEndpointScrd = 6;
 inline constexpr uint8_t kEndpointXart = 7;
 
 // 业务端点 opcode（软件 Enclave 的建模接口；真实端点内部 opcode 未公开，不冒充真机编号）。
-enum SksOp : uint8_t { kSksWrap = 1, kSksUnwrap = 2 };
+enum SksOp : uint8_t {
+  kSksWrap = 1,         // class(u32) + plain -> sealed
+  kSksUnwrap = 2,       // class(u32) + sealed -> plain
+  kSksKeyRegister = 3,  // key_id(16B)：登记 ref-key 为有效
+  kSksKeyRevoke = 4,    // key_id(16B)：吊销（删除后旧 blob / 旧密文失效）
+  kSksKeyCheck = 5,     // key_id(16B) -> kOk / kNotFound（已吊销）
+};
 enum ScrdOp : uint8_t {
   kScrdCreate = 1,         // -> 16B 新上下文标识
   kScrdSet = 2,            // id + type(u32) + data
@@ -864,11 +870,22 @@ class Enclave {
   // 恢复失败时保持当前状态不变。sars 摘要水位也会恢复，因此重放上一次摘要跨重启同样被拒。
   static constexpr size_t kXartSlotSize =
       1 + kXartMaxName + 4 + 4 + (kXartMaxData + kSealedOverhead);
-  static constexpr size_t kStatePayloadSize =
+  // ref-key 登记表：创建时登记为有效、删除时改为已吊销（保留墓碑），随 SEP 状态一起持久化。
+  static constexpr size_t kKeyIdSize = 16;
+  static constexpr size_t kMaxKeyRecords = 32;
+  struct KeyRecord {
+    uint8_t id[kKeyIdSize];  // ref-key 的 16 字节 key id
+    uint8_t state;           // 0 空、1 有效、2 已吊销
+  };
+  static constexpr size_t kKeyRecordSize = kKeyIdSize + 1;
+  static constexpr size_t kStatePayloadSizeV1 =
       8 + 4 + 8 + 1 + kDigestSize +              // magic, version, sars counter, has_last, last
       4 + kDigestSize + 1 + kDigestSize + 1 + kDigestSize +  // art_seen
       4 +                                        // xart used mask
       kXartMaxEntries * kXartSlotSize;
+  static constexpr size_t kStatePayloadSize =
+      kStatePayloadSizeV1 + kMaxKeyRecords * kKeyRecordSize;
+  static constexpr size_t kLegacyStateRecordSize = kStatePayloadSizeV1 + kSealedOverhead;
   static constexpr size_t kStateRecordSize = kStatePayloadSize + kSealedOverhead;
 
   void persist_state(std::vector<uint8_t>& out) const {
@@ -878,9 +895,9 @@ class Enclave {
       memcpy(p.data() + o, src, n);
       o += n;
     };
-    static constexpr char kMagic[8] = {'I', 'D', 'E', 'N', 'S', 'T', '0', '1'};
+    static constexpr char kMagic[8] = {'I', 'D', 'E', 'N', 'S', 'T', '0', '2'};
     put(kMagic, 8);
-    const uint32_t ver = 1;
+    const uint32_t ver = 2;
     put(&ver, 4);
     put(&sars_counter_, 8);
     const uint8_t has_last = sars_has_last_ ? 1 : 0;
@@ -910,15 +927,20 @@ class Enclave {
       put(&sealed_len, 4);
       put(e.sealed, kXartMaxData + kSealedOverhead);
     }
+    for (size_t i = 0; i < kMaxKeyRecords; ++i) {
+      put(keys_[i].id, kKeyIdSize);
+      put(&keys_[i].state, 1);
+    }
     Drbg unused;
     seal(root_, kStateKeyClass, p.data(), p.size(), unused, out);
   }
 
   bool restore_state(const uint8_t* in, size_t len) {
-    if (!in || len != kStateRecordSize) return false;
+    const bool v2 = len == kStateRecordSize;
+    if (!in || (!v2 && len != kLegacyStateRecordSize)) return false;
     std::vector<uint8_t> p;
     if (unseal(root_, kStateKeyClass, in, len, p) != kOk) return false;
-    if (p.size() != kStatePayloadSize) return false;
+    if (p.size() != (v2 ? kStatePayloadSize : kStatePayloadSizeV1)) return false;
     size_t o = 0;
     auto take = [&](void* dst, size_t n) {
       memcpy(dst, p.data() + o, n);
@@ -926,10 +948,10 @@ class Enclave {
     };
     char magic[8];
     take(magic, 8);
-    if (memcmp(magic, "IDENST01", 8) != 0) return false;
+    if (v2 ? memcmp(magic, "IDENST02", 8) != 0 : memcmp(magic, "IDENST01", 8) != 0) return false;
     uint32_t ver = 0;
     take(&ver, 4);
-    if (ver != 1) return false;
+    if (ver != (v2 ? 2u : 1u)) return false;
 
     uint64_t sars_counter = 0;
     take(&sars_counter, 8);
@@ -979,6 +1001,18 @@ class Enclave {
       e.plain_len = plain_len;
       e.sealed_len = sealed_len;
     }
+    KeyRecord keys[kMaxKeyRecords]{};
+    if (v2) {
+      for (size_t i = 0; i < kMaxKeyRecords; ++i) {
+        take(keys[i].id, kKeyIdSize);
+        take(&keys[i].state, 1);
+        if (keys[i].state > 2) return false;
+        if (keys[i].state == 0) {
+          for (size_t j = 0; j < kKeyIdSize; ++j)
+            if (keys[i].id[j] != 0) return false;  // 空槽必须全零，拒绝夹带数据
+        }
+      }
+    }
     if (o != p.size()) return false;
 
     // 全部校验通过后才整体替换，失败不污染当前状态；恢复本身不算一次新的状态变更。
@@ -987,6 +1021,7 @@ class Enclave {
     memcpy(sars_last_, sars_last, kDigestSize);
     art_seen_ = art;
     for (size_t i = 0; i < kXartMaxEntries; ++i) xart_[i] = tmp[i];
+    for (size_t i = 0; i < kMaxKeyRecords; ++i) keys_[i] = keys[i];
     state_generation_ = 0;
     return true;
   }
@@ -1219,8 +1254,57 @@ class Enclave {
     return h;
   }
 
-  // sks 端点：按保护类做带认证的密钥封装/解封，复用设备根与 Enclave TRNG。
+  // ref-key 登记表操作：未登记的 key id 视为旧版兼容密钥（可通过校验），
+  // 已吊销的 key id 不可再注册、不可再用于加解密；表格满时拒绝新的登记/墓碑。
+  int32_t key_op(uint8_t op, const uint8_t* id) {
+    size_t found = kMaxKeyRecords;
+    for (size_t i = 0; i < kMaxKeyRecords; ++i) {
+      if (keys_[i].state != 0 && memcmp(keys_[i].id, id, kKeyIdSize) == 0) {
+        found = i;
+        break;
+      }
+    }
+    if (op == kSksKeyCheck) {
+      if (found != kMaxKeyRecords && keys_[found].state == 2) return kNotFound;
+      return kOk;
+    }
+    if (op == kSksKeyRegister) {
+      if (found != kMaxKeyRecords) return keys_[found].state == 1 ? kOk : kNotFound;
+      for (size_t i = 0; i < kMaxKeyRecords; ++i) {
+        if (keys_[i].state == 0) {
+          memcpy(keys_[i].id, id, kKeyIdSize);
+          keys_[i].state = 1;
+          ++state_generation_;
+          return kOk;
+        }
+      }
+      return kNoResources;
+    }
+    // kSksKeyRevoke
+    if (found != kMaxKeyRecords) {
+      if (keys_[found].state == 2) return kNotFound;
+      keys_[found].state = 2;
+      ++state_generation_;
+      return kOk;
+    }
+    for (size_t i = 0; i < kMaxKeyRecords; ++i) {
+      if (keys_[i].state == 0) {
+        memcpy(keys_[i].id, id, kKeyIdSize);
+        keys_[i].state = 2;
+        ++state_generation_;
+        return kOk;
+      }
+    }
+    return kNoResources;
+  }
+
+  // sks 端点：按保护类做带认证的密钥封装/解封，复用设备根与 Enclave TRNG；
+  // 同时维护 ref-key 有效/吊销登记表，删除后旧 blob 与旧密文在重启后依然不可用。
   int32_t sks(uint8_t op, const uint8_t* in, size_t in_len, std::vector<uint8_t>& out) {
+    if (op == kSksKeyRegister || op == kSksKeyRevoke || op == kSksKeyCheck) {
+      if (!in || in_len != kKeyIdSize) return kBadArgument;
+      return key_op(op, in);
+    }
     if (!in || in_len < 4) return kBadArgument;
     uint32_t key_class = 0;
     memcpy(&key_class, in, 4);
@@ -1353,7 +1437,8 @@ class Enclave {
     uint8_t sealed[kXartMaxData + kSealedOverhead]{};
   };
   XartEntry xart_[kXartMaxEntries]{};
-  uint64_t state_generation_ = 0;  // sars/arts/xart 状态版本号，用于触发落盘
+  KeyRecord keys_[kMaxKeyRecords]{};
+  uint64_t state_generation_ = 0;  // sars/arts/xart/ref-key 登记表状态版本号，用于触发落盘
 };
 
 // ---- AppleKeyStore keybag 状态机（可单测）----------------------------------------------------

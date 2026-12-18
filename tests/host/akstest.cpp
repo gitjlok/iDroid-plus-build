@@ -851,6 +851,75 @@ int main() {
           "verify packed buffer with oversized slot is rejected");
   }
 
+  // 6. SEP ref-key registry hooks: create admits key id, delete revokes it and blocks reuse.
+  {
+    struct MockRegistry final : RefKeyRegistry {
+      std::vector<std::vector<uint8_t>> revoked;
+      int registrations = 0;
+      int32_t register_key(const uint8_t id[kRefKeyIdSize]) override {
+        for (const auto& r : revoked)
+          if (memcmp(r.data(), id, kRefKeyIdSize) == 0) return kReturnNotFound;
+        ++registrations;
+        return kReturnSuccess;
+      }
+      int32_t check_key(const uint8_t id[kRefKeyIdSize]) override {
+        for (const auto& r : revoked)
+          if (memcmp(r.data(), id, kRefKeyIdSize) == 0) return kReturnNotFound;
+        return kReturnSuccess;
+      }
+      int32_t revoke_key(const uint8_t id[kRefKeyIdSize]) override {
+        for (const auto& r : revoked)
+          if (memcmp(r.data(), id, kRefKeyIdSize) == 0) return kReturnNotFound;
+        revoked.emplace_back(id, id + kRefKeyIdSize);
+        return kReturnSuccess;
+      }
+    } reg;
+    const auto create = make_dict({
+        {"o", der_str("oc")}, {"bc", der_num(10)}, {"kt", der_num(0)}, {"ed", ed_empty}});
+    g_rng_seed = 0x33;
+    std::vector<uint8_t> rblob;
+    check(ref_key_method(test_root(), 0, create.data(), create.size(), rblob, fixed_rng, false,
+                         true, &reg) == kReturnSuccess &&
+              reg.registrations == 1 && !rblob.empty(),
+          "registry: create registers key id once");
+    ParsedRefKey rk;
+    check(parse_ref_key_blob({rblob.data(), rblob.size()}, rk, false, true) == kReturnSuccess,
+          "registry: parse created ref-key id");
+    const std::vector<uint8_t> msg = {1, 2, 3, 4, 5};
+    const auto renc = make_dict({{"o", der_str("oe")},
+                                 {"rk", rblob},
+                                 {"d", der_data(msg)}});
+    std::vector<uint8_t> rcipher;
+    check(ref_key_method(test_root(), 0, renc.data(), renc.size(), rcipher, fixed_rng, false, true,
+                         &reg) == kReturnSuccess,
+          "registry: encrypt with admitted key succeeds");
+    const auto rdec = make_dict({{"o", der_str("od")}, {"rk", rblob}, {"d", rcipher}});
+    std::vector<uint8_t> rplain;
+    check(ref_key_method(test_root(), 0, rdec.data(), rdec.size(), rplain, fixed_rng, false, true,
+                         &reg) == kReturnSuccess,
+          "registry: decrypt with admitted key succeeds");
+    const auto rdel = make_dict({{"o", der_str("odel")}, {"rk", rblob}});
+    std::vector<uint8_t> rout;
+    check(ref_key_method(test_root(), 0, rdel.data(), rdel.size(), rout, fixed_rng, false, true,
+                         &reg) == kReturnSuccess &&
+              reg.revoked.size() == 1 &&
+              memcmp(reg.revoked[0].data(), rk.key_id, kRefKeyIdSize) == 0,
+          "registry: delete revokes key id");
+    check(ref_key_method(test_root(), 0, rdec.data(), rdec.size(), rout, fixed_rng, false, true,
+                         &reg) == kReturnNotFound,
+          "registry: decrypt after delete returns NotFound");
+    check(ref_key_method(test_root(), 0, renc.data(), renc.size(), rout, fixed_rng, false, true,
+                         &reg) == kReturnNotFound,
+          "registry: encrypt after delete returns NotFound");
+    check(ref_key_method(test_root(), 0, rdel.data(), rdel.size(), rout, fixed_rng, false, true,
+                         &reg) == kReturnNotFound,
+          "registry: second delete returns NotFound");
+    g_rng_seed = 0x33;
+    check(ref_key_method(test_root(), 0, create.data(), create.size(), rout, fixed_rng, false,
+                         true, &reg) == kReturnNotFound,
+          "registry: recreating a revoked key id is refused");
+  }
+
   if (failures) {
     fprintf(stderr, "akstest: %d failed\n", failures);
     return 1;

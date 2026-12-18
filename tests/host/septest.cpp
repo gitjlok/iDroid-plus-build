@@ -778,6 +778,48 @@ int main() {
     check(sep.transact(kEndpointSks, kSksUnwrap, unwrap_req.data(), unwrap_req.size(), out) != kOk,
           "sks 跨保护类解封被拒");
 
+    // sks ref-key 登记表：未登记按旧版兼容放行，登记后有效，吊销后拒绝重新注册与访问。
+    {
+      Enclave reg(root);
+      uint8_t id1[Enclave::kKeyIdSize], id2[Enclave::kKeyIdSize], id3[Enclave::kKeyIdSize];
+      for (size_t i = 0; i < Enclave::kKeyIdSize; ++i) {
+        id1[i] = static_cast<uint8_t>(0xa0 + i);
+        id2[i] = static_cast<uint8_t>(0xb0 + i);
+        id3[i] = static_cast<uint8_t>(0xc0 + i);
+      }
+      check(reg.transact(kEndpointSks, kSksKeyCheck, id1, Enclave::kKeyIdSize, out) == kOk,
+            "sks 未登记 key id 按兼容放行");
+      check(reg.transact(kEndpointSks, kSksKeyRegister, id1, Enclave::kKeyIdSize - 1, out) == kBadArgument,
+            "sks 登记 key id 长度不符被拒");
+      check(reg.transact(kEndpointSks, kSksKeyRegister, id1, Enclave::kKeyIdSize, out) == kOk &&
+                reg.transact(kEndpointSks, kSksKeyCheck, id1, Enclave::kKeyIdSize, out) == kOk,
+            "sks 登记后 key id 有效");
+      check(reg.transact(kEndpointSks, kSksKeyRegister, id1, Enclave::kKeyIdSize, out) == kOk,
+            "sks 重复登记同一有效 key id 幂等");
+      check(reg.transact(kEndpointSks, kSksKeyRevoke, id1, Enclave::kKeyIdSize, out) == kOk &&
+                reg.transact(kEndpointSks, kSksKeyCheck, id1, Enclave::kKeyIdSize, out) == kNotFound,
+            "sks 吊销后 key id 返回 NotFound");
+      check(reg.transact(kEndpointSks, kSksKeyRegister, id1, Enclave::kKeyIdSize, out) == kNotFound,
+            "sks 已吊销 key id 不能重新登记");
+      check(reg.transact(kEndpointSks, kSksKeyRevoke, id1, Enclave::kKeyIdSize, out) == kNotFound,
+            "sks 重复吊销返回 NotFound");
+      check(reg.transact(kEndpointSks, kSksKeyRevoke, id2, Enclave::kKeyIdSize, out) == kOk &&
+                reg.transact(kEndpointSks, kSksKeyCheck, id2, Enclave::kKeyIdSize, out) == kNotFound,
+            "sks 可直接为未登记 key id 写吊销墓碑");
+      // 表格容量：已占 2 条（两条墓碑），再登记 30 条占满 32 条，之后新 key 报资源不足。
+      bool filled = true;
+      for (int i = 0; i < 30; ++i) {
+        uint8_t id[Enclave::kKeyIdSize];
+        for (size_t j = 0; j < Enclave::kKeyIdSize; ++j)
+          id[j] = static_cast<uint8_t>((i * 7 + j * 3 + 1) & 0xff);
+        id[0] = static_cast<uint8_t>(0x10 + i);
+        if (reg.transact(kEndpointSks, kSksKeyRegister, id, Enclave::kKeyIdSize, out) != kOk) filled = false;
+      }
+      check(filled, "sks 登记表可容纳 32 条记录");
+      check(reg.transact(kEndpointSks, kSksKeyRegister, id3, Enclave::kKeyIdSize, out) == kNoResources,
+            "sks 登记表满后新登记返回资源不足");
+    }
+
     // arts：读取当前票据，接受递增票据后拒绝重放。
     Art a;
     a.counter = 21;
@@ -953,6 +995,58 @@ int main() {
               cleared.transact(kEndpointXart, kXartList, nullptr, 0, out) == kOk && out.size() == 1 &&
               out[0] == 0,
           "删除后的状态记录恢复为空列表");
+
+    // ref-key 登记表随状态记录持久化：有效项恢复为有效，吊销墓碑恢复后仍拒绝该 key id。
+    Enclave keysep(root);
+    uint8_t live_id[Enclave::kKeyIdSize], dead_id[Enclave::kKeyIdSize];
+    for (size_t i = 0; i < Enclave::kKeyIdSize; ++i) {
+      live_id[i] = static_cast<uint8_t>(0x51 + i);
+      dead_id[i] = static_cast<uint8_t>(0x91 + i);
+    }
+    check(keysep.transact(kEndpointSks, kSksKeyRegister, live_id, Enclave::kKeyIdSize, out) == kOk &&
+              keysep.transact(kEndpointSks, kSksKeyRegister, dead_id, Enclave::kKeyIdSize, out) == kOk &&
+              keysep.transact(kEndpointSks, kSksKeyRevoke, dead_id, Enclave::kKeyIdSize, out) == kOk,
+          "持久化前登记有效 key 与吊销 key");
+    std::vector<uint8_t> krec;
+    keysep.persist_state(krec);
+    Enclave krestored(root);
+    check(krestored.restore_state(krec.data(), krec.size()), "含登记表的状态记录可恢复");
+    check(krestored.transact(kEndpointSks, kSksKeyCheck, live_id, Enclave::kKeyIdSize, out) == kOk,
+          "恢复后有效 key 仍有效");
+    check(krestored.transact(kEndpointSks, kSksKeyCheck, dead_id, Enclave::kKeyIdSize, out) ==
+              kNotFound,
+          "恢复后吊销墓碑仍生效");
+    check(krestored.transact(kEndpointSks, kSksKeyRegister, dead_id, Enclave::kKeyIdSize, out) ==
+              kNotFound,
+          "恢复后已吊销 key 仍不可重新登记");
+
+    // 兼容恢复旧版 v1 状态记录（IDENST01，无 ref-key 登记表）：登记表为空、其余状态正常。
+    {
+      std::vector<uint8_t> v1(Enclave::kStatePayloadSizeV1, 0);
+      memcpy(v1.data(), "IDENST01", 8);
+      const uint32_t v1_ver = 1;
+      memcpy(v1.data() + 8, &v1_ver, 4);
+      Drbg unused;
+      std::vector<uint8_t> old_rec;
+      seal(root, kStateKeyClass, v1.data(), v1.size(), unused, old_rec);
+      Enclave old_restored(root);
+      check(old_rec.size() == Enclave::kLegacyStateRecordSize &&
+                old_restored.restore_state(old_rec.data(), old_rec.size()),
+            "旧版 v1 状态记录可恢复");
+      check(old_restored.transact(kEndpointSks, kSksKeyCheck, live_id, Enclave::kKeyIdSize, out) ==
+                kOk,
+            "旧版记录恢复后登记表为空（兼容放行）");
+      // 用 v1 载荷但声称 v2 版本：版本与长度不匹配应被拒。
+      std::vector<uint8_t> v2hdr(Enclave::kStatePayloadSizeV1, 0);
+      memcpy(v2hdr.data(), "IDENST02", 8);
+      const uint32_t v2_ver = 2;
+      memcpy(v2hdr.data() + 8, &v2_ver, 4);
+      std::vector<uint8_t> bad_rec;
+      seal(root, kStateKeyClass, v2hdr.data(), v2hdr.size(), unused, bad_rec);
+      Enclave bad_restored(root);
+      check(!bad_restored.restore_state(bad_rec.data(), bad_rec.size()),
+            "版本与长度不匹配的旧尺寸记录被拒");
+    }
   }
 
   printf("SEP_TESTS_DONE failures=%d\n", failures);

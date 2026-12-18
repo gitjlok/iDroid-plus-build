@@ -572,13 +572,24 @@ inline int32_t unseal_payload(const sep::RootKeys& root, const ParsedRefKey& rk,
   return kReturnSuccess;
 }
 
+// SEP 侧 ref-key 登记接口（由 iokit 层经 sks 端点桥接到 Enclave 的持久化登记表）。
+// 返回 kReturnSuccess 表示允许，kReturnNotFound 表示该 key id 已被吊销。
+struct RefKeyRegistry {
+  virtual ~RefKeyRegistry() = default;
+  virtual int32_t register_key(const uint8_t id[kRefKeyIdSize]) = 0;
+  virtual int32_t check_key(const uint8_t id[kRefKeyIdSize]) = 0;
+  virtual int32_t revoke_key(const uint8_t id[kRefKeyIdSize]) = 0;
+};
+
 // Handles AppleKeyStore selector 43 (0x2b): input is a DER dictionary carrying operation "o"
 // and operation parameters; output is written to `out`. `root` is the SEP device root that
-// authenticates ref-key ciphertexts.
+// authenticates ref-key ciphertexts. When `registry` is non-null, created keys are admitted,
+// encrypted/decrypted keys must not be revoked, and "odel" revokes the key id durably.
 inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle*/,
                               const uint8_t* req_in, size_t in_len,
                               std::vector<uint8_t>& out, RandomFn rng = default_random,
-                              bool passcode_set = false, bool passcode_unlocked = true) {
+                              bool passcode_set = false, bool passcode_unlocked = true,
+                              RefKeyRegistry* registry = nullptr) {
   out.clear();
   const DerView req{req_in, in_len};
   if (!dict_validate(req)) return kReturnBadArgument;
@@ -594,8 +605,14 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
     if (!dict_find(req, "kt", kt_der) || !read_int(kt_der, key_type)) return kReturnBadArgument;
     if (!find_external_data(req, ed_der)) return kReturnBadArgument;
     uint8_t key_id[kRefKeyIdSize];
-    return build_ref_key_blob(key_class, key_type, ed_der, key_id, out, rng, passcode_set,
-                              passcode_unlocked);
+    const int32_t r = build_ref_key_blob(key_class, key_type, ed_der, key_id, out, rng,
+                                         passcode_set, passcode_unlocked);
+    if (r) return r;
+    if (registry) {
+      const int32_t rr = registry->register_key(key_id);
+      if (rr) { out.clear(); return rr; }
+    }
+    return kReturnSuccess;
   }
 
   // SecAccessControl names encrypt/wrap with kAKSKeyOpEncrypt ("oe") and decrypt/unwrap with
@@ -607,6 +624,9 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
       return kReturnBadArgument;
     ParsedRefKey rk;
     if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set, passcode_unlocked)) return r;
+    if (registry) {
+      if (const int32_t rr = registry->check_key(rk.key_id)) return rr;
+    }
     if (int32_t r = check_acl(rk.ed, "oe", passcode_set, passcode_unlocked)) return r;
     seal_payload(root, rk.key_class, rk.key_id, plain, out);
     return kReturnSuccess;
@@ -617,6 +637,9 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
     if (!dict_find(req, "rk", rk_der) || !dict_find(req, "d", data_der)) return kReturnBadArgument;
     ParsedRefKey rk;
     if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set, passcode_unlocked)) return r;
+    if (registry) {
+      if (const int32_t rr = registry->check_key(rk.key_id)) return rr;
+    }
     if (int32_t r = check_acl(rk.ed, "od", passcode_set, passcode_unlocked)) return r;
     return unseal_payload(root, rk, data_der, out);
   }
@@ -638,6 +661,9 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
     if (int32_t r = build_ref_key_blob(key_class, key_type, ed_der, key_id, blob_der, rng,
                                        passcode_set, passcode_unlocked))
       return r;
+    if (registry) {
+      if (const int32_t rr = registry->register_key(key_id)) return rr;
+    }
     seal_payload(root, key_class, key_id, plain, cipher_der);
 
     // aks_ref_key_create_and_{encrypt,wrap} expects a SEQUENCE of two OCTET STRINGs:
@@ -657,6 +683,7 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
     ParsedRefKey rk;
     if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set, passcode_unlocked)) return r;
     if (int32_t r = check_acl(rk.ed, "odel", passcode_set, passcode_unlocked)) return r;
+    if (registry) return registry->revoke_key(rk.key_id);
     return kReturnSuccess;
   }
 
