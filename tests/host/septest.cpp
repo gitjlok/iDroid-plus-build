@@ -784,6 +784,113 @@ int main() {
           "xart 超过 256 字节被拒");
   }
 
+  // Enclave 状态持久化：sars 代次与摘要水位、ART 已见水位、xART 条目跨重启恢复，
+  // 篡改 / 换设备根 / 截断均拒绝且不污染当前状态。
+  {
+    uint8_t seed[kKeySize];
+    fixed_seed(seed);
+    RootKeys root;
+    derive_root(seed, root);
+    Enclave sep(root);
+    std::vector<uint8_t> out;
+
+    uint8_t d1[kDigestSize], d3[kDigestSize];
+    for (size_t i = 0; i < kDigestSize; ++i) {
+      d1[i] = static_cast<uint8_t>(0x11 + i);
+      d3[i] = static_cast<uint8_t>(0x77 + i);
+    }
+    check(sep.transact(kEndpointSars, kSarsAdvance, d1, kDigestSize, out) == kOk,
+          "持久化前 sars 推进代次");
+
+    std::vector<uint8_t> xreq;
+    xreq.push_back(7);
+    xreq.insert(xreq.end(), {'p','e','r','s','i','s','t'});
+    xreq.insert(xreq.end(), {'p','a','y','l','o','a','d','-','1'});
+    check(sep.transact(kEndpointXart, kXartSet, xreq.data(), xreq.size(), out) == kOk,
+          "持久化前写入 xart 条目");
+
+    Art a;
+    a.counter = 30;
+    for (size_t i = 0; i < kDigestSize; ++i) a.manifest[i] = static_cast<uint8_t>(0x40 + i);
+    sep.art_install(a);
+    Art next = a;
+    next.counter = 31;
+    std::vector<uint8_t> next_der;
+    art_encode(root, next, next_der);
+    check(sep.transact(kEndpointArts, kArtsAccept, next_der.data(), next_der.size(), out) == kOk,
+          "持久化前接受 ART 票据");
+
+    std::vector<uint8_t> rec;
+    sep.persist_state(rec);
+    check(rec.size() == Enclave::kStateRecordSize && rec.size() >= kSealedOverhead &&
+              memcmp(rec.data(), "IDKS", 4) == 0,
+          "状态记录尺寸固定且带上封装 magic");
+
+    Enclave restored(root);
+    check(restored.restore_state(rec.data(), rec.size()), "状态记录可恢复");
+    check(restored.transact(kEndpointSars, kSarsGet, nullptr, 0, out) == kOk &&
+              out.size() == 8 && *reinterpret_cast<uint64_t*>(out.data()) == 1,
+          "恢复后 sars 代次不回退");
+    check(restored.transact(kEndpointSars, kSarsAdvance, d1, kDigestSize, out) != kOk,
+          "恢复后重放上次摘要仍被拒");
+    check(restored.transact(kEndpointSars, kSarsAdvance, d3, kDigestSize, out) == kOk &&
+              *reinterpret_cast<uint64_t*>(out.data()) == 2,
+          "恢复后新摘要继续推进计数");
+
+    xreq.resize(8);  // name_len + name
+    check(restored.transact(kEndpointXart, kXartGet, xreq.data(), xreq.size(), out) == kOk &&
+              std::string(out.begin(), out.end()) == "payload-1",
+          "恢复后 xart 读回原文一致");
+    check(restored.transact(kEndpointXart, kXartList, nullptr, 0, out) == kOk &&
+              out.size() == 10 && out[0] == 1 && out[1] == 7 && out[9] == 9 &&
+              memcmp(out.data() + 2, "persist", 7) == 0,
+          "恢复后 xart 列举条目一致");
+
+    // 已见水位为 31：重放计数器 31 的票据被拒，32 被接受。
+    restored.art_install(a);
+    check(restored.transact(kEndpointArts, kArtsAccept, next_der.data(), next_der.size(), out) != kOk,
+          "恢复后 ART 水位不回滚，旧票据被拒");
+    Art next2 = a;
+    next2.counter = 32;
+    std::vector<uint8_t> next2_der;
+    art_encode(root, next2, next2_der);
+    check(restored.transact(kEndpointArts, kArtsAccept, next2_der.data(), next2_der.size(), out) ==
+              kOk,
+          "恢复后更高计数票据仍可接受");
+
+    // 篡改记录 / 换设备根 / 截断：拒绝且不污染当前状态。
+    std::vector<uint8_t> bad = rec;
+    bad[bad.size() - 1] ^= 0x01;  // MAC 末字节
+    Enclave keep(root);
+    check(!keep.restore_state(bad.data(), bad.size()), "篡改状态记录被拒绝");
+    check(keep.transact(kEndpointSars, kSarsGet, nullptr, 0, out) == kOk &&
+              *reinterpret_cast<uint64_t*>(out.data()) == 0,
+          "篡改记录不改变已有状态");
+    check(!keep.restore_state(rec.data(), rec.size() - 1), "截断状态记录被拒绝");
+    check(!keep.restore_state(rec.data(), rec.size() + 1), "长度不符状态记录被拒绝");
+
+    uint8_t other_seed[kKeySize];
+    for (size_t i = 0; i < kKeySize; ++i) other_seed[i] = static_cast<uint8_t>(0x80 + i);
+    RootKeys other_root;
+    derive_root(other_seed, other_root);
+    Enclave other(other_root);
+    check(!other.restore_state(rec.data(), rec.size()), "不同设备根拒绝恢复状态记录");
+
+    // 删除 xart 条目后记录恢复为空列表。
+    Enclave cleared(root);
+    std::vector<uint8_t> del_req(8);
+    del_req[0] = 7;
+    memcpy(del_req.data() + 1, "persist", 7);
+    check(sep.transact(kEndpointXart, kXartDelete, del_req.data(), del_req.size(), out) == kOk,
+          "删除 xart 条目成功");
+    std::vector<uint8_t> rec2;
+    sep.persist_state(rec2);
+    check(cleared.restore_state(rec2.data(), rec2.size()) &&
+              cleared.transact(kEndpointXart, kXartList, nullptr, 0, out) == kOk && out.size() == 1 &&
+              out[0] == 0,
+          "删除后的状态记录恢复为空列表");
+  }
+
   printf("SEP_TESTS_DONE failures=%d\n", failures);
   return failures ? 1 : 0;
 }

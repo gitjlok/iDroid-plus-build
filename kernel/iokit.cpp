@@ -520,7 +520,7 @@ const sep::RootKeys& sep_device_root() {
 // 软件 keybag 的落盘位置：guest 数据卷的 /private/var/db/idroid/sep-keybag.bin。
 // 真机的密码校验器保存在 NAND 的系统 keybag 里，重启后仍要求首次解锁；软件 SEP 同理，
 // 把校验器写进数据卷（HMAC 认证，无明文），换设备或 guest 改写文件都无法通过校验。
-static bool sep_keybag_store_path(std::string& out, bool create_dirs) {
+static bool sep_store_path(const char* file, std::string& out, bool create_dirs) {
   const char* r = path::root();
   if (!r || !r[0]) return false;
   std::string dir(r);
@@ -543,7 +543,8 @@ static bool sep_keybag_store_path(std::string& out, bool create_dirs) {
   out = dir;
   if (out.empty() || out.back() != '/') out.push_back('/');
   out.append(kRel + 1);
-  out.append("/sep-keybag.bin");
+  out.push_back('/');
+  out.append(file);
   return true;
 }
 
@@ -573,7 +574,7 @@ static void sep_ensure_init() {
   // 记录中未走完的失败退避也会在此重新计时（重启不能绕过密码超时）。
   // 兼容旧版 96 字节记录（IDKBAG01）。
   std::string store;
-  if (sep_keybag_store_path(store, false)) {
+  if (sep_store_path("sep-keybag.bin", store, false)) {
     if (FILE* f = fopen(store.c_str(), "rb")) {
       uint8_t buf[sep::Keybag::kPersistSize];
       const size_t n = fread(buf, 1, sizeof buf, f);
@@ -582,6 +583,20 @@ static void sep_ensure_init() {
       if (!extra && (n == sep::Keybag::kPersistSize || n == sep::Keybag::kLegacyPersistSize)) {
         reinterpret_cast<sep::Keybag*>(g_sep->keybag)->restore(sep_device_root(), buf, n,
                                                                sep_now_seconds());
+      }
+    }
+  }
+  // 恢复防重放代次、ART 水位与 xART 条目：重启后 sars 计数不回退、xart 数据不丢。
+  if (sep_store_path("sep-state.bin", store, false)) {
+    if (FILE* f = fopen(store.c_str(), "rb")) {
+      std::vector<uint8_t> buf;
+      uint8_t chunk[4096];
+      size_t n;
+      while ((n = fread(chunk, 1, sizeof chunk, f)) > 0 && buf.size() < (64u << 10))
+        buf.insert(buf.end(), chunk, chunk + n);
+      fclose(f);
+      if (buf.size() == sep::Enclave::kStateRecordSize) {
+        reinterpret_cast<sep::Enclave*>(g_sep->enclave)->restore_state(buf.data(), buf.size());
       }
     }
   }
@@ -608,19 +623,15 @@ static uint64_t sep_now_seconds() {
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return static_cast<uint64_t>(ts.tv_sec);
 }
-// 将当前 keybag 状态原子写入数据卷（临时文件 + rename）。调用方必须已持有 keybag_lock。
-static void sep_keybag_save_locked() {
-  std::string store;
-  if (!sep_keybag_store_path(store, true)) return;
-  uint8_t buf[sep::Keybag::kPersistSize];
-  sep_keybag().persist(sep_device_root(), sep_now_seconds(), buf);
+// 把一段记录原子写入 guest 数据卷（临时文件 + fsync + rename）。
+static void sep_store_write_atomic(const std::string& store, const uint8_t* buf, size_t len) {
   const std::string tmp = store + ".tmp";
   const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
   if (fd < 0) return;
   size_t off = 0;
   bool ok = true;
-  while (off < sizeof buf) {
-    const ssize_t n = write(fd, buf + off, sizeof buf - off);
+  while (off < len) {
+    const ssize_t n = write(fd, buf + off, len - off);
     if (n <= 0) {
       if (n < 0 && errno == EINTR) continue;
       ok = false;
@@ -634,6 +645,24 @@ static void sep_keybag_save_locked() {
     ::rename(tmp.c_str(), store.c_str());
   else
     unlink(tmp.c_str());
+}
+
+// 将当前 keybag 状态原子写入数据卷。调用方必须已持有 keybag_lock。
+static void sep_keybag_save_locked() {
+  std::string store;
+  if (!sep_store_path("sep-keybag.bin", store, true)) return;
+  uint8_t buf[sep::Keybag::kPersistSize];
+  sep_keybag().persist(sep_device_root(), sep_now_seconds(), buf);
+  sep_store_write_atomic(store, buf, sizeof buf);
+}
+
+// 将 Enclave 可变状态（sars 代次、ART 水位、xART 条目）原子写入数据卷。调用方须持有 SEP 锁。
+static void sep_enclave_save_locked() {
+  std::string store;
+  if (!sep_store_path("sep-state.bin", store, true)) return;
+  std::vector<uint8_t> blob;
+  sep_enclave().persist_state(blob);
+  if (!blob.empty()) sep_store_write_atomic(store, blob.data(), blob.size());
 }
 // 从 guest 读取一小段字节（密码/ACM 句柄等指针参数）；越界、非法长度或拷贝失败返回 false。
 static bool sep_guest_read(uint64_t addr, uint64_t len, std::vector<uint8_t>& out,
@@ -5085,6 +5114,17 @@ void set_serial(const char* serial) {
     snprintf(g_serial_override, sizeof g_serial_override, "%s", serial);
   }
   if (g_loaded.load(std::memory_order_acquire)) configure_platform();
+}
+
+int32_t sep_transact(uint8_t endpoint, uint8_t op, const uint8_t* in, size_t in_len,
+                     std::vector<uint8_t>& out) {
+  out.clear();
+  shm::Hold hold(g_sep->lock);
+  sep::Enclave& sep = sep_enclave();
+  const uint64_t before = sep.state_generation();
+  const int32_t r = sep.transact(endpoint, op, in, in_len, out);
+  if (sep.state_generation() != before) sep_enclave_save_locked();
+  return r;
 }
 
 void init() {

@@ -1410,6 +1410,61 @@ static void test_sep_state_across_processes() {
   munmap(mem, 64);
 }
 
+// 软件 SEP 邮箱事务入口：sars 代次与 xART 变更后，状态记录以设备根封包写入数据卷。
+static void test_sep_state_file() {
+  std::vector<uint8_t> out;
+  uint8_t digest[idroid::sep::kDigestSize];
+  for (size_t i = 0; i < sizeof digest; ++i) digest[i] = static_cast<uint8_t>(0x20 + i);
+  expect("SEP mailbox: sars advance",
+         iokit::sep_transact(idroid::sep::kEndpointSars, idroid::sep::kSarsAdvance, digest,
+                             sizeof digest, out),
+         0);
+  expect("SEP mailbox: sars reply carries counter", out.size(), size_t{8});
+
+  std::vector<uint8_t> req;
+  req.push_back(5);
+  req.insert(req.end(), {'s', 't', 'a', 't', 'e'});
+  req.insert(req.end(), {'v', 'a', 'l', 'u', 'e'});
+  expect("SEP mailbox: xart set",
+         iokit::sep_transact(idroid::sep::kEndpointXart, idroid::sep::kXartSet, req.data(),
+                             req.size(), out),
+         0);
+  req.resize(6);
+  expect("SEP mailbox: xart get",
+         iokit::sep_transact(idroid::sep::kEndpointXart, idroid::sep::kXartGet, req.data(),
+                             req.size(), out),
+         0);
+  expect("SEP mailbox: xart value round-trips",
+         out.size() == 5 && memcmp(out.data(), "value", 5) == 0, 1);
+
+  // 状态记录应落在 guest 数据卷：固定尺寸的设备根封包（IDKS 头）。
+  const std::string store = std::string(path::root()) + "/private/var/db/idroid/sep-state.bin";
+  std::vector<uint8_t> file;
+  if (FILE* f = fopen(store.c_str(), "rb")) {
+    uint8_t chunk[4096];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof chunk, f)) > 0) file.insert(file.end(), chunk, chunk + n);
+    fclose(f);
+  }
+  expect("SEP state: record written to data volume", file.size(),
+         idroid::sep::Enclave::kStateRecordSize);
+  expect("SEP state: sealed record magic",
+         file.size() >= 4 && memcmp(file.data(), "IDKS", 4) == 0, 1);
+
+  // 只读查询不改变状态：代次不变，文件字节也不变。
+  const std::vector<uint8_t> before = file;
+  expect("SEP mailbox: sars get",
+         iokit::sep_transact(idroid::sep::kEndpointSars, idroid::sep::kSarsGet, nullptr, 0, out), 0);
+  file.clear();
+  if (FILE* f = fopen(store.c_str(), "rb")) {
+    uint8_t chunk[4096];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof chunk, f)) > 0) file.insert(file.end(), chunk, chunk + n);
+    fclose(f);
+  }
+  expect("SEP state: read-only query keeps record unchanged", file == before, 1);
+}
+
 // ACM 凭据上下文与软件 keybag 一样在进程间共享：子进程创建上下文并写入密码凭据，
 // 父进程用该 16 字节句柄走 AppleKeyStore selector 15 的 options bit2 路径设置密码。
 static void test_acm_vault_across_processes() {
@@ -1801,6 +1856,7 @@ int main() {
   test_keystore();
   test_aks_ref_key_dispatch();
   test_sep_state_across_processes();
+  test_sep_state_file();
   test_acm_vault_across_processes();
 
   // Battery interest registration must succeed when the battery link is enabled even

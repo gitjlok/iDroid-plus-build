@@ -372,6 +372,9 @@ inline constexpr size_t kXartMaxName = 32;
 inline constexpr size_t kXartMaxData = 256;
 inline constexpr size_t kXartMaxEntries = 4;
 
+// Enclave 重启持久化记录的封装保护类（'IDST'）：与业务密钥保护类隔离。
+inline constexpr uint32_t kStateKeyClass = 0x49445354u;
+
 // AppleSEPControl（sepd）控制端点 opcode。
 enum ControlOp : uint8_t {
   kOpNop = 0,
@@ -836,8 +839,145 @@ class Enclave {
   bool art_accept(const Art& presented, const uint8_t expect_manifest[kDigestSize]) {
     if (!art_replay_ok(art_seen_, presented, expect_manifest)) return false;
     art_seen_ = presented;
+    ++state_generation_;
     return true;
   }
+
+  // ---- 重启持久化：sars 防重放代次、ART 已见水位、xART 条目 -------------------------------
+  // 真实 SEP 的防重放计数与 xART 都保存在安全非易失存储里，重启不应回退或丢失。
+  // 这里把可变状态序列化后用设备根 + 'IDST' 保护类封装：换设备根、篡改或截断都无法恢复，
+  // 恢复失败时保持当前状态不变。sars 摘要水位也会恢复，因此重放上一次摘要跨重启同样被拒。
+  static constexpr size_t kXartSlotSize =
+      1 + kXartMaxName + 4 + 4 + (kXartMaxData + kSealedOverhead);
+  static constexpr size_t kStatePayloadSize =
+      8 + 4 + 8 + 1 + kDigestSize +              // magic, version, sars counter, has_last, last
+      4 + kDigestSize + 1 + kDigestSize + 1 + kDigestSize +  // art_seen
+      4 +                                        // xart used mask
+      kXartMaxEntries * kXartSlotSize;
+  static constexpr size_t kStateRecordSize = kStatePayloadSize + kSealedOverhead;
+
+  void persist_state(std::vector<uint8_t>& out) const {
+    std::vector<uint8_t> p(kStatePayloadSize, 0);
+    size_t o = 0;
+    auto put = [&](const void* src, size_t n) {
+      memcpy(p.data() + o, src, n);
+      o += n;
+    };
+    static constexpr char kMagic[8] = {'I', 'D', 'E', 'N', 'S', 'T', '0', '1'};
+    put(kMagic, 8);
+    const uint32_t ver = 1;
+    put(&ver, 4);
+    put(&sars_counter_, 8);
+    const uint8_t has_last = sars_has_last_ ? 1 : 0;
+    put(&has_last, 1);
+    put(sars_last_, kDigestSize);
+    put(&art_seen_.counter, 4);
+    put(art_seen_.manifest, kDigestSize);
+    const uint8_t has_sleep = art_seen_.has_sleep ? 1 : 0;
+    put(&has_sleep, 1);
+    put(art_seen_.sleep, kDigestSize);
+    const uint8_t has_restore = art_seen_.has_restore ? 1 : 0;
+    put(&has_restore, 1);
+    put(art_seen_.restore_nonce, kDigestSize);
+    uint32_t mask = 0;
+    for (size_t i = 0; i < kXartMaxEntries; ++i) {
+      if (xart_[i].used) mask |= 1u << i;
+    }
+    put(&mask, 4);
+    for (size_t i = 0; i < kXartMaxEntries; ++i) {
+      const XartEntry& e = xart_[i];
+      const uint8_t name_len = e.used ? static_cast<uint8_t>(e.name_len) : 0;
+      put(&name_len, 1);
+      put(e.name, kXartMaxName);
+      const uint32_t plain_len = e.used ? static_cast<uint32_t>(e.plain_len) : 0;
+      const uint32_t sealed_len = e.used ? static_cast<uint32_t>(e.sealed_len) : 0;
+      put(&plain_len, 4);
+      put(&sealed_len, 4);
+      put(e.sealed, kXartMaxData + kSealedOverhead);
+    }
+    Drbg unused;
+    seal(root_, kStateKeyClass, p.data(), p.size(), unused, out);
+  }
+
+  bool restore_state(const uint8_t* in, size_t len) {
+    if (!in || len != kStateRecordSize) return false;
+    std::vector<uint8_t> p;
+    if (unseal(root_, kStateKeyClass, in, len, p) != kOk) return false;
+    if (p.size() != kStatePayloadSize) return false;
+    size_t o = 0;
+    auto take = [&](void* dst, size_t n) {
+      memcpy(dst, p.data() + o, n);
+      o += n;
+    };
+    char magic[8];
+    take(magic, 8);
+    if (memcmp(magic, "IDENST01", 8) != 0) return false;
+    uint32_t ver = 0;
+    take(&ver, 4);
+    if (ver != 1) return false;
+
+    uint64_t sars_counter = 0;
+    take(&sars_counter, 8);
+    uint8_t has_last = 0;
+    take(&has_last, 1);
+    if (has_last > 1) return false;
+    uint8_t sars_last[kDigestSize];
+    take(sars_last, kDigestSize);
+
+    Art art;
+    take(&art.counter, 4);
+    take(art.manifest, kDigestSize);
+    uint8_t has_sleep = 0, has_restore = 0;
+    take(&has_sleep, 1);
+    if (has_sleep > 1) return false;
+    art.has_sleep = has_sleep != 0;
+    take(art.sleep, kDigestSize);
+    take(&has_restore, 1);
+    if (has_restore > 1) return false;
+    art.has_restore = has_restore != 0;
+    take(art.restore_nonce, kDigestSize);
+
+    uint32_t mask = 0;
+    take(&mask, 4);
+    if (mask & ~((1u << kXartMaxEntries) - 1u)) return false;
+    XartEntry tmp[kXartMaxEntries]{};
+    for (size_t i = 0; i < kXartMaxEntries; ++i) {
+      XartEntry& e = tmp[i];
+      uint8_t name_len = 0;
+      take(&name_len, 1);
+      take(e.name, kXartMaxName);
+      uint32_t plain_len = 0, sealed_len = 0;
+      take(&plain_len, 4);
+      take(&sealed_len, 4);
+      take(e.sealed, kXartMaxData + kSealedOverhead);
+      const bool used = ((mask >> i) & 1u) != 0;
+      if (!used) {
+        if (name_len != 0 || plain_len != 0 || sealed_len != 0) return false;
+        continue;
+      }
+      if (name_len == 0 || name_len > kXartMaxName) return false;
+      if (plain_len > kXartMaxData || sealed_len < kSealedOverhead ||
+          sealed_len > kXartMaxData + kSealedOverhead)
+        return false;
+      e.used = true;
+      e.name_len = name_len;
+      e.plain_len = plain_len;
+      e.sealed_len = sealed_len;
+    }
+    if (o != p.size()) return false;
+
+    // 全部校验通过后才整体替换，失败不污染当前状态；恢复本身不算一次新的状态变更。
+    sars_counter_ = sars_counter;
+    sars_has_last_ = has_last != 0;
+    memcpy(sars_last_, sars_last, kDigestSize);
+    art_seen_ = art;
+    for (size_t i = 0; i < kXartMaxEntries; ++i) xart_[i] = tmp[i];
+    state_generation_ = 0;
+    return true;
+  }
+
+  // 每次可变状态推进都会递增，供内核侧判断是否需要落盘。
+  uint64_t state_generation() const { return state_generation_; }
 
  private:
   // sepd 控制端点：无副作用的查询直接答，破坏性 opcode（擦除/panic）显式拒绝，
@@ -939,6 +1079,7 @@ class Enclave {
         if (r != kOk) return r;
         if (!art_accept(presented, art_current_.manifest)) return kBadArgument;
         art_install(presented);  // 已接受的票据成为新的当前票据
+        ++state_generation_;
         return kOk;
       }
       default:
@@ -981,6 +1122,7 @@ class Enclave {
       memcpy(sars_last_, in, kDigestSize);
       sars_has_last_ = true;
       ++sars_counter_;
+      ++state_generation_;
       out.resize(8);
       memcpy(out.data(), &sars_counter_, 8);
       return kOk;
@@ -1042,12 +1184,14 @@ class Enclave {
       e.plain_len = data_len;
       e.sealed_len = sealed.size();
       memcpy(e.sealed, sealed.data(), sealed.size());
+      ++state_generation_;
       out.clear();
       return kOk;
     }
     if (op == kXartDelete) {
       if (idx < 0) return kBadArgument;
       xart_[idx] = XartEntry{};
+      ++state_generation_;
       out.clear();
       return kOk;
     }
@@ -1132,6 +1276,7 @@ class Enclave {
     uint8_t sealed[kXartMaxData + kSealedOverhead]{};
   };
   XartEntry xart_[kXartMaxEntries]{};
+  uint64_t state_generation_ = 0;  // sars/arts/xart 状态版本号，用于触发落盘
 };
 
 // ---- AppleKeyStore keybag 状态机（可单测）----------------------------------------------------

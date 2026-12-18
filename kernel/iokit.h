@@ -4,9 +4,18 @@
 // /System/Library/Caches/idroid/registry.bin, built by tools/fwprep/registry.go), matching,
 // properties in binary and XML form, iterators and user-client connections.
 #pragma once
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
 #include "mig.h"
 
 namespace idroid::iokit {
+
+// 软件 SEP 邮箱事务：把 (endpoint, op, in) 交给 Enclave 处理，响应写入 out。
+// 状态发生变化（ART 推进 / sars 代次推进 / xART 写入删除）时自动落盘到 guest 数据卷。
+int32_t sep_transact(uint8_t endpoint, uint8_t op, const uint8_t* in, size_t in_len,
+                     std::vector<uint8_t>& out);
 
 // Allocates the shared input queue before guest processes fork.
 void init_input();
