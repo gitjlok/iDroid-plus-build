@@ -282,8 +282,9 @@ inline bool is_supported_acl_op(DerView k) {
 // Evaluates one ACL operation entry: either a BOOLEAN grant, or a SET dictionary of
 // constraints that must all hold:
 //   "cup": BOOLEAN — device passcode required (true) or not (false);
-//   "cpo": UTF8 policy name — only DeviceOwnerAuthentication (biometrics fall back to the
-//          passcode on this device); WithBiometrics/WithWatch are unavailable here.
+//   "cpo": UTF8 policy name — DeviceOwnerAuthentication (biometrics fall back to the
+//          passcode on this device) and DevicePasscode (SecAccessControl's devicePasscode
+//          flag, a passcode-only requirement); WithBiometrics/WithWatch are unavailable here.
 // Both passcode-backed constraints need a passcode set and the keybag unlocked; otherwise the
 // entry is unsatisfied (kReturnPolicyError). "cbio" (biometry), "cob" (paired Watch) and
 // "prp" (application password) are not modeled and stay unsatisfied, as do unknown keys.
@@ -316,7 +317,8 @@ inline bool acl_entry_allows(DerView v, bool passcode_set, bool passcode_unlocke
         return true;
       }
       DerView policy;
-      if (read_exact_tlv(cv, kTagUtf8, policy) && str_eq(policy, "DeviceOwnerAuthentication")) {
+      if (read_exact_tlv(cv, kTagUtf8, policy) &&
+          (str_eq(policy, "DeviceOwnerAuthentication") || str_eq(policy, "DevicePasscode"))) {
         if (!pass_ok) ok = false;
         return true;
       }

@@ -676,10 +676,23 @@ static void sep_store_write_atomic(const std::string& store, const uint8_t* buf,
   }
   if (ok) fsync(fd);
   close(fd);
-  if (ok)
-    ::rename(tmp.c_str(), store.c_str());
-  else
+  if (ok) {
+    if (::rename(tmp.c_str(), store.c_str()) == 0) {
+      // 同步父目录，确保断电后重命名本身也已落入 NAND，而不只是文件内容。
+      std::string dir = store;
+      const size_t slash = dir.rfind('/');
+      if (slash != std::string::npos) {
+        dir.resize(slash ? slash : 1);
+        const int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd >= 0) {
+          fsync(dfd);
+          close(dfd);
+        }
+      }
+    }
+  } else {
     unlink(tmp.c_str());
+  }
 }
 
 // 将当前 keybag 状态原子写入数据卷。调用方必须已持有 keybag_lock。

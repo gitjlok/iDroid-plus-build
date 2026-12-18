@@ -352,6 +352,11 @@ int main() {
       {"od", make_dict({{"cpo", der_str("DeviceOwnerAuthentication")}})},
       {"odel", der_bool(true)},
   });
+  const auto cpo_passcode_acl = make_dict({
+      {"oe", der_bool(true)},
+      {"od", make_dict({{"cpo", der_str("DevicePasscode")}})},
+      {"odel", der_bool(true)},
+  });
   const auto bio_acl = make_dict({
       {"oe", der_bool(true)},
       {"od", make_dict({{"cbio", make_dict({})}})},
@@ -381,6 +386,7 @@ int main() {
   for (const auto& [label, acl] : std::vector<std::pair<const char*, std::vector<uint8_t>>>{
            {"passcode (cup)", cup_acl},
            {"user-presence policy (cpo)", cpo_acl},
+           {"device-passcode policy (cpo)", cpo_passcode_acl},
            {"biometry (cbio)", bio_acl},
            {"companion (cob)", cob_acl},
            {"protected delete (odel)", odel_cup_acl},
@@ -553,7 +559,9 @@ int main() {
     };
     const std::vector<uint8_t> symkey2 = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6};
     for (const auto& [label, acl] : std::vector<std::pair<const char*, std::vector<uint8_t>>>{
-             {"cup", cup_acl}, {"cpo (DeviceOwnerAuthentication)", cpo_acl}}) {
+             {"cup", cup_acl},
+             {"cpo (DeviceOwnerAuthentication)", cpo_acl},
+             {"cpo (DevicePasscode)", cpo_passcode_acl}}) {
       std::vector<uint8_t> blob;
       check(create_acl(acl, true, true, blob) == kReturnSuccess,
             (std::string("create succeeds for ") + label + " while unlocked").c_str());

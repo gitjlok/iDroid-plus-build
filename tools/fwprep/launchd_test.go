@@ -171,9 +171,10 @@ func TestDNSJob(t *testing.T) {
 // v31 keeps iMessage/FaceTime account services and DeviceCheck on demand; v32-v33 lower the
 // background priority of sync and indexing daemons; v34 keeps Siri's voice trigger and speech
 // synthesis daemons (corespeechd, sirittsd) out of the disabled list so "Hey Siri" can wake
-// the assistant; v35 keeps corespeechd's firmware RunAtLoad/KeepAlive/LaunchEvents verbatim.
+// the assistant; v35 keeps corespeechd's firmware RunAtLoad/KeepAlive/LaunchEvents verbatim;
+// v36 also re-enables siriappintentsd on demand so Siri's app intents resolve after a wake.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v28\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v31\n", "p1-2-v32\n", "p1-2-v33\n", "p1-2-v34\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v28\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v31\n", "p1-2-v32\n", "p1-2-v33\n", "p1-2-v34\n", "p1-2-v35\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -1140,7 +1141,7 @@ func TestSharingdServesTheShareSheet(t *testing.T) {
 // KeepAlive and LaunchEvents) so the wake-word listener is armed from boot and restarted /
 // woken by launchd in response to voice-trigger events, while sirittsd stays on demand.
 func TestSiriVoiceWakeDaemons(t *testing.T) {
-	labels := []string{"com.apple.corespeechd", "com.apple.sirittsd"}
+	labels := []string{"com.apple.corespeechd", "com.apple.sirittsd", "com.apple.siriappintentsd"}
 	disabledSet := map[string]bool{}
 	for _, l := range launchdDisabledLabels {
 		disabledSet[l] = true
@@ -1164,9 +1165,10 @@ func TestSiriVoiceWakeDaemons(t *testing.T) {
 		t.Fatal(err)
 	}
 	old, err := plist.MarshalIndent(map[string]any{
-		"com.apple.corespeechd": true,
-		"com.apple.sirittsd":    true,
-		"com.example.kept":      true,
+		"com.apple.corespeechd":     true,
+		"com.apple.sirittsd":        true,
+		"com.apple.siriappintentsd": true,
+		"com.example.kept":          true,
 	}, plist.XMLFormat, "\t")
 	if err != nil {
 		t.Fatal(err)
