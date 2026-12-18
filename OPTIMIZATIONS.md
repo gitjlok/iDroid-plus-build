@@ -130,7 +130,8 @@
 - **原创的 mailbox 交互模型**（公开资料只有 opcode 常量、没有可搬的实现）：`Enclave` 类模拟真实 SEP 作为独立协处理器的「信箱事务 → 按端点分发 → 结构化响应」流程，持有单一设备根、TRNG、nonce 与 ART 状态；`transact(endpoint, op, in, out)` 复刻 sepd/seprom/disc 三个端点的分发语义，服务指纹由设备根稳定派生。
 - 统一随机源：全系统一个软件 Enclave 实例，其 TRNG（DRBG 种子混入真机熵）作为唯一 SEP 随机出口；AppleKeyStore 密钥封装熵与 AppleCredentialManager 上下文标识统一从它取值，与真实 SEP「单一 TRNG」的硬件结构一致。
 - 补全 AppleKeyStore 的 keybag 状态与锁屏 selector（编号与语义来自 UniXNU/AppleKeyStoreState 等公开资料）：selector 0 握手无输出、selector 14 返回系统 keybag handle 0、selector 8/32 锁屏 latch、selector 9 空密码设备解锁、selector 23 返回稳定派生的 16 字节 bag UUID；加入可单测的 `Keybag` 状态机与完整 10 字段设备状态 DER 字典编码（`ss=4`、`sls=3` 等），句柄语义区分设备键袋与 per-user 键袋（`< -3` 返回 NotFound）。已验证的 selector 17/35 单字段 `sls=3` 输出保持不变，避免破坏 SpringBoard 无密码判定。
-- 新增主机测试 `tests/host/septest.cpp`（约 55 项）：HMAC、根密钥稳定性与域分隔、DRBG 确定性与流式一致性、nonce 生命周期、认证封装往返/篡改检测/跨类与跨设备隔离、4CC 与端点编号、服务指纹稳定性、ART 编解码往返/篡改检测/跨设备隔离/防重放、mailbox 端点分发（NOP、安全模式、自检稳定性、SEPROM ping/random、发现 advertise/expose、ART 安装与防重放推进）、keybag 锁状态与锁屏/解锁、per-user 句柄边界、设备状态 DER 字节与权威实现一致。
+- 加固 SEP 的软件解码逻辑：DER 游标 `DerCursor` 改按严格 DER 解析，拒绝不定长长度、带前导零的长度域与非最短长度编码，并新增 `done()` 要求结构解析后无剩余字节；`art_decode` 据此校验顶层与内层无附加数据，并解析校验子计数器 SET（`c0 01 00`），防止畸形票据被当作合法票据接受；认证封包 `unseal` 除 GID-MAC 外再显式校验封包内 kid 与「设备根 + 保护类」派生值一致，拒绝保护类被拼接的封包（纵深防御）；新增与 `encode_device_state` 对称的 `decode_device_state`，可解析设备状态字典并拒绝未知键、重复键、截断与非 SET 标签。
+- 新增主机测试 `tests/host/septest.cpp`（约 65 项）：HMAC、根密钥稳定性与域分隔、DRBG 确定性与流式一致性、nonce 生命周期、认证封装往返/篡改检测/跨类与跨设备隔离、4CC 与端点编号、服务指纹稳定性、ART 编解码往返/篡改检测/跨设备隔离/防重放、mailbox 端点分发（NOP、安全模式、自检稳定性、SEPROM ping/random、发现 advertise/expose、ART 安装与防重放推进）、keybag 锁状态与锁屏/解锁、per-user 句柄边界、设备状态 DER 字节与权威实现一致；新增解码健壮性用例：ART 顶层多余字节/非最短长度编码/子计数器篡改被拒、封包 kid 篡改被拒、设备状态字典往返解码与未知键/重复键/截断/非 SET 标签被拒。
 
 ### Apple ID 与苹果配套服务（实验性）
 

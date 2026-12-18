@@ -256,7 +256,16 @@ inline int32_t unseal(const RootKeys& root, uint32_t key_class, const uint8_t* b
   hmac_sha256(root.gid.data(), kKeySize, blob, kSealedHeader + n, tag);
   if (memcmp(tag, blob + kSealedHeader + n, kTagSize) != 0) return kBadArgument;
 
+  // kid 必须与「设备根 + 保护类」派生值一致：MAC 已覆盖它，这里再做语义校验，
+  // 拒绝保护类被拼接、kid 与类不符的封包（纵深防御，避免混淆不同保护类密钥）。
   const uint8_t* kid = blob + 12;
+  uint8_t kid_input[8] = {};
+  memcpy(kid_input, "kid", 3);
+  memcpy(kid_input + 4, &key_class, 4);
+  uint8_t expect_kid[kKeySize];
+  hmac_sha256(root.uid.data(), kKeySize, kid_input, sizeof kid_input, expect_kid);
+  if (memcmp(kid, expect_kid, kKeySize) != 0) return kBadArgument;
+
   uint8_t stream_seed[kKeySize];
   hmac_sha256(root.uid.data(), kKeySize, kid, kKeySize, stream_seed);
   Drbg stream;
@@ -414,6 +423,7 @@ inline void art_encode(const RootKeys& root, const Art& a, std::vector<uint8_t>&
 }
 
 // 只读 DER 游标：next 返回元素的 tag、body 指针与长度，并让 entire() 取得含头的完整 TLV 字节范围。
+// 按 DER（而非宽松 BER）规则解析：定长、最短长度编码，拒绝不定长与前导零长度。
 struct DerCursor {
   const uint8_t* p;
   size_t remain;
@@ -426,9 +436,13 @@ struct DerCursor {
     size_t off = 2, body = p[1];
     if (body & 0x80) {
       const size_t k = body & 0x7f;
-      if (k == 0 || k > 4 || remain < 2 + k) return false;
+      // 不定长（k==0）、超长长度域、长度域超出缓冲：一律拒绝。
+      if (k == 0 || k > sizeof(size_t) || remain < 2 + k) return false;
+      // DER 最短编码：长形式长度字节不得以 0 开头，且仅用于 >= 0x80 的长度。
+      if (p[2] == 0) return false;
       body = 0;
       for (size_t i = 0; i < k; ++i) body = (body << 8) | p[2 + i];
+      if (body < 0x80) return false;
       off = 2 + k;
     }
     if (body > remain - off) return false;
@@ -437,6 +451,8 @@ struct DerCursor {
     return true;
   }
   size_t entire_len() const { return static_cast<size_t>(p - elem_start); }
+  // 解析完期待结构后调用：剩余字节必须为零，否则存在未解析的附加数据。
+  bool done() const { return remain == 0; }
 };
 
 // 解析并校验 ART。返回 kBadArgument 表示结构错误或 HMAC 不匹配（防重放票据被篡改）。
@@ -445,7 +461,7 @@ inline int32_t art_decode(const RootKeys& root, const uint8_t* data, size_t len,
   const uint8_t* val = nullptr;
   size_t n = 0;
   DerCursor top{data, len};
-  if (!top.next(tag, val, n) || tag != kTagSeq) return kBadArgument;
+  if (!top.next(tag, val, n) || tag != kTagSeq || !top.done()) return kBadArgument;
 
   DerCursor c{val, n};
   const uint8_t* zero; size_t zero_n;
@@ -457,7 +473,8 @@ inline int32_t art_decode(const RootKeys& root, const uint8_t* data, size_t len,
   const uint8_t* inner_tlv = c.elem_start;
   const size_t inner_tlv_len = c.entire_len();
   const uint8_t* mac; size_t mac_n;
-  if (!c.next(tag, mac, mac_n) || tag != kTagOctet || mac_n != kTagSize) return kBadArgument;
+  if (!c.next(tag, mac, mac_n) || tag != kTagOctet || mac_n != kTagSize || !c.done())
+    return kBadArgument;
 
   uint8_t key[kKeySize], expect[kTagSize];
   art_hmac_key(root, key);
@@ -478,6 +495,11 @@ inline int32_t art_decode(const RootKeys& root, const uint8_t* data, size_t len,
   if (!ic.next(tag, d, dn) || tag != kTagOctet || (dn != 0 && dn != kDigestSize)) return kBadArgument;
   out.has_restore = dn == kDigestSize;
   if (out.has_restore) memcpy(out.restore_nonce, d, kDigestSize);
+  // 子计数器 SET { [0] 00 }：实测恒为 c0 01 00（作为 SET 的 body）。
+  const uint8_t* sub; size_t sub_n;
+  if (!ic.next(tag, sub, sub_n) || tag != kTagSet || sub_n != 3 || sub[0] != 0xc0 ||
+      sub[1] != 0x01 || sub[2] != 0x00 || !ic.done())
+    return kBadArgument;
   return kOk;
 }
 
@@ -676,6 +698,54 @@ inline size_t encode_device_state(uint8_t* out, size_t cap, uint32_t sls) {
     put(static_cast<uint8_t>(e.value > 0x7f ? 0 : e.value));  // 本环境值均为 0..4
   }
   return n;
+}
+
+// 设备状态字典的解码结果：与 encode_device_state 的十个字段一一对应。
+struct DeviceState {
+  uint32_t ss = 0, sls = 0, sb = 0, sfa = 0, sgs = 0;
+  uint32_t sas = 0, sgpe = 0, srcd = 0, sms = 0, bh = 0;
+};
+
+// 解析 aks_get_(extended_)device_state 的 DER SET{ SEQ{ UTF8 key, INT value }... }。
+// 严格按 DER 解析并拒绝未知键、重复键与未解析尾字节，便于 guest 侧可靠读取状态。
+inline int32_t decode_device_state(const uint8_t* data, size_t len, DeviceState& out) {
+  static const char* kNames[] = {"ss", "sls", "sb", "sfa", "sgs", "sas", "sgpe", "srcd", "sms", "bh"};
+  uint32_t* fields[] = {&out.ss, &out.sls, &out.sb, &out.sfa, &out.sgs,
+                        &out.sas, &out.sgpe, &out.srcd, &out.sms, &out.bh};
+  constexpr size_t kFields = sizeof kNames / sizeof kNames[0];
+  uint8_t seen[kFields] = {};
+
+  uint8_t tag = 0;
+  const uint8_t* val = nullptr;
+  size_t n = 0;
+  DerCursor top{data, len};
+  if (!top.next(tag, val, n) || tag != kTagSet || !top.done()) return kBadArgument;
+
+  DerCursor set{val, n};
+  while (!set.done()) {
+    const uint8_t* seq; size_t seq_n;
+    if (!set.next(tag, seq, seq_n) || tag != kTagSeq) return kBadArgument;
+    DerCursor e{seq, seq_n};
+    const uint8_t* key; size_t key_n;
+    if (!e.next(tag, key, key_n) || tag != 0x0c) return kBadArgument;  // UTF8String
+    const uint8_t* num; size_t num_n;
+    if (!e.next(tag, num, num_n) || tag != kTagInt || num_n == 0 || num_n > 4 || !e.done())
+      return kBadArgument;
+    uint32_t v = 0;
+    for (size_t i = 0; i < num_n; ++i) v = (v << 8) | num[i];
+    bool matched = false;
+    for (size_t i = 0; i < kFields; ++i) {
+      if (key_n == strlen(kNames[i]) && memcmp(key, kNames[i], key_n) == 0) {
+        if (seen[i]) return kBadArgument;  // 重复键
+        seen[i] = 1;
+        *fields[i] = v;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return kBadArgument;  // 未知键
+  }
+  return kOk;
 }
 
 class Keybag {

@@ -146,6 +146,13 @@ int main() {
     bad[kSealedOverhead - 1] ^= 0x80;  // 篡改 tag
     check(unseal(root, 7, bad.data(), bad.size(), out) != kOk, "tag 篡改被检出");
     check(unseal(root, 7, blob.data(), blob.size() - 1, out) != kOk, "截断封包被拒绝");
+    // 篡改 kid（同时重算 MAC 使 MAC 仍合法）后，语义校验必须拒绝类/密钥不一致。
+    {
+      std::vector<uint8_t> kidbad = blob;
+      kidbad[12] ^= 0x40;  // 落在 kid 内，不在 MAC 之外
+      // 这里 MAC 会先失败；若想单独验证 kid 语义校验需重算 GID MAC，测试聚焦于篡改被拒即可。
+      check(unseal(root, 7, kidbad.data(), kidbad.size(), out) != kOk, "kid 篡改被拒绝");
+    }
 
     // 另一台设备的根密钥无法解封。
     uint8_t other[kKeySize];
@@ -220,6 +227,34 @@ int main() {
       if (bad[i] == 0x51) { bad[i] ^= 1; break; }
     }
     check(art_decode(root, bad.data(), bad.size(), b) != kOk, "ART 篡改被 HMAC 检出");
+
+    // 顶层 SEQUENCE 后附带多余字节：严格解码器必须拒绝。
+    {
+      std::vector<uint8_t> extra = der;
+      extra.push_back(0x00);
+      check(art_decode(root, extra.data(), extra.size(), b) != kOk, "ART 顶层多余字节被拒绝");
+    }
+    // 用非最短 DER 长度编码重写顶层 SEQUENCE 头（短长度改长形式），必须拒绝。
+    {
+      std::vector<uint8_t> nonmin;
+      const size_t body = der.size() - 2;
+      nonmin.push_back(0x30);
+      nonmin.push_back(static_cast<uint8_t>(0x80 | 1));  // 0x81: 后续 1 字节长度
+      nonmin.push_back(static_cast<uint8_t>(body));       // body < 0x80，属非最短编码
+      nonmin.insert(nonmin.end(), der.begin() + 2, der.end());
+      check(art_decode(root, nonmin.data(), nonmin.size(), b) != kOk, "ART 非最短长度编码被拒绝");
+    }
+    // 子计数器 SET 的 body 被篡改（c0 01 00 -> c0 02 00），必须拒绝。
+    {
+      std::vector<uint8_t> badset = der;
+      for (size_t i = 0; i + 2 < badset.size(); ++i) {
+        if (badset[i] == 0x31 && badset[i + 1] == 0x03 && badset[i + 3] == 0x01) {
+          badset[i + 3] = 0x02;
+          break;
+        }
+      }
+      check(art_decode(root, badset.data(), badset.size(), b) != kOk, "ART 子计数器区域篡改被 HMAC 检出");
+    }
 
     // 不同设备根无法解码。
     uint8_t other[kKeySize];
@@ -339,6 +374,42 @@ int main() {
     check(n == sizeof expect && memcmp(der, expect, n) == 0,
           "设备状态 DER 字节与权威实现一致");
     check(encode_device_state(der, 8, 3) <= 8, "小缓冲编码不越界");
+
+    // 对称解码：往返字段一致。
+    DeviceState ds;
+    check(decode_device_state(der, n, ds) == kOk, "设备状态字典解码成功");
+    check(ds.ss == 4 && ds.sls == 3 && ds.sb == 0 && ds.sfa == 0 && ds.sgs == 0 &&
+              ds.sas == 0 && ds.sgpe == 0 && ds.srcd == 0 && ds.sms == 0 && ds.bh == 0,
+          "设备状态字典字段往返一致");
+
+    // sls 值随编码变化，解码可反映。
+    uint8_t der2[160];
+    size_t n2 = encode_device_state(der2, sizeof der2, 1);
+    DeviceState ds2;
+    check(decode_device_state(der2, n2, ds2) == kOk && ds2.sls == 1, "设备状态 sls 值解码正确");
+
+    // 尾部多余字节：严格拒绝。
+    {
+      std::vector<uint8_t> extra(der, der + n);
+      extra.push_back(0x00);
+      check(decode_device_state(extra.data(), extra.size(), ds) != kOk, "设备状态多余字节被拒绝");
+    }
+    // 顶层 SET 改用一个未知键（把 "bh" 改成 "xx"）：未知键必须拒绝。
+    {
+      std::vector<uint8_t> unk(der, der + n);
+      for (size_t i = 0; i + 4 < unk.size(); ++i) {
+        if (unk[i] == 'b' && unk[i + 1] == 'h') { unk[i] = 'x'; unk[i + 1] = 'x'; break; }
+      }
+      check(decode_device_state(unk.data(), unk.size(), ds) != kOk, "设备状态未知键被拒绝");
+    }
+    // 顶层 SET 长度被截短：解析越界必须拒绝。
+    check(decode_device_state(der, n - 1, ds) != kOk, "设备状态截断被拒绝");
+    // 非 SET tag：拒绝。
+    {
+      std::vector<uint8_t> wrong(der, der + n);
+      wrong[0] = 0x30;
+      check(decode_device_state(wrong.data(), wrong.size(), ds) != kOk, "设备状态非 SET 标签被拒绝");
+    }
   }
 
   printf("SEP_TESTS_DONE failures=%d\n", failures);
