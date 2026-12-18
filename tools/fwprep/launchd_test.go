@@ -170,9 +170,10 @@ func TestDNSJob(t *testing.T) {
 // v28 kept lskdd, v29 followed, v30 keeps iCloud backup, media cloud and iCloud mail on demand;
 // v31 keeps iMessage/FaceTime account services and DeviceCheck on demand; v32-v33 lower the
 // background priority of sync and indexing daemons; v34 keeps Siri's voice trigger and speech
-// synthesis daemons (corespeechd, sirittsd) on demand so "Hey Siri" can wake the assistant.
+// synthesis daemons (corespeechd, sirittsd) out of the disabled list so "Hey Siri" can wake
+// the assistant; v35 keeps corespeechd's firmware RunAtLoad/KeepAlive/LaunchEvents verbatim.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v28\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v31\n", "p1-2-v32\n", "p1-2-v33\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v28\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v31\n", "p1-2-v32\n", "p1-2-v33\n", "p1-2-v34\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -1135,8 +1136,9 @@ func TestSharingdServesTheShareSheet(t *testing.T) {
 
 // corespeechd and sirittsd are not disabled: CoreSpeech runs the "Hey Siri" voice trigger and
 // sirittsd speaks Siri's replies. Old roots get them back from disabled.plist. The cache keeps
-// both with their Mach services; corespeechd keeps RunAtLoad so the wake-word listener is armed
-// from boot, while sirittsd stays on demand.
+// both with their Mach services; corespeechd keeps its firmware job verbatim (RunAtLoad,
+// KeepAlive and LaunchEvents) so the wake-word listener is armed from boot and restarted /
+// woken by launchd in response to voice-trigger events, while sirittsd stays on demand.
 func TestSiriVoiceWakeDaemons(t *testing.T) {
 	labels := []string{"com.apple.corespeechd", "com.apple.sirittsd"}
 	disabledSet := map[string]bool{}
@@ -1226,15 +1228,19 @@ func TestSiriVoiceWakeDaemons(t *testing.T) {
 			t.Errorf("%s lost its Mach service", label)
 		}
 		if label == "com.apple.corespeechd" {
-			if job["RunAtLoad"] != true {
-				t.Error("corespeechd lost RunAtLoad; the voice trigger would not be listening at boot")
+			for _, key := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
+				if _, present := job[key]; !present {
+					t.Errorf("corespeechd lost firmware key %s; the wake-word listener would not stay armed", key)
+				}
 			}
-		} else if _, present := job["RunAtLoad"]; present {
-			t.Errorf("%s kept RunAtLoad; speech synthesis should start on demand", label)
-		}
-		for _, eager := range []string{"KeepAlive", "LaunchEvents"} {
-			if _, present := job[eager]; present {
-				t.Errorf("%s kept eager key %s", label, eager)
+		} else {
+			if _, present := job["RunAtLoad"]; present {
+				t.Errorf("%s kept RunAtLoad; speech synthesis should start on demand", label)
+			}
+			for _, eager := range []string{"KeepAlive", "LaunchEvents"} {
+				if _, present := job[eager]; present {
+					t.Errorf("%s kept eager key %s", label, eager)
+				}
 			}
 		}
 	}

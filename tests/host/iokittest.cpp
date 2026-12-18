@@ -1385,6 +1385,29 @@ static void test_sep_state_across_processes() {
     expect("shared SEP: passcode record flag set", n == sizeof rec ? rec[12] : 0xff, 1);
   }
 
+  // selector 15 用错误旧密码修改密码：失败计数与锁定同样要落盘（不能靠重启绕过退避）。
+  {
+    void* bad = alloc_guest_ool(64);
+    const uint64_t bad_addr = reinterpret_cast<uint64_t>(bad);
+    if (bad) memcpy(bad, "000000", 6);
+    expect("shared SEP: change-secret with wrong old passcode",
+           bad ? change_secret(bad_addr, 6, pwd_addr, kPwdLen) : 1,
+           static_cast<int32_t>(0xe007c006));
+    expect("shared SEP: failed change-secret locks keybag", state_bits(), 5u);
+    const std::string store =
+        std::string(path::root()) + "/private/var/db/idroid/sep-keybag.bin";
+    uint8_t rec[104] = {};
+    size_t n = 0;
+    if (FILE* f = fopen(store.c_str(), "rb")) {
+      n = fread(rec, 1, sizeof rec, f);
+      fclose(f);
+    }
+    expect("shared SEP: failed change-secret persists attempt count", n == sizeof rec ? rec[8] : 0xff, 1);
+    expect("shared SEP: unlock after failed change-secret",
+           call_method(conn, 9, {1, pwd_addr, kPwdLen}, nullptr, 0, 0).ret, 0);
+    expect("shared SEP: unlock clears persisted attempt count", state_bits(), 4u);
+  }
+
   // 失败校验的锁定状态与失败计数也在共享 keybag 里。
   expect("shared SEP: wrong passcode rejected", verify("000000", 6),
          static_cast<int32_t>(0xe007c006));

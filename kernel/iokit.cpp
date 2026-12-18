@@ -4537,7 +4537,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           had_passcode = sep_keybag().passcode_set();
           out.ret = sep_keybag().set_passcode(sep_device_root(), old_pwd.data(), old_pwd.size(),
                                           new_pwd.data(), new_pwd.size(), sep_now_seconds());
-          if (!out.ret) sep_keybag_save_locked();
+          // 旧密码错误时 set_passcode 仍会递增失败计数并锁定 keybag：与 selector 9/42 一样
+          // 必须把新状态落盘，否则重启即可清掉这次失败与退避。
+          sep_keybag_save_locked();
         }
         if (out.ret == sep::kOk) {
           std::vector<uint8_t> scrd_out;

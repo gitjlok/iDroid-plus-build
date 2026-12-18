@@ -115,6 +115,9 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := stageSystemApps(root); err != nil {
 		return err
 	}
+	if err := seedVoiceTriggerAssets(root); err != nil {
+		return err
+	}
 	if err := markMigrated(root, v); err != nil {
 		return err
 	}
@@ -290,6 +293,41 @@ func clearLaunchServicesCaches(root string) {
 			_ = os.Remove(m)
 		}
 	}
+}
+
+// Preinstalled voice-trigger assets: CoreSpeech loads the "Hey Siri" wake-word models from
+// the Data volume's /System/Library/AssetsV2/PreinstalledAssetsV2/RequiredByOs/. A restored
+// iPhone seeds those directories from the System volume's Templates/Data tree before first
+// boot; iDroid builds its Data volume from scratch, so copy the voice stack's preinstalled
+// asset folders when the template carries them and the destination does not. Existing
+// directories are left untouched (mobileassetd may have updated or migrated them already).
+var voiceTriggerAssetDirs = []string{
+	"com_apple_MobileAsset_VoiceTriggerAssets",
+	"com_apple_MobileAsset_VoiceTriggerHSAssets",
+	"com_apple_MobileAsset_SpeakerRecognitionAssets",
+	"com_apple_MobileAsset_SpeechEndpointAssets",
+}
+
+func seedVoiceTriggerAssets(root string) error {
+	const rel = "System/Library/AssetsV2/PreinstalledAssetsV2/RequiredByOs"
+	tmpl := filepath.Join(root, "System/Library/Templates/Data", rel)
+	dst := filepath.Join(root, rel)
+	for _, name := range voiceTriggerAssetDirs {
+		src := filepath.Join(tmpl, name)
+		if info, err := os.Stat(src); err != nil || !info.IsDir() {
+			continue
+		}
+		to := filepath.Join(dst, name)
+		if _, err := os.Lstat(to); err == nil {
+			continue
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("voice trigger assets %s: %w", name, err)
+		}
+		if err := copyTreeIfMissing(src, to); err != nil {
+			return fmt.Errorf("seed voice trigger assets %s: %w", name, err)
+		}
+	}
+	return nil
 }
 
 // stageSystemApps moves removable system apps out of /private/var/staged_system_apps into

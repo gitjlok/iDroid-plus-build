@@ -18,7 +18,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v34\n"
+const launchdPruneVersion = "p1-2-v35\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -453,8 +453,15 @@ var launchdEagerLabels = map[string]bool{
 var launchdStartupLabels = map[string]bool{
 	"com.apple.remindd":      true,
 	"com.apple.mobiletimerd": true,
-	// CoreSpeech runs the "Hey Siri" voice trigger. It has to be listening from boot,
-	// not only once something asks for its Mach service after a wake word would arrive.
+}
+
+// Daemons whose firmware launchd definition is kept verbatim: not just RunAtLoad, but also
+// KeepAlive and LaunchEvents. CoreSpeech is a resident listener, and launchd restarts it when
+// it exits; its LaunchEvents are how launchd wakes it for voice-trigger events after a
+// restart. Stripping those keys leaves corespeechd running once at boot and, if it exits or
+// is launched by an audio event, without the trigger path that starts it again (the wake
+// listener would never re-arm). The other Siri daemons stay on demand as before.
+var launchdWholeJobLabels = map[string]bool{
 	"com.apple.corespeechd": true,
 }
 
@@ -710,6 +717,9 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 				delete(lds, key)
 				continue
 			}
+			if launchdWholeJobLabels[label] {
+				continue
+			}
 			// Keep MachServices (and all other attributes) so user-facing daemons start on demand.
 			if watch || !launchdStartupLabels[label] {
 				delete(job, "RunAtLoad")
@@ -944,6 +954,9 @@ func jobCmd(args []string) error {
 		}
 	}
 	stageErr := stageSystemApps(*root)
+	if stageErr == nil && !isWatch(*root) {
+		stageErr = seedVoiceTriggerAssets(*root)
+	}
 	jobErr := disableDaemonsBut(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root), restored)
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)

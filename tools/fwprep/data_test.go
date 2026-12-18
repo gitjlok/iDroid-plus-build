@@ -570,3 +570,57 @@ func TestPrepareDataPreservesSetupAssistant(t *testing.T) {
 		})
 	}
 }
+
+func TestSeedVoiceTriggerAssets(t *testing.T) {
+	root := t.TempDir()
+	// No template in this root: seeding is a no-op (roots without the preinstalled tree).
+	if err := seedVoiceTriggerAssets(root); err != nil {
+		t.Fatalf("seedVoiceTriggerAssets without template: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "System/Library/AssetsV2")); !os.IsNotExist(err) {
+		t.Fatalf("AssetsV2 created without template: %v", err)
+	}
+
+	tmpl := filepath.Join(root, "System/Library/Templates/Data/System/Library/AssetsV2/PreinstalledAssetsV2/RequiredByOs")
+	vt := filepath.Join(tmpl, "com_apple_MobileAsset_VoiceTriggerAssets")
+	if err := os.MkdirAll(filepath.Join(vt, "abc123", "AssetData"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vt, "abc123", "AssetData", "corespeech.json"), []byte(`{"ok":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("corespeech.json", filepath.Join(vt, "abc123", "link")); err != nil {
+		t.Fatal(err)
+	}
+	// Unrelated preinstalled assets are not copied.
+	if err := os.MkdirAll(filepath.Join(tmpl, "com_apple_MobileAsset_Font7"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := seedVoiceTriggerAssets(root); err != nil {
+		t.Fatalf("seedVoiceTriggerAssets: %v", err)
+	}
+	dst := filepath.Join(root, "System/Library/AssetsV2/PreinstalledAssetsV2/RequiredByOs/com_apple_MobileAsset_VoiceTriggerAssets")
+	raw, err := os.ReadFile(filepath.Join(dst, "abc123", "AssetData", "corespeech.json"))
+	if err != nil || string(raw) != `{"ok":true}` {
+		t.Fatalf("seeded asset file = %q (%v)", raw, err)
+	}
+	if target, err := os.Readlink(filepath.Join(dst, "abc123", "link")); err != nil || target != "corespeech.json" {
+		t.Fatalf("seeded symlink = %q (%v)", target, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "System/Library/AssetsV2/PreinstalledAssetsV2/RequiredByOs/com_apple_MobileAsset_Font7")); !os.IsNotExist(err) {
+		t.Fatalf("unrelated preinstalled asset was seeded: %v", err)
+	}
+
+	// Existing destination content is preserved (mobileassetd owns it once seeded).
+	if err := os.WriteFile(filepath.Join(dst, "abc123", "AssetData", "corespeech.json"), []byte("updated"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedVoiceTriggerAssets(root); err != nil {
+		t.Fatalf("second seedVoiceTriggerAssets: %v", err)
+	}
+	raw, err = os.ReadFile(filepath.Join(dst, "abc123", "AssetData", "corespeech.json"))
+	if err != nil || string(raw) != "updated" {
+		t.Fatalf("existing asset overwritten: %q (%v)", raw, err)
+	}
+}
