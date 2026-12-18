@@ -6,6 +6,7 @@
 //   scripts/test-host.sh
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "../../kernel/sep.h"
@@ -343,16 +344,103 @@ int main() {
 
   // AppleKeyStore keybag 状态机与 DER 状态字典。
   {
+    uint8_t seed[kKeySize];
+    fixed_seed(seed);
+    RootKeys root;
+    derive_root(seed, root);
+
     Keybag kb;
     check(kb.lock_state() == 6, "锁状态含无密码位与启动解锁位");
     check(kb.device_state_sls() == 3, "设备状态 sls=3 表示无密码");
     check(!is_per_user_bag(0) && !is_per_user_bag(0xfffffffdULL) && is_per_user_bag(0xfffffffcULL),
           "per-user 句柄边界正确（< -3）");
 
-    check(kb.unlock(false) == kOk && !kb.locked(), "无密码设备空密码解锁成功");
+    check(kb.unlock(root, nullptr, 0, 100) == kOk && !kb.locked(),
+          "无密码设备空密码解锁成功");
     check(kb.lock(0) == kOk && kb.locked(), "设备句柄锁屏成功");
-    check(kb.unlock(true) == kOk && !kb.locked(), "有密码输入解锁清除 latch");
+    check(kb.unlock(root, reinterpret_cast<const uint8_t*>("1234"), 4, 100) == kOk &&
+              !kb.locked(),
+          "无密码设备任意输入仍解锁（保持兼容语义）");
     check(kb.lock(0xfffffffcULL) == kAksNotFound, "per-user 句柄锁屏返回 NotFound");
+
+    // 有密码设备：首次设置（固定盐便于复现）。
+    const uint8_t salt[kPasscodeSaltSize] = {1, 2, 3, 4, 5, 6, 7, 8,
+                                             9, 10, 11, 12, 13, 14, 15, 16};
+    const uint8_t p1[] = {'1', '2', '3', '4', '5', '6'};
+    const uint8_t wrong[] = {'0', '0', '0', '0', '0', '0'};
+    check(kb.set_passcode(root, nullptr, 0, p1, sizeof p1, 200, salt) == kOk,
+          "首次设置密码成功");
+    check(kb.passcode_set() && kb.unlocked_since_boot() && !kb.locked(),
+          "设置密码后设备保持使用中的解锁状态");
+    check(kb.device_state_sls() == 0 && kb.state_ss() == 4 && kb.lock_state() == 4,
+          "有密码且解锁：sls=0 ss=4 lock_state=4");
+    check(kb.lock(0) == kOk && kb.locked() && kb.device_state_sls() == 1 && kb.state_ss() == 5,
+          "再次锁屏后 sls=1 ss=5");
+    check(kb.lock_state() == 5, "再次锁屏后 lock_state 含锁定与启动解锁位");
+
+    // 错误密码：失败并计数，成功解锁后清零。
+    check(kb.unlock(root, wrong, sizeof wrong, 210) == kAuthFailed && kb.locked() &&
+              kb.failed_attempts() == 1,
+          "错误密码解锁失败并计数");
+    check(kb.unlock(root, p1, sizeof p1, 211) == kOk && !kb.locked() &&
+              kb.failed_attempts() == 0 && kb.device_state_sls() == 0,
+          "正确密码解锁成功并清失败计数");
+    check(kb.verify(root, wrong, sizeof wrong, 212) == kAuthFailed && kb.locked(),
+          "verify 错误密码失败并视为未解锁");
+    check(kb.verify(root, p1, sizeof p1, 213) == kOk && kb.locked(),
+          "verify 正确密码只校验不改变锁定状态");
+
+    // 5 次失败进入 60 秒退避：期间正确密码也被拒，到期后恢复。
+    check(kb.unlock(root, p1, sizeof p1, 220) == kOk, "退避测试前解锁成功");
+    for (int i = 0; i < kMaxPasscodeAttempts; ++i)
+      kb.verify(root, wrong, sizeof wrong, 300 + i);
+    check(kb.failed_attempts() == kMaxPasscodeAttempts, "连续失败达到上限");
+    check(kb.backoff_seconds(301) > 0, "退避窗口内 backoff 非零");
+    check(kb.unlock(root, p1, sizeof p1, 304) == kAuthFailed, "退避期内正确密码被拒");
+    check(kb.unlock(root, p1, sizeof p1, 304 + kLockoutSeconds) == kOk && !kb.locked(),
+          "退避到期后正确密码可解锁");
+    check(kb.failed_attempts() == 0 && kb.backoff_seconds(400) == 0,
+          "解锁成功后失败计数与退避清零");
+
+    // 修改密码需要旧密码；旧密码失效；跨设备不可用。
+    check(kb.set_passcode(root, wrong, sizeof wrong, p1, sizeof p1, 500, salt) == kAuthFailed,
+          "修改密码时旧密码错误被拒");
+    const uint8_t p2[] = {'n', 'e', 'w', 'p', 'i', 'n'};
+    check(kb.set_passcode(root, p1, sizeof p1, p2, sizeof p2, 501, salt) == kOk,
+          "验证旧密码后修改密码成功");
+    check(kb.unlock(root, p1, sizeof p1, 502) == kAuthFailed, "旧密码修改后失效");
+    check(kb.unlock(root, p2, sizeof p2, 503) == kOk, "新密码可解锁");
+    {
+      uint8_t other[kKeySize];
+      memcpy(other, seed, kKeySize);
+      other[0] ^= 0xff;
+      RootKeys root2;
+      derive_root(other, root2);
+      check(kb.verify(root2, p2, sizeof p2, 504) == kAuthFailed,
+            "不同设备根无法通过密码校验");
+    }
+    // 删除密码（new 为空）回到无密码状态。
+    check(kb.set_passcode(root, p2, sizeof p2, nullptr, 0, 505) == kOk && !kb.passcode_set(),
+          "空新密码删除密码成功");
+    check(kb.lock_state() == 6 && kb.device_state_sls() == 3 && !kb.locked(),
+          "删除密码后回到无密码状态");
+    check(kb.unlock(root, wrong, sizeof wrong, 506) == kOk,
+          "删除密码后任意输入解锁成功（兼容无密码语义）");
+
+    // 完整 10 字段 DER 编码可承载有密码设备的 ss/sls/sfa/sb。
+    {
+      DeviceState st;
+      st.ss = 5;
+      st.sls = 1;
+      st.sfa = 3;
+      st.sb = 42;
+      uint8_t der3[160];
+      const size_t n3 = encode_device_state_full(der3, sizeof der3, st);
+      DeviceState parsed;
+      check(decode_device_state(der3, n3, parsed) == kOk && parsed.ss == 5 && parsed.sls == 1 &&
+                parsed.sfa == 3 && parsed.sb == 42,
+            "完整设备状态字典携带 ss/sls/sfa/sb");
+    }
 
     // DER 字节与权威实现对齐（sls=3 的 10 字段字典）。
     // 每个 SEQUENCE = tag(1)+len(1)+ UTF8(2+kl) + INTEGER(2+1)，内容长度 kl+5。
@@ -410,6 +498,211 @@ int main() {
       wrong[0] = 0x30;
       check(decode_device_state(wrong.data(), wrong.size(), ds) != kOk, "设备状态非 SET 标签被拒绝");
     }
+  }
+
+  // keybag 持久化：校验器落盘后可跨重启恢复，重启后有密码设备处于锁定状态；
+  // 篡改、换设备根与截断记录都必须被拒绝且不改变原状态。
+  {
+    uint8_t seed[kKeySize];
+    fixed_seed(seed);
+    RootKeys root;
+    derive_root(seed, root);
+    RootKeys other = root;
+    other.uid[0] ^= 0xff;
+
+    Keybag kb;
+    const uint8_t salt[kPasscodeSaltSize] = {7, 6, 5, 4, 3, 2, 1, 0,
+                                             0, 1, 2, 3, 4, 5, 6, 7};
+    const uint8_t pwd[] = {'p', 'a', 's', 's', '1', '2'};
+    check(kb.set_passcode(root, nullptr, 0, pwd, sizeof pwd, 10, salt) == kOk,
+          "持久化测试：设置密码");
+    check(kb.verify(root, reinterpret_cast<const uint8_t*>("bad"), 3, 11) == kAuthFailed &&
+              kb.failed_attempts() == 1,
+          "持久化测试：记录一次失败");
+
+    uint8_t rec[Keybag::kPersistSize];
+    kb.persist(root, rec);
+    check(rec[0] == 'I' && rec[7] == '1', "持久化记录带 magic");
+
+    // 模拟重启：新 Keybag 从记录恢复 → 有密码设备锁定且本次启动未解锁。
+    Keybag restored;
+    check(restored.restore(root, rec, sizeof rec), "持久化记录可恢复");
+    check(restored.passcode_set() && restored.locked() && !restored.unlocked_since_boot(),
+          "重启后有密码设备处于锁定、本次启动未解锁状态");
+    check(restored.failed_attempts() == 1, "重启后保留失败计数");
+    check(restored.lock_state() == 1 && restored.device_state_sls() == 1 &&
+              restored.state_ss() == 1,
+          "重启后锁状态为已锁定、未设解锁位");
+    check(restored.unlock(root, pwd, sizeof pwd, 20) == kOk && !restored.locked() &&
+              restored.unlocked_since_boot(),
+          "重启后正确密码可解锁");
+    const uint8_t wrong[] = {'x', 'x', 'x'};
+    check(restored.unlock(root, wrong, sizeof wrong, 21) == kAuthFailed,
+          "重启后错误密码被拒");
+
+    // 删除密码后落盘 → 恢复为无密码设备。
+    check(kb.set_passcode(root, pwd, sizeof pwd, nullptr, 0, 30) == kOk, "持久化测试：删除密码");
+    kb.persist(root, rec);
+    Keybag cleared;
+    check(cleared.restore(root, rec, sizeof rec) && !cleared.passcode_set() &&
+              !cleared.locked() && cleared.lock_state() == 6,
+          "无密码记录恢复为开放设备");
+
+    // 篡改校验器 / 换设备根 / 长度不符：拒绝且不污染当前状态。
+    kb.persist(root, rec);
+    uint8_t bad[Keybag::kPersistSize];
+    memcpy(bad, rec, sizeof bad);
+    bad[40] ^= 0x01;  // verifier 内一字节
+    Keybag keep;
+    check(!keep.restore(root, bad, sizeof bad) && !keep.passcode_set(),
+          "篡改记录被拒绝且不改变状态");
+    check(!keep.restore(other, rec, sizeof rec), "不同设备根拒绝恢复记录");
+    check(!keep.restore(root, rec, sizeof rec - 1), "截断记录被拒绝");
+    bad[12] = 0x80;
+    check(!keep.restore(root, bad, sizeof bad), "非法 flags 被拒绝");
+  }
+
+  // 业务端点：scrd 凭据上下文、sks 密钥封装、arts 防重放票据。
+  {
+    uint8_t seed[kKeySize];
+    fixed_seed(seed);
+    RootKeys root;
+    derive_root(seed, root);
+    Enclave sep(root);
+    std::vector<uint8_t> out;
+
+    // scrd：创建上下文 → 写入密码类凭据 → 读取 → 删除。
+    check(sep.transact(kEndpointScrd, kScrdCreate, nullptr, 0, out) == kOk &&
+              out.size() == kCredentialIdSize,
+          "scrd 创建 16 字节上下文标识");
+    const std::vector<uint8_t> ctx_id = out;
+    std::vector<uint8_t> creat_again;
+    check(sep.transact(kEndpointScrd, kScrdCreate, nullptr, 0, creat_again) == kOk &&
+              creat_again != ctx_id && sep.vault().count() == 2,
+          "scrd 新上下文标识互不相同");
+    std::vector<uint8_t> set_req(ctx_id);
+    const uint32_t type = kCredTypePasscode;
+    set_req.resize(ctx_id.size() + 4);
+    memcpy(set_req.data() + ctx_id.size(), &type, 4);
+    const char pwd[] = "123456";
+    set_req.insert(set_req.end(), pwd, pwd + sizeof pwd - 1);
+    check(sep.transact(kEndpointScrd, kScrdSet, set_req.data(), set_req.size(), out) == kOk,
+          "scrd 写入类型 5 的凭据成功");
+    std::vector<uint8_t> get_req = ctx_id;
+    get_req.resize(ctx_id.size() + 4);
+    memcpy(get_req.data() + ctx_id.size(), &type, 4);
+    check(sep.transact(kEndpointScrd, kScrdGet, get_req.data(), get_req.size(), out) == kOk &&
+              out.size() == 6 && memcmp(out.data(), "123456", 6) == 0,
+          "scrd 读回凭据内容一致");
+    uint8_t buf[kCredentialMaxBytes];
+    size_t got_len = 0;
+    check(sep.vault().get_passcode(ctx_id.data(), buf, sizeof buf, got_len) && got_len == 6,
+          "凭证库按密码类句柄取数成功");
+    check(!sep.vault().get_passcode(creat_again.data(), buf, sizeof buf, got_len),
+          "未写入凭据的上下文取数失败");
+    const uint32_t wrong_type = 99;
+    memcpy(get_req.data() + ctx_id.size(), &wrong_type, 4);
+    check(sep.transact(kEndpointScrd, kScrdGet, get_req.data(), get_req.size(), out) != kOk,
+          "scrd 类型不匹配读取失败");
+    sep.vault().mark_verified(ctx_id.data(), 1000, kVerifiedPassphraseTtl);
+    check(sep.vault().is_verified(ctx_id.data(), 1200) &&
+              !sep.vault().is_verified(ctx_id.data(), 1000 + kVerifiedPassphraseTtl),
+          "验证上下文在 300 秒窗口内有效、到期失效");
+    check(sep.transact(kEndpointScrd, kScrdDelete, ctx_id.data(), ctx_id.size(), out) == kOk &&
+              !sep.vault().exists(ctx_id.data()),
+          "scrd 删除上下文成功");
+
+    // sks：按保护类封包/解封，跨保护类与跨设备隔离。
+    const char secret[] = "sks-wrapped-secret";
+    std::vector<uint8_t> wrap_req;
+    const uint32_t cls = 9;
+    wrap_req.resize(4);
+    memcpy(wrap_req.data(), &cls, 4);
+    wrap_req.insert(wrap_req.end(), secret, secret + sizeof secret - 1);
+    check(sep.transact(kEndpointSks, kSksWrap, wrap_req.data(), wrap_req.size(), out) == kOk &&
+              out.size() > sizeof secret - 1,
+          "sks 按保护类封装成功");
+    const std::vector<uint8_t> blob = out;
+    std::vector<uint8_t> unwrap_req(4);
+    memcpy(unwrap_req.data(), &cls, 4);
+    unwrap_req.insert(unwrap_req.end(), blob.begin(), blob.end());
+    check(sep.transact(kEndpointSks, kSksUnwrap, unwrap_req.data(), unwrap_req.size(), out) == kOk &&
+              out.size() == sizeof secret - 1 &&
+              memcmp(out.data(), secret, out.size()) == 0,
+          "sks 解封恢复原文");
+    const uint32_t wrong_cls = 8;
+    memcpy(unwrap_req.data(), &wrong_cls, 4);
+    check(sep.transact(kEndpointSks, kSksUnwrap, unwrap_req.data(), unwrap_req.size(), out) != kOk,
+          "sks 跨保护类解封被拒");
+
+    // arts：读取当前票据，接受递增票据后拒绝重放。
+    Art a;
+    a.counter = 21;
+    for (size_t i = 0; i < kDigestSize; ++i) a.manifest[i] = static_cast<uint8_t>(0x30 + i);
+    sep.art_install(a);
+    check(sep.transact(kEndpointArts, kArtsGet, nullptr, 0, out) == kOk, "arts 读取当前票据成功");
+    Art next = a;
+    next.counter = 22;
+    std::vector<uint8_t> next_der;
+    art_encode(root, next, next_der);
+    check(sep.transact(kEndpointArts, kArtsAccept, next_der.data(), next_der.size(), out) == kOk,
+          "arts 接受递增票据成功");
+    check(sep.transact(kEndpointArts, kArtsAccept, next_der.data(), next_der.size(), out) != kOk,
+          "arts 拒绝重放同一票据");
+
+    // sbio：没有生物传感器 —— 状态恒为未录入、校验失败、录入被拒。
+    check(sep.transact(kEndpointSbio, kSbioGetState, nullptr, 0, out) == kOk &&
+              out.size() == 8 && out[0] == 0 && out[4] == 0,
+          "sbio 状态报告未录入且未锁定");
+    check(sep.transact(kEndpointSbio, kSbioVerify, nullptr, 0, out) == kAuthFailed,
+          "sbio 校验返回认证失败以便调用方回退密码");
+    check(sep.transact(kEndpointSbio, kSbioEnroll, nullptr, 0, out) != kOk,
+          "sbio 录入因无传感器被拒");
+
+    // sars：代次计数器单调递增，重复提交同一摘要被拒。
+    check(sep.transact(kEndpointSars, kSarsGet, nullptr, 0, out) == kOk &&
+              out.size() == 8 && *reinterpret_cast<uint64_t*>(out.data()) == 0,
+          "sars 初始代次为 0");
+    uint8_t d1[kDigestSize], d2[kDigestSize];
+    for (size_t i = 0; i < kDigestSize; ++i) { d1[i] = static_cast<uint8_t>(i); d2[i] = static_cast<uint8_t>(i + 1); }
+    check(sep.transact(kEndpointSars, kSarsAdvance, d1, kDigestSize, out) == kOk &&
+              *reinterpret_cast<uint64_t*>(out.data()) == 1,
+          "sars 提交新摘要后计数推进到 1");
+    check(sep.transact(kEndpointSars, kSarsAdvance, d1, kDigestSize, out) != kOk,
+          "sars 拒绝重复摘要（重放）");
+    check(sep.transact(kEndpointSars, kSarsAdvance, d2, kDigestSize, out) == kOk &&
+              *reinterpret_cast<uint64_t*>(out.data()) == 2,
+          "sars 提交新摘要后计数推进到 2");
+    check(sep.transact(kEndpointSars, kSarsAdvance, d2, 19, out) != kOk,
+          "sars 摘要长度不符被拒");
+
+    // xart：按名字保存封装数据、列举、改名解封失败、删除。
+    std::vector<uint8_t> xreq;
+    xreq.push_back(4);
+    xreq.insert(xreq.end(), {'t','e','s','t'});
+    xreq.insert(xreq.end(), {'x','a','r','t','-','d','a','t','a'});
+    check(sep.transact(kEndpointXart, kXartSet, xreq.data(), xreq.size(), out) == kOk,
+          "xart 写入命名数据成功");
+    xreq.resize(5);  // name_len + name
+    check(sep.transact(kEndpointXart, kXartGet, xreq.data(), xreq.size(), out) == kOk &&
+              std::string(out.begin(), out.end()) == "xart-data",
+          "xart 读回原文一致");
+    check(sep.transact(kEndpointXart, kXartList, nullptr, 0, out) == kOk &&
+              out.size() == 1 + 1 + 4 + 1 && out[0] == 1 && out[1] == 4 &&
+              memcmp(out.data() + 2, "test", 4) == 0 && out[6] == 9,
+          "xart 列举返回名字与长度");
+    std::vector<uint8_t> other_name = xreq;
+    other_name[1] = 'T';
+    check(sep.transact(kEndpointXart, kXartGet, other_name.data(), other_name.size(), out) != kOk,
+          "xart 换名读取失败");
+    check(sep.transact(kEndpointXart, kXartDelete, xreq.data(), xreq.size(), out) == kOk &&
+              sep.transact(kEndpointXart, kXartGet, xreq.data(), xreq.size(), out) != kOk,
+          "xart 删除后读取失败");
+    xreq.push_back('b');
+    std::vector<uint8_t> big = xreq;
+    big.insert(big.end(), kXartMaxData + 1, 'A');
+    check(sep.transact(kEndpointXart, kXartSet, big.data(), big.size(), out) != kOk,
+          "xart 超过 256 字节被拒");
   }
 
   printf("SEP_TESTS_DONE failures=%d\n", failures);

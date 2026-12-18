@@ -23,7 +23,7 @@ iDroid+ 在 Android 手机上以普通应用的方式原生运行未修改的 iO
 
 - iOS / iPadOS 的 Apple 账户、iCloud、查找网络、App Store 的账户与商店服务已按需启动，并补充恢复了 iCloud 备份、iCloud 媒体云、iCloud 邮件、DeviceCheck，以及 iMessage/FaceTime 的账户与通信服务，无需开机自启，不影响启动速度。
 - “设置 → 设备 → 序列号”已加入登录前提示：登录 Apple ID 或 iCloud 前建议生成随机序列号并重启，避免多台设备共用默认序列号。
-- 受硬件条件限制，目前没有基带与短信能力，Apple ID 双重认证请使用已信任的 Apple 设备确认；没有安全隔区与 FairPlay，App Store 下载的加密应用仍不能安装或运行；iMessage/FaceTime 虽已按需启用相关服务，但仍需真机验证。
+- 受硬件条件限制，目前没有基带与短信能力，Apple ID 双重认证请使用已信任的 Apple 设备确认；安全隔区为软件语义模拟，可模拟设备密码的设置/修改/删除、锁定/解锁校验、失败退避与 keybag 状态，但没有硬件密钥与 FairPlay，App Store 下载的加密应用仍不能安装或运行；iMessage/FaceTime 虽已按需启用相关服务，但仍需真机验证。
 - 该功能属于实验性尝试，实际可用性取决于账号风控、双重认证方式与机型环境，请在遵守 Apple 服务条款的前提下使用自己的账号。
 
 ## 系统维护与版本

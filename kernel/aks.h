@@ -34,6 +34,44 @@ constexpr int32_t kReturnNotFound = static_cast<int32_t>(0xe00002f0);
 constexpr int32_t kReturnPolicyError = static_cast<int32_t>(0xe007c008);
 constexpr int32_t kReturnPolicyInvalid = static_cast<int32_t>(0xe007c009);
 constexpr int32_t kReturnDecodeError = static_cast<int32_t>(0xe007c013);
+constexpr int32_t kReturnCredentialNotFound = static_cast<int32_t>(0xe007c01a);
+
+// libaks kAKSVerifyPassword (selector 42) packed input:
+//   [u32 count][u32 slot0Len][slot0 bytes padded to 4B]
+//   [optional u32 slot1Len][slot1 bytes (16B ACM reference)]
+struct VerifySecretRequest {
+  std::vector<uint8_t> secret;
+  bool has_acm_handle = false;
+  uint8_t acm_handle[16] = {};
+};
+
+inline int32_t parse_verify_request(const uint8_t* in, size_t len, VerifySecretRequest& out) {
+  out = VerifySecretRequest{};
+  if (!in || len < 8) return kReturnBadArgument;
+  auto word = [&](size_t at) {
+    uint32_t v = 0;
+    memcpy(&v, in + at, 4);
+    return v;
+  };
+  const uint32_t count = word(0);
+  if (count < 1 || count > 2) return kReturnBadArgument;
+  const uint32_t slot0_len = word(4);
+  constexpr uint32_t kMaxSecret = 128;
+  if (slot0_len > kMaxSecret) return kReturnBadArgument;
+  const size_t padded0 = (static_cast<size_t>(slot0_len) + 3u) & ~size_t{3};
+  if (8 + padded0 > len) return kReturnBadArgument;
+  out.secret.assign(in + 8, in + 8 + slot0_len);
+  size_t at = 8 + padded0;
+  if (count == 2) {
+    if (at + 4 > len) return kReturnBadArgument;
+    const uint32_t slot1_len = word(at);
+    at += 4;
+    if (slot1_len != 16 || at + 16 > len) return kReturnBadArgument;
+    out.has_acm_handle = true;
+    memcpy(out.acm_handle, in + at, 16);
+  }
+  return kReturnSuccess;
+}
 
 // Protection class WhenPasscodeSetThisDeviceOnly (key_class_akpu): unavailable without a passcode.
 constexpr uint32_t kKeyClassAkpu = 12;
@@ -235,12 +273,13 @@ inline bool is_supported_acl_op(DerView k) {
   return str_eq(k, "dacl") || str_eq(k, "oe") || str_eq(k, "od") || str_eq(k, "odel");
 }
 
-// Validates a keybag protection class before use. Rejects values outside 32-bit unsigned range
-// and refuses key_class_akpu (WhenPasscodeSetThisDeviceOnly, with or without generation bits)
-// on a device without a passcode.
-inline int32_t check_key_class(int64_t key_class, int32_t range_err) {
+// Validates a keybag protection class before use. Rejects values outside 32-bit unsigned range.
+// kKeyClassAkpu (WhenPasscodeSetThisDeviceOnly) exists only once a passcode is set; on a
+// passcode-less device it is reported NotFound, as before.
+inline int32_t check_key_class(int64_t key_class, int32_t range_err, bool passcode_set = false) {
   if (key_class < 0 || key_class > 0xffffffffll) return range_err;
-  if ((static_cast<uint32_t>(key_class) & 0x1fu) == kKeyClassAkpu) return kReturnNotFound;
+  if ((static_cast<uint32_t>(key_class) & 0x1fu) == kKeyClassAkpu && !passcode_set)
+    return kReturnNotFound;
   return kReturnSuccess;
 }
 
@@ -323,7 +362,7 @@ struct ParsedRefKey {
   DerView ed{};
 };
 
-inline int32_t parse_ref_key_blob(DerView blob, ParsedRefKey& parsed) {
+inline int32_t parse_ref_key_blob(DerView blob, ParsedRefKey& parsed, bool passcode_set = false) {
   if (!dict_validate(blob)) return kReturnDecodeError;
   DerView inner_rk;
   if (!dict_find(blob, "rk", inner_rk) || !dict_validate(inner_rk)) return kReturnDecodeError;
@@ -349,7 +388,7 @@ inline int32_t parse_ref_key_blob(DerView blob, ParsedRefKey& parsed) {
   if (!find_external_data(blob, ed)) return kReturnDecodeError;
   parsed.ed = ed;
   if (parsed.key_type != kKeyTypeSym) return kReturnUnsupported;
-  return check_key_class(parsed.key_class, kReturnDecodeError);
+  return check_key_class(parsed.key_class, kReturnDecodeError, passcode_set);
 }
 
 using RandomFn = bool (*)(uint8_t* dst, size_t len);
@@ -370,9 +409,9 @@ inline bool default_random(uint8_t* dst, size_t len) {
 
 inline int32_t build_ref_key_blob(int64_t key_class, int64_t key_type, DerView ed,
                                   uint8_t key_id_out[kRefKeyIdSize], std::vector<uint8_t>& blob_out,
-                                  RandomFn rng) {
+                                  RandomFn rng, bool passcode_set = false) {
   if (key_type != kKeyTypeSym) return kReturnUnsupported;
-  if (int32_t r = check_key_class(key_class, kReturnBadArgument)) return r;
+  if (int32_t r = check_key_class(key_class, kReturnBadArgument, passcode_set)) return r;
   if (int32_t r = check_acl(ed, nullptr)) return r;
   if (!rng(key_id_out, kRefKeyIdSize)) return kReturnError;
 
@@ -439,10 +478,11 @@ inline int32_t unseal_payload(const ParsedRefKey& rk, DerView cipher_der,
 
 // Handles AppleKeyStore selector 43 (0x2b): input is a DER dictionary carrying operation "o"
 // and operation parameters; output is written to `out`.
-inline int32_t ref_key_method(int32_t /*keybag_handle*/, const uint8_t* in, size_t in_len,
-                              std::vector<uint8_t>& out, RandomFn rng = default_random) {
+inline int32_t ref_key_method(int32_t /*keybag_handle*/, const uint8_t* req_in, size_t in_len,
+                              std::vector<uint8_t>& out, RandomFn rng = default_random,
+                              bool passcode_set = false) {
   out.clear();
-  const DerView req{in, in_len};
+  const DerView req{req_in, in_len};
   if (!dict_validate(req)) return kReturnBadArgument;
 
   DerView op_der, op_str;
@@ -456,7 +496,7 @@ inline int32_t ref_key_method(int32_t /*keybag_handle*/, const uint8_t* in, size
     if (!dict_find(req, "kt", kt_der) || !read_int(kt_der, key_type)) return kReturnBadArgument;
     if (!find_external_data(req, ed_der)) return kReturnBadArgument;
     uint8_t key_id[kRefKeyIdSize];
-    return build_ref_key_blob(key_class, key_type, ed_der, key_id, out, rng);
+    return build_ref_key_blob(key_class, key_type, ed_der, key_id, out, rng, passcode_set);
   }
 
   // SecAccessControl names encrypt/wrap with kAKSKeyOpEncrypt ("oe") and decrypt/unwrap with
@@ -467,7 +507,7 @@ inline int32_t ref_key_method(int32_t /*keybag_handle*/, const uint8_t* in, size
         !read_exact_tlv(data_der, kTagOctet, plain))
       return kReturnBadArgument;
     ParsedRefKey rk;
-    if (int32_t r = parse_ref_key_blob(rk_der, rk)) return r;
+    if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set)) return r;
     if (int32_t r = check_acl(rk.ed, "oe")) return r;
     seal_payload(rk.key_class, rk.key_id, plain, out);
     return kReturnSuccess;
@@ -477,7 +517,7 @@ inline int32_t ref_key_method(int32_t /*keybag_handle*/, const uint8_t* in, size
     DerView rk_der, data_der;
     if (!dict_find(req, "rk", rk_der) || !dict_find(req, "d", data_der)) return kReturnBadArgument;
     ParsedRefKey rk;
-    if (int32_t r = parse_ref_key_blob(rk_der, rk)) return r;
+    if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set)) return r;
     if (int32_t r = check_acl(rk.ed, "od")) return r;
     return unseal_payload(rk, data_der, out);
   }
@@ -496,7 +536,7 @@ inline int32_t ref_key_method(int32_t /*keybag_handle*/, const uint8_t* in, size
 
     uint8_t key_id[kRefKeyIdSize];
     std::vector<uint8_t> blob_der, cipher_der;
-    if (int32_t r = build_ref_key_blob(key_class, key_type, ed_der, key_id, blob_der, rng)) return r;
+    if (int32_t r = build_ref_key_blob(key_class, key_type, ed_der, key_id, blob_der, rng, passcode_set)) return r;
     seal_payload(key_class, key_id, plain, cipher_der);
 
     // aks_ref_key_create_and_{encrypt,wrap} expects a SEQUENCE of two OCTET STRINGs:
@@ -514,7 +554,7 @@ inline int32_t ref_key_method(int32_t /*keybag_handle*/, const uint8_t* in, size
     DerView rk_der;
     if (!dict_find(req, "rk", rk_der)) return kReturnBadArgument;
     ParsedRefKey rk;
-    if (int32_t r = parse_ref_key_blob(rk_der, rk)) return r;
+    if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set)) return r;
     if (int32_t r = check_acl(rk.ed, "odel")) return r;
     return kReturnSuccess;
   }

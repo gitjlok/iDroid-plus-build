@@ -73,15 +73,41 @@ int deallocate(uint64_t, uint64_t) { return 0; }
 }  // namespace vm
 
 namespace trap {
+// qemu-user does not implement process_vm_readv/writev (ENOSYS); the guest pages are mapped in
+// this process, so fall back to a direct copy after checking /proc/self/maps permissions.
+static bool mapped_for(uint64_t addr, size_t n, bool write) {
+  if (!n) return true;
+  FILE* f = fopen("/proc/self/maps", "r");
+  if (!f) return false;
+  char line[512];
+  bool ok = false;
+  while (fgets(line, sizeof line, f)) {
+    unsigned long long lo = 0, hi = 0;
+    char perms[8] = {};
+    if (sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) != 3) continue;
+    if (lo <= addr && addr + n <= hi && perms[0] == 'r' && (!write || perms[1] == 'w')) {
+      ok = true;
+      break;
+    }
+  }
+  fclose(f);
+  return ok;
+}
 bool copy_in(void* dst, uint64_t src, size_t n) {
   if (!vm::range_in_guest(src, n)) return false;
   iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
-  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+  if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n)) return true;
+  if (errno != ENOSYS || !mapped_for(src, n, false)) return false;
+  memcpy(dst, reinterpret_cast<const void*>(src), n);
+  return true;
 }
 bool copy_out(uint64_t dst, const void* src, size_t n) {
   if (!vm::range_in_guest(dst, n)) return false;
   iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
-  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+  if (process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n)) return true;
+  if (errno != ENOSYS || !mapped_for(dst, n, true)) return false;
+  memcpy(reinterpret_cast<void*>(dst), src, n);
+  return true;
 }
 }  // namespace trap
 
@@ -1077,6 +1103,85 @@ static void test_credential_manager() {
            static_cast<int32_t>(0xe00002db));  // kIOReturnNoSpace
     expect("room for a value", acm_call(conn, command(id), 4, reply, logged), 0);
   }
+
+  // 上下文生命周期与外部形式：0x01 旧版创建 17 字节、0x25/0x12 外部形式、0x16 探测。
+  expect("ACM feature probe", acm_call(conn, command(0x16), 1, reply, logged), 0);
+  expect("ACM feature probe byte", inbandFrom(reply).size(), 1u);
+  expect("ACM legacy context create", acm_call(conn, command(0x01), 17, reply, logged), 0);
+  const std::string handle = inbandFrom(reply);
+  expect("ACM legacy create returns 17 bytes", handle.size(), 17u);
+  if (handle.size() >= 16) {
+    std::string ext = command(0x25);
+    ext.append(handle.data(), 16);
+    expect("ACM external-form create", acm_call(conn, ext, 9, reply, logged), 0);
+    const std::string ext_reply = inbandFrom(reply);
+    expect("ACM external form is 9 bytes", ext_reply.size(), 9u);
+    expect("ACM external form valid flag", ext_reply.size() >= 5 ? u32At(ext_reply, 0) : 0u, 1u);
+    std::string extr = command(0x12);
+    extr.append(handle.data(), 16);
+    expect("ACM external-form legacy create", acm_call(conn, extr, 5, reply, logged), 0);
+    expect("ACM external legacy is 5 bytes", inbandFrom(reply).size(), 5u);
+  }
+
+  // 凭据写入/查询/按类型删除与 getSizeOnly。
+  if (handle.size() >= 16) {
+    std::string set = command(0x28);
+    set.append(handle.data(), 16);
+    put32(set, 5);
+    put32(set, 6);
+    set.append("123456", 6);
+    expect("ACM set passcode data", acm_call(conn, set, 0, reply, logged), 0);
+
+    auto contains = [&](uint32_t type) -> uint32_t {
+      std::string q = command(0x04);
+      q.append(handle.data(), 16);
+      put32(q, type);
+      put32(q, 0);
+      reply.clear();
+      if (acm_call(conn, q, 4, reply, logged) != 0) return 0xffffffffu;
+      const std::string r = inbandFrom(reply);
+      return r.size() >= 4 ? u32At(r, 0) : 0xffffffffu;
+    };
+    expect("ACM contains passcode credential", contains(5), 1u);
+    expect("ACM does not contain other credential", contains(7), 0u);
+
+    std::string gs = command(0x29);
+    gs.append(handle.data(), 16);
+    put32(gs, 5);
+    gs.append(1, '\x01');
+    expect("ACM get data size only", acm_call(conn, gs, 4, reply, logged), 0);
+    expect("ACM size-only reports length", u32At(inbandFrom(reply), 0), 6u);
+
+    std::string rem = command(0x09);
+    rem.append(handle.data(), 16);
+    put32(rem, 5);
+    put32(rem, 0);
+    expect("ACM remove credentials by type", acm_call(conn, rem, 0, reply, logged), 0);
+    expect("ACM credential removed", contains(5), 0u);
+  }
+
+  // 环境变量 SetEnvVar / GetEnvVar 与 69 号 ACMPoolInfo。
+  std::string envset = command(0x2c);
+  put32(envset, 7);
+  envset.append("VAL", 3);
+  expect("ACM set env var", acm_call(conn, envset, 0, reply, logged), 0);
+  std::string envget = command(0x19);
+  put32(envget, 7);
+  expect("ACM get env var", acm_call(conn, envget, 16, reply, logged), 0);
+  expect("ACM env var value", inbandFrom(reply) == "VAL" ? 0 : -1, 0);
+  std::string pool = command(0x19);
+  put32(pool, 69);
+  expect("ACM pool info", acm_call(conn, pool, 26, reply, logged), 0);
+  const std::string info = inbandFrom(reply);
+  expect("ACM pool info size", info.size(), 26u);
+  if (info.size() >= 8) {
+    uint16_t max_total = 0, max_disp = 0, active = 0;
+    memcpy(&max_total, info.data(), 2);
+    memcpy(&max_disp, info.data() + 2, 2);
+    memcpy(&active, info.data() + 4, 2);
+    expect("ACM pool max totals", max_total == 256 && max_disp == 192 ? 0 : -1, 0);
+    expect("ACM pool active contexts", active > 0 ? 1 : 0, 1);
+  }
 }
 
 // Threads that look services up and open them all at once, from the process's first call on, which
@@ -1189,6 +1294,234 @@ static void test_keystore() {
     const int32_t r = call_method(conn, 8, {0xfffffffcULL}, nullptr, 0, 0).ret;
     expect("AppleKeyStore selector 8 per-user handle not found", r, static_cast<int32_t>(0xe00002f0));
   }
+  // selector 7 lock state (no passcode: 2|4) and selector 42 verify on a passcode-less device.
+  {
+    auto st = call_method(conn, 7, {}, nullptr, 0, 0, 1);
+    uint64_t bits = 0;
+    if (st.payload.size() >= 16) memcpy(&bits, st.payload.data() + 8, 8);
+    expect("AppleKeyStore selector 7 no-passcode lock state", st.ret, 0);
+    expect("AppleKeyStore selector 7 lock state bits", bits, 6u);
+    std::vector<uint8_t> packed(8, 0);
+    const uint32_t one = 1;
+    memcpy(packed.data(), &one, 4);  // count=1, slot0 length 0
+    expect("AppleKeyStore selector 42 empty verify on no-passcode device",
+           call_method(conn, 42, {}, packed.data(), packed.size(), 0).ret, 0);
+  }
+}
+
+// 软件 SEP 的状态必须在所有 guest 进程间共享：真机只有一个 SEP，而 ikernel 为每个
+// guest 进程 fork 一次。子进程设置的密码、父进程的校验/解锁/删除都应看到同一份 keybag。
+static void test_sep_state_across_processes() {
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleKeyStore</string></dict>");
+  put32(type, 0);
+  const uint64_t iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const uint64_t node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  const uint64_t conn = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  expect("shared SEP: open AppleKeyStore", conn != ~0ull, 1);
+  if (conn == ~0ull) return;
+
+  void* mem = alloc_guest_ool(64);
+  if (!mem) {
+    expect("shared SEP: guest password buffer", 0, 1);
+    return;
+  }
+  const uint64_t pwd_addr = reinterpret_cast<uint64_t>(mem);
+  constexpr size_t kPwdLen = 6;
+  memcpy(mem, "123456", kPwdLen);
+
+  auto state_bits = [&]() -> uint64_t {
+    auto st = call_method(conn, 7, {}, nullptr, 0, 0, 1);
+    uint64_t bits = ~0ull;
+    if (st.ret == 0 && st.payload.size() >= 16) memcpy(&bits, st.payload.data() + 8, 8);
+    return bits;
+  };
+  auto change_secret = [&](uint64_t old_addr, uint64_t old_len, uint64_t new_addr,
+                           uint64_t new_len) -> int32_t {
+    // handle, s1, s2, old(ptr,len), new(ptr,len), blob(ptr,len), pair4(ptr,len)
+    return call_method(conn, 15, {1, 0, 0, old_addr, old_len, new_addr, new_len, 0, 0, 0, 0},
+                       nullptr, 0, 0).ret;
+  };
+  auto verify = [&](const char* pwd, size_t len) -> int32_t {
+    std::string packed;
+    put32(packed, 1);
+    put32(packed, static_cast<uint32_t>(len));
+    packed.append(pwd, len);
+    packed.append((4 - len % 4) % 4, '\0');
+    return call_method(conn, 42, {}, packed.data(), packed.size(), 0).ret;
+  };
+
+  expect("shared SEP starts with no passcode", state_bits(), 6u);
+
+  // 子进程设置密码；父进程随后应看到 passcode 状态位（而不是 fork 时的旧副本）。
+  pid_t child = fork();
+  if (child == 0) {
+    const int32_t r = change_secret(0, 0, pwd_addr, kPwdLen);
+    _exit(r == 0 ? 0 : 1);
+  }
+  int status = 0;
+  expect("shared SEP: child sets passcode",
+         child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+             WEXITSTATUS(status) == 0,
+         1);
+  expect("shared SEP: parent sees passcode state", state_bits(), 4u);
+
+  // 密码校验器应落在 guest 数据卷的 /private/var/db/idroid/sep-keybag.bin：
+  // 记录 96 字节、magic 正确、flags 指示已设密码（重启后靠它恢复锁定状态）。
+  {
+    const std::string store =
+        std::string(path::root()) + "/private/var/db/idroid/sep-keybag.bin";
+    uint8_t rec[96] = {};
+    size_t n = 0;
+    if (FILE* f = fopen(store.c_str(), "rb")) {
+      n = fread(rec, 1, sizeof rec, f);
+      fclose(f);
+    }
+    expect("shared SEP: passcode record written to data volume", n, sizeof rec);
+    expect("shared SEP: passcode record magic",
+           n == sizeof rec && memcmp(rec, "IDKBAG01", 8) == 0, 1);
+    expect("shared SEP: passcode record flag set", n == sizeof rec ? rec[12] : 0xff, 1);
+  }
+
+  // 失败校验的锁定状态与失败计数也在共享 keybag 里。
+  expect("shared SEP: wrong passcode rejected", verify("000000", 6),
+         static_cast<int32_t>(0xe007c006));
+  expect("shared SEP: failed verify locks keybag", state_bits(), 5u);
+  expect("shared SEP: selector 9 unlocks with passcode",
+         call_method(conn, 9, {1, pwd_addr, kPwdLen}, nullptr, 0, 0).ret, 0);
+  expect("shared SEP: unlock restores state bits", state_bits(), 4u);
+  expect("shared SEP: correct passcode verifies", verify("123456", 6), 0);
+
+  // 删除密码后回到无密码设备，父进程看到状态复原。
+  expect("shared SEP: delete passcode", change_secret(pwd_addr, kPwdLen, 0, 0), 0);
+  expect("shared SEP: deletion is visible to parent", state_bits(), 6u);
+  {
+    const std::string store =
+        std::string(path::root()) + "/private/var/db/idroid/sep-keybag.bin";
+    uint8_t rec[96] = {};
+    size_t n = 0;
+    if (FILE* f = fopen(store.c_str(), "rb")) {
+      n = fread(rec, 1, sizeof rec, f);
+      fclose(f);
+    }
+    expect("shared SEP: deleted passcode clears record flag",
+           n == sizeof rec ? rec[12] : 0xff, 0);
+  }
+  munmap(mem, 64);
+}
+
+// ACM 凭据上下文与软件 keybag 一样在进程间共享：子进程创建上下文并写入密码凭据，
+// 父进程用该 16 字节句柄走 AppleKeyStore selector 15 的 options bit2 路径设置密码。
+static void test_acm_vault_across_processes() {
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleCredentialManager</string></dict>");
+  put32(type, 0);
+  const uint64_t iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const uint64_t node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  const uint64_t acm = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  std::string kmatch;
+  putCStr(kmatch, "<dict><key>IOProviderClass</key><string>AppleKeyStore</string></dict>");
+  const uint64_t kiter = ask_port(2804, mig::Kobj::kIoObject, 0, kmatch);
+  const uint64_t knode = ask_port(2802, mig::Kobj::kIoIterator, kiter);
+  const uint64_t aks = ask_port(2862, mig::Kobj::kIoObject, knode, type);
+  expect("ACM vault: open services", acm != ~0ull && aks != ~0ull, 1);
+  if (acm == ~0ull || aks == ~0ull) return;
+
+  int fds[2];
+  if (pipe(fds) != 0) {
+    expect("ACM vault: pipe", 0, 1);
+    return;
+  }
+  pid_t child = fork();
+  if (child == 0) {
+    close(fds[0]);
+    auto cmd = [](uint8_t id) {
+      return std::string("DRCS") + static_cast<char>(id) + std::string("\0\0\x02", 3);
+    };
+    std::string reply, logged;
+    const int32_t r = acm_call(acm, cmd(0x24), 21, reply, logged);
+    const std::string in = inbandFrom(reply);
+    uint8_t ctx[16] = {};
+    if (r == 0 && in.size() >= 16) memcpy(ctx, in.data(), 16);
+    std::string set = cmd(0x28);
+    set.append(reinterpret_cast<const char*>(ctx), 16);
+    put32(set, 5);  // kCredTypePasscode
+    put32(set, 6);
+    set.append("654321", 6);
+    const bool have_ctx = r == 0 && memcmp(ctx, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16) != 0;
+    const int32_t r2 = have_ctx ? acm_call(acm, set, 0, reply, logged) : -1;
+    if (have_ctx && r2 == 0) {
+      ssize_t n = write(fds[1], ctx, 16);
+      (void)n;
+    }
+    close(fds[1]);
+    _exit(have_ctx && r2 == 0 ? 0 : 1);
+  }
+  close(fds[1]);
+  uint8_t ctx[16] = {};
+  const ssize_t got = read(fds[0], ctx, 16);
+  close(fds[0]);
+  int status = 0;
+  expect("ACM vault: child creates context and credential",
+         child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+             WEXITSTATUS(status) == 0 && got == 16,
+         1);
+
+  void* mem = alloc_guest_ool(64);
+  if (!mem) {
+    expect("ACM vault: guest handle buffer", 0, 1);
+    return;
+  }
+  memcpy(mem, ctx, 16);
+  const uint64_t handle_addr = reinterpret_cast<uint64_t>(mem);
+  // selector 15 options=4: old 空，新密码取自 ACM 句柄；句柄由子进程创建，父进程必须能解析。
+  const int32_t set = call_method(
+      aks, 15, {1, 0, 0, 0, 0, handle_addr, 16, 0, 0, 0, 0, 4}, nullptr, 0, 0).ret;
+  expect("ACM vault: parent sets passcode from child's ACM handle", set, 0);
+  auto bits = [&]() -> uint64_t {
+    auto st = call_method(aks, 7, {}, nullptr, 0, 0, 1);
+    uint64_t v = ~0ull;
+    if (st.ret == 0 && st.payload.size() >= 16) memcpy(&v, st.payload.data() + 8, 8);
+    return v;
+  };
+  expect("ACM vault: keybag shows passcode set", bits(), 4u);
+
+  // selector 42 带 ACM 句柄校验密码 → 上下文在 300 秒窗口内被标记为已验证。
+  auto acm_command = [](uint8_t id) {
+    return std::string("DRCS") + static_cast<char>(id) + std::string("\0\0\x02", 3);
+  };
+  std::string vr;
+  put32(vr, 2);   // count = 2：slot0 空密码 + slot1 16 字节 ACM 句柄
+  put32(vr, 0);
+  put32(vr, 16);
+  vr.append(reinterpret_cast<const char*>(ctx), 16);
+  expect("ACM vault: verify password with ACM handle",
+         call_method(aks, 42, {}, vr.data(), vr.size(), 0).ret, 0);
+
+  auto policy_verdict = [&]() -> uint32_t {
+    std::string q = acm_command(0x03);
+    q.append(reinterpret_cast<const char*>(ctx), 16);
+    q.append("DeviceOwnerAuthentication", 25);
+    q.push_back('\0');
+    std::string reply, logged;
+    if (acm_call(acm, q, 24, reply, logged) != 0) return 0xffffffffu;
+    const std::string in = inbandFrom(reply);
+    return in.size() >= 4 ? u32At(in, 0) : 0xffffffffu;
+  };
+  expect("ACM vault: verified context satisfies device owner policy", policy_verdict(), 1u);
+
+  // 锁屏后已验证上下文必须失效：策略重新变为未满足。
+  expect("ACM vault: lock device",
+         call_method(aks, 8, {0}, nullptr, 0, 0).ret, 0);
+  expect("ACM vault: keybag locked", bits(), 5u);
+  expect("ACM vault: lock clears verified policy state", policy_verdict(), 0u);
+
+  // 用 ACM 句柄再次提供旧密码并删除，验证 get_passcode 路径跨进程可用。
+  const int32_t del = call_method(
+      aks, 15, {1, 0, 0, handle_addr, 16, 0, 0, 0, 0, 0, 0, 4}, nullptr, 0, 0).ret;
+  expect("ACM vault: parent deletes passcode using child's handle", del, 0);
+  expect("ACM vault: keybag back to no passcode", bits(), 6u);
+  munmap(mem, 64);
 }
 
 static void test_surface_copyout() {
@@ -1467,6 +1800,8 @@ int main() {
   test_touch_startup();
   test_keystore();
   test_aks_ref_key_dispatch();
+  test_sep_state_across_processes();
+  test_acm_vault_across_processes();
 
   // Battery interest registration must succeed when the battery link is enabled even
   // before the first reading arrives (late host connection after wait_for_report timeout).

@@ -75,6 +75,10 @@ int main() {
   check(sizeof idroid::acm::kUnsatisfiedPasscode == 24, "verdict, header and data: 24 bytes");
   check(reply[0] == 0, "the policy is not satisfied");
   check(reply[1] == 1 && reply[4] == 4, "a passcode requirement with 4 bytes of data");
+  check(sizeof idroid::acm::kSatisfiedPolicy == 20 && idroid::acm::kSatisfiedPolicy[0] == 1 &&
+            idroid::acm::kSatisfiedPolicy[1] == 0 &&
+            idroid::acm::kSatisfiedPolicy[4] == 0,
+        "a satisfied policy carries the word 1 and no requirement");
 
   const auto status = request({1, 2, 0});
   check(status.size() == 44, "the ratchet's status request is the 44 bytes seen");

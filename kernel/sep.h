@@ -34,6 +34,15 @@ constexpr size_t kKeySize = 32;
 constexpr size_t kNonceSize = 20;  // seputil --new-nonce 输出的 nonce 长度（20 字节）
 constexpr size_t kTagSize = 32;
 
+// 密码模型的语义常量（非硬件实现）：密码最长 64 字节、连续失败 5 次进入 60 秒退避。
+// kAuthFailed 对应公开 AKS 错误表里的认证失败返回值，供 AppleKeyStore selector 9/15/42 复用。
+constexpr int32_t kAuthFailed = static_cast<int32_t>(0xe007c006);
+constexpr size_t kMaxPasscode = 64;
+constexpr size_t kPasscodeSaltSize = 16;
+constexpr uint32_t kPasscodeRounds = 1024;  // 软件校验器的迭代轮数（明确不是硬件强度）
+constexpr uint32_t kMaxPasscodeAttempts = 5;
+constexpr uint64_t kLockoutSeconds = 60;
+
 inline void Sha(const uint8_t* data, size_t len, uint8_t out[kKeySize]) {
   idroid::trap::codesign_parse::sha256(data, len, out);
 }
@@ -94,6 +103,36 @@ inline void derive_root(const uint8_t seed[kKeySize], RootKeys& out) {
               out.uid.data());
   hmac_sha256(reinterpret_cast<const uint8_t*>(kGidLabel), sizeof kGidLabel - 1, seed, kKeySize,
               out.gid.data());
+}
+
+// 定长比较，避免按字节提前返回泄露校验位置。
+inline bool ct_equal(const uint8_t* a, const uint8_t* b, size_t n) {
+  uint8_t diff = 0;
+  for (size_t i = 0; i < n; ++i) diff = static_cast<uint8_t>(diff | (a[i] ^ b[i]));
+  return diff == 0;
+}
+
+// ---- 密码校验器：由设备根 + 盐 + 密码派生的软件 verifier --------------------------------------
+// 真实 SEP 用 PBKDF2 与硬件密钥保护密码校验；这里只做迭代 HMAC-SHA256，作为语义层的
+// 「不保存明文、改密码后旧校验器失效、跨设备不可用」模型，明确不提供硬件级抗暴力能力。
+inline void passcode_derive(const RootKeys& root, const uint8_t salt[kPasscodeSaltSize],
+                            const uint8_t* pwd, size_t len, uint8_t out[kKeySize]) {
+  static constexpr char kKeyLabel[] = "idroid-sep-passcode-key-v1";
+  uint8_t key[kKeySize];
+  hmac_sha256(root.uid.data(), kKeySize, reinterpret_cast<const uint8_t*>(kKeyLabel),
+              sizeof kKeyLabel - 1, key);
+  std::vector<uint8_t> msg;
+  msg.reserve(kPasscodeSaltSize + len);
+  msg.insert(msg.end(), salt, salt + kPasscodeSaltSize);
+  if (len) msg.insert(msg.end(), pwd, pwd + len);
+  uint8_t h[kKeySize];
+  hmac_sha256(key, kKeySize, msg.data(), msg.size(), h);
+  for (uint32_t i = 1; i < kPasscodeRounds; ++i) {
+    uint8_t next[kKeySize];
+    hmac_sha256(key, kKeySize, h, kKeySize, next);
+    memcpy(h, next, kKeySize);
+  }
+  memcpy(out, h, kKeySize);
 }
 
 // ---- CTR-DRBG：SEP 真随机源的软件模型（HMAC 构造，确定性可注入种子便于单测）----------------
@@ -284,6 +323,30 @@ inline constexpr uint8_t kEndpointSepd = 0;      // 'sepd' 控制端点（AppleS
 inline constexpr uint8_t kEndpointDisc = 253;   // 发现端点
 inline constexpr uint8_t kEndpointKrnl = 254;   // L4 信息端点
 inline constexpr uint8_t kEndpointSeprom = 255; // SEP ROM 端点
+
+// 发现端点 advertise 列出的业务服务端点号（与 advert 输出顺序一致：sepd=1, arts=2, ...）。
+inline constexpr uint8_t kEndpointArts = 2;
+inline constexpr uint8_t kEndpointSars = 3;
+inline constexpr uint8_t kEndpointSbio = 4;
+inline constexpr uint8_t kEndpointSks = 5;
+inline constexpr uint8_t kEndpointScrd = 6;
+inline constexpr uint8_t kEndpointXart = 7;
+
+// 业务端点 opcode（软件 Enclave 的建模接口；真实端点内部 opcode 未公开，不冒充真机编号）。
+enum SksOp : uint8_t { kSksWrap = 1, kSksUnwrap = 2 };
+enum ScrdOp : uint8_t { kScrdCreate = 1, kScrdSet = 2, kScrdGet = 3, kScrdDelete = 4 };
+enum ArtsOp : uint8_t { kArtsGet = 1, kArtsAccept = 2 };
+// sbio（生物识别）软件模型：Android 宿主没有安全隔区配套的生物传感器，
+// 因此状态查询恒报“未录入”，校验返回认证失败（让调用方回退到密码），录入被拒绝。
+enum SbioOp : uint8_t { kSbioGetState = 1, kSbioVerify = 2, kSbioEnroll = 3 };
+// sars（安全防重放服务）：单调递增的代次计数器，并记住上一次消费的 20 字节摘要，重复提交被拒。
+enum SarsOp : uint8_t { kSarsGet = 1, kSarsAdvance = 2 };
+// xart（xART 存储）：按名字保存受设备根封装的短数据，数据只以封包形式留在 Enclave 内。
+enum XartOp : uint8_t { kXartGet = 1, kXartSet = 2, kXartDelete = 3, kXartList = 4 };
+
+inline constexpr size_t kXartMaxName = 32;
+inline constexpr size_t kXartMaxData = 256;
+inline constexpr size_t kXartMaxEntries = 4;
 
 // AppleSEPControl（sepd）控制端点 opcode。
 enum ControlOp : uint8_t {
@@ -509,6 +572,190 @@ inline bool art_replay_ok(const Art& seen, const Art& presented, const uint8_t e
          memcmp(presented.manifest, expect_manifest, kDigestSize) == 0;
 }
 
+// ---- 软件凭证库：AppleCredentialManager / scrd 端点的语义层模型 --------------------------------
+// 保存 ACM 上下文（16 字节句柄）及其凭据数据（类型 5 / 13 = 密码类凭据），供 AppleKeyStore
+// change-secret（selector 15 options bit2）按句柄取用，并支持验证后的有限时间策略复用。
+// 真实 SEP 的 scrd 服务不公开内部格式；这里只复刻「创建上下文 → 存凭据 → 按句柄查询 →
+// 验证后短期复用」的外部语义，不保存明文到日志、不跨设备共享、上限固定防止无界增长。
+
+constexpr size_t kCredentialIdSize = 16;
+constexpr size_t kCredentialMaxBytes = 128;
+constexpr size_t kMaxCredentialContexts = 32;
+constexpr uint64_t kVerifiedPassphraseTtl = 300;  // 与公开 ACM 实现一致的策略复用窗口
+constexpr uint32_t kCredTypePasscode = 5;
+constexpr uint32_t kCredTypePasscodeAlt = 13;  // 0xd：libaks credential handle 的取数类型
+
+struct CredentialContext {
+  bool used = false;
+  uint8_t id[kCredentialIdSize]{};
+  uint8_t data[kCredentialMaxBytes]{};
+  size_t len = 0;
+  uint32_t type = 0;
+  bool verified = false;
+  uint64_t verified_until = 0;
+};
+
+class CredentialVault {
+ public:
+  // 生成新的 16 字节上下文标识；随机源来自 Enclave 的 DRBG，保证句柄不可预测且不重复。
+  int32_t create(Drbg& rng, uint8_t out_id[kCredentialIdSize]) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
+      uint8_t id[kCredentialIdSize];
+      rng.generate(id, sizeof id);
+      bool nonzero = false;
+      for (uint8_t b : id) nonzero = nonzero || b != 0;
+      if (!nonzero || find(id) >= 0) continue;
+      for (auto& c : ctxs_) {
+        if (c.used) continue;
+        c = CredentialContext{};
+        c.used = true;
+        memcpy(c.id, id, sizeof id);
+        memcpy(out_id, id, sizeof id);
+        return kOk;
+      }
+      return kNoResources;
+    }
+    return kBadArgument;
+  }
+
+  bool exists(const uint8_t id[kCredentialIdSize]) const { return find(id) >= 0; }
+
+  bool remove(const uint8_t id[kCredentialIdSize]) {
+    const int idx = find(id);
+    if (idx < 0) return false;
+    // 清零后再释放，避免下一上下文复用残留凭据。
+    ctxs_[idx] = CredentialContext{};
+    return true;
+  }
+
+  // len == 0 清空该上下文保存的凭据；超过上限或类型无效时拒绝。
+  bool set(const uint8_t id[kCredentialIdSize], uint32_t type, const uint8_t* data, size_t len) {
+    if (len > kCredentialMaxBytes) return false;
+    if (len && !data) return false;
+    const int idx = find(id);
+    if (idx < 0) return false;
+    CredentialContext& c = ctxs_[idx];
+    memset(c.data, 0, sizeof c.data);
+    c.len = 0;
+    c.type = type;
+    c.verified = false;
+    c.verified_until = 0;
+    if (len) {
+      memcpy(c.data, data, len);
+      c.len = len;
+    }
+    return true;
+  }
+
+  bool get(const uint8_t id[kCredentialIdSize], uint32_t type, uint8_t* out,
+           size_t out_cap, size_t& out_len) const {
+    const int idx = find(id);
+    if (idx < 0) return false;
+    const CredentialContext& c = ctxs_[idx];
+    if (c.len == 0 || c.type != type || c.len > out_cap || !out) return false;
+    memcpy(out, c.data, c.len);
+    out_len = c.len;
+    return true;
+  }
+
+  // 密码类凭据查询：先按类型 5（passcode），再按类型 13（libaks 的备选取数类型）。
+  bool get_passcode(const uint8_t id[kCredentialIdSize], uint8_t* out, size_t out_cap,
+                    size_t& out_len) const {
+    return get(id, kCredTypePasscode, out, out_cap, out_len) ||
+           get(id, kCredTypePasscodeAlt, out, out_cap, out_len);
+  }
+
+  // 验证成功后标记该上下文在 ttl 秒内可复用（对应 ACM 的策略复用窗口）。
+  void mark_verified(const uint8_t id[kCredentialIdSize], uint64_t now, uint64_t ttl) {
+    const int idx = find(id);
+    if (idx < 0) return;
+    ctxs_[idx].verified = ttl != 0;
+    ctxs_[idx].verified_until = ttl ? now + ttl : 0;
+  }
+
+  bool is_verified(const uint8_t id[kCredentialIdSize], uint64_t now) const {
+    const int idx = find(id);
+    if (idx < 0) return false;
+    return ctxs_[idx].verified && now < ctxs_[idx].verified_until;
+  }
+
+  // 密码变更/移除后让所有已验证上下文失效，避免旧凭据继续满足策略。
+  void clear_verified() {
+    for (auto& c : ctxs_) {
+      c.verified = false;
+      c.verified_until = 0;
+    }
+  }
+
+  // 按类型清除凭据（保留上下文本身），类型 1/2 一并清除验证标记。
+  bool clear_data(const uint8_t id[kCredentialIdSize], uint32_t type) {
+    const int idx = find(id);
+    if (idx < 0) return false;
+    CredentialContext& c = ctxs_[idx];
+    if (type == 0 || type == c.type || type == 1 || type == 2 || type == kCredTypePasscode) {
+      memset(c.data, 0, sizeof c.data);
+      c.len = 0;
+      c.type = 0;
+      c.verified = false;
+      c.verified_until = 0;
+    }
+    return true;
+  }
+
+  // ACM 环境变量表（命令 0x19 / 0x2c）：小容量、按 varId 覆盖写入，跨进程共享。
+  bool env_set(uint32_t var_id, const uint8_t* data, size_t len) {
+    if (len > kEnvVarMaxBytes || (len && !data)) return false;
+    EnvVar* slot = nullptr;
+    for (auto& e : envs_) {
+      if (e.used && e.id == var_id) { slot = &e; break; }
+      if (!e.used && !slot) slot = &e;
+    }
+    if (!slot) return false;
+    slot->used = true;
+    slot->id = var_id;
+    slot->len = len;
+    memset(slot->data, 0, sizeof slot->data);
+    if (len) memcpy(slot->data, data, len);
+    return true;
+  }
+
+  bool env_get(uint32_t var_id, uint8_t* out, size_t out_cap, size_t& out_len) const {
+    for (const auto& e : envs_) {
+      if (!e.used || e.id != var_id) continue;
+      if (!out || e.len > out_cap) return false;
+      if (e.len) memcpy(out, e.data, e.len);
+      out_len = e.len;
+      return true;
+    }
+    return false;
+  }
+
+  size_t count() const {
+    size_t n = 0;
+    for (const auto& c : ctxs_) n += c.used ? 1 : 0;
+    return n;
+  }
+
+ private:
+  static constexpr size_t kMaxEnvVars = 8;
+  static constexpr size_t kEnvVarMaxBytes = 64;
+  struct EnvVar {
+    bool used = false;
+    uint32_t id = 0;
+    size_t len = 0;
+    uint8_t data[kEnvVarMaxBytes]{};
+  };
+  int find(const uint8_t id[kCredentialIdSize]) const {
+    for (size_t i = 0; i < kMaxCredentialContexts; ++i)
+      if (ctxs_[i].used && memcmp(ctxs_[i].id, id, kCredentialIdSize) == 0)
+        return static_cast<int>(i);
+    return -1;
+  }
+
+  CredentialContext ctxs_[kMaxCredentialContexts]{};
+  EnvVar envs_[kMaxEnvVars]{};
+};
+
 // ---- 软件 Enclave：mailbox 事务模型与端点分发（本项目原创设计）--------------------------------
 // 真实 SEP 是与 AP 通过 mailbox 通信的独立协处理器：AP 写「端点 + opcode + 参数」到邮箱，
 // SEP 的固件循环按端点号分发给不同服务（sepd/disc/seprom/sks...），大块数据经 OOL 共享缓冲
@@ -541,13 +788,21 @@ class Enclave {
       case kEndpointSepd:    return control(op, in, in_len, out);
       case kEndpointSeprom:  return seprom(op, in, in_len, out);
       case kEndpointDisc:    return discover(op, in, in_len, out);
-      default:               return kBadArgument;  // 未建模的业务端点（sks/scrd 走各自驱动）
+      case kEndpointArts:    return arts(op, in, in_len, out);
+      case kEndpointSks:     return sks(op, in, in_len, out);
+      case kEndpointScrd:    return scrd(op, in, in_len, out);
+      case kEndpointSbio:    return sbio(op, in, in_len, out);
+      case kEndpointSars:    return sars(op, in, in_len, out);
+      case kEndpointXart:    return xart(op, in, in_len, out);
+      default:               return kBadArgument;
     }
   }
 
   Nonces& nonces() { return nonces_; }
   Drbg& rng() { return rng_; }
   const RootKeys& root() const { return root_; }
+  CredentialVault& vault() { return vault_; }
+  const CredentialVault& vault() const { return vault_; }
 
   // ART 状态：提交新票据（递增计数器）与取当前票据。
   void art_install(const Art& a) { art_current_ = a; }
@@ -647,11 +902,212 @@ class Enclave {
     return kBadArgument;
   }
 
+  // arts 端点：读取当前防重放票据 / 提交递增票据（解码、manifest 绑定与防重放由 ART 层校验）。
+  int32_t arts(uint8_t op, const uint8_t* in, size_t in_len, std::vector<uint8_t>& out) {
+    switch (op) {
+      case kArtsGet:
+        art_encode(root_, art_current_, out);
+        return kOk;
+      case kArtsAccept: {
+        if (!in || !in_len) return kBadArgument;
+        Art presented;
+        const int32_t r = art_decode(root_, in, in_len, presented);
+        if (r != kOk) return r;
+        if (!art_accept(presented, art_current_.manifest)) return kBadArgument;
+        art_install(presented);  // 已接受的票据成为新的当前票据
+        return kOk;
+      }
+      default:
+        return kBadArgument;
+    }
+  }
+
+  // sbio 端点：没有生物传感器。状态查询回 8 字节状态（enrolled=0, lockout=0），
+  // 校验恒失败（调用方回退密码），录入被拒绝。
+  int32_t sbio(uint8_t op, const uint8_t* in, size_t in_len, std::vector<uint8_t>& out) {
+    (void)in; (void)in_len;
+    switch (op) {
+      case kSbioGetState: {
+        uint32_t state[2] = {0, 0};  // enrolled, lockout
+        out.resize(8);
+        memcpy(out.data(), state, 8);
+        return kOk;
+      }
+      case kSbioVerify:
+        return kAuthFailed;
+      case kSbioEnroll:
+        return kBadArgument;
+      default:
+        return kBadArgument;
+    }
+  }
+
+  // sars 端点：单调防重放计数器与摘要去重。
+  //   GET     -> 8 字节计数器（小端）
+  //   ADVANCE -> 输入 20 字节摘要；与上一次相同则拒绝（重放），否则计数 +1 并返回新计数
+  int32_t sars(uint8_t op, const uint8_t* in, size_t in_len, std::vector<uint8_t>& out) {
+    if (op == kSarsGet) {
+      out.resize(8);
+      memcpy(out.data(), &sars_counter_, 8);
+      return kOk;
+    }
+    if (op == kSarsAdvance) {
+      if (!in || in_len != kDigestSize) return kBadArgument;
+      if (sars_has_last_ && memcmp(sars_last_, in, kDigestSize) == 0) return kBadArgument;
+      memcpy(sars_last_, in, kDigestSize);
+      sars_has_last_ = true;
+      ++sars_counter_;
+      out.resize(8);
+      memcpy(out.data(), &sars_counter_, 8);
+      return kOk;
+    }
+    return kBadArgument;
+  }
+
+  // xart 端点：按名字存取受设备根封装的小块数据。
+  // 线格式：[u8 name_len][name][data...]；名字 1..32 字节，数据上限 256 字节。
+  int32_t xart(uint8_t op, const uint8_t* in, size_t in_len, std::vector<uint8_t>& out) {
+    if (op == kXartList) {
+      out.clear();
+      uint8_t n = 0;
+      for (const auto& e : xart_) if (e.used) ++n;
+      out.push_back(n);
+      for (const auto& e : xart_) {
+        if (!e.used) continue;
+        out.push_back(static_cast<uint8_t>(e.name_len));
+        out.insert(out.end(), e.name, e.name + e.name_len);
+        const uint8_t l = static_cast<uint8_t>(e.plain_len);
+        out.push_back(l);
+      }
+      return kOk;
+    }
+    if (!in || in_len < 2) return kBadArgument;
+    const size_t name_len = in[0];
+    if (name_len == 0 || name_len > kXartMaxName || in_len < 1 + name_len) return kBadArgument;
+    const uint8_t* name = in + 1;
+    const uint8_t* data = in + 1 + name_len;
+    const size_t data_len = in_len - 1 - name_len;
+    int idx = -1;
+    for (size_t i = 0; i < kXartMaxEntries; ++i) {
+      if (xart_[i].used && xart_[i].name_len == name_len &&
+          memcmp(xart_[i].name, name, name_len) == 0) { idx = static_cast<int>(i); break; }
+    }
+    if (op == kXartGet) {
+      if (idx < 0) return kBadArgument;
+      const XartEntry& e = xart_[idx];
+      const uint32_t cls = xart_name_class(e.name, e.name_len);
+      return unseal(root_, cls, e.sealed, e.sealed_len, out);
+    }
+    if (op == kXartSet) {
+      if (data_len > kXartMaxData) return kBadArgument;
+      if (idx < 0) {
+        for (size_t i = 0; i < kXartMaxEntries; ++i) {
+          if (!xart_[i].used) { idx = static_cast<int>(i); break; }
+        }
+        if (idx < 0) return kNoResources;
+      }
+      XartEntry& e = xart_[idx];
+      const uint32_t cls = xart_name_class(name, name_len);
+      std::vector<uint8_t> sealed;
+      seal(root_, cls, data, data_len, rng_, sealed);
+      if (sealed.size() > sizeof e.sealed) return kNoResources;
+      e.used = true;
+      e.name_len = name_len;
+      memset(e.name, 0, sizeof e.name);
+      memcpy(e.name, name, name_len);
+      e.plain_len = data_len;
+      e.sealed_len = sealed.size();
+      memcpy(e.sealed, sealed.data(), sealed.size());
+      out.clear();
+      return kOk;
+    }
+    if (op == kXartDelete) {
+      if (idx < 0) return kBadArgument;
+      xart_[idx] = XartEntry{};
+      out.clear();
+      return kOk;
+    }
+    return kBadArgument;
+  }
+
+  static uint32_t xart_name_class(const uint8_t* name, size_t len) {
+    uint32_t h = 2166136261u;  // FNV-1a：名字绑定到封包的 key class，防止换名解封
+    for (size_t i = 0; i < len; ++i) { h ^= name[i]; h *= 16777619u; }
+    return h;
+  }
+
+  // sks 端点：按保护类做带认证的密钥封装/解封，复用设备根与 Enclave TRNG。
+  int32_t sks(uint8_t op, const uint8_t* in, size_t in_len, std::vector<uint8_t>& out) {
+    if (!in || in_len < 4) return kBadArgument;
+    uint32_t key_class = 0;
+    memcpy(&key_class, in, 4);
+    const uint8_t* body = in + 4;
+    const size_t body_len = in_len - 4;
+    if (op == kSksWrap) {
+      seal(root_, key_class, body, body_len, rng_, out);
+      return kOk;
+    }
+    if (op == kSksUnwrap) {
+      return unseal(root_, key_class, body, body_len, out);
+    }
+    return kBadArgument;
+  }
+
+  // scrd 端点：ACM 凭证上下文的创建、写入、读取与删除（类型/长度校验由 CredentialVault 负责）。
+  int32_t scrd(uint8_t op, const uint8_t* in, size_t in_len, std::vector<uint8_t>& out) {
+    switch (op) {
+      case kScrdCreate: {
+        uint8_t id[kCredentialIdSize];
+        const int32_t r = vault_.create(rng_, id);
+        if (r != kOk) return r;
+        out.assign(id, id + sizeof id);
+        return kOk;
+      }
+      case kScrdSet: {
+        if (!in || in_len < kCredentialIdSize + 4) return kBadArgument;
+        uint32_t type = 0;
+        memcpy(&type, in + kCredentialIdSize, 4);
+        const uint8_t* data = in + kCredentialIdSize + 4;
+        const size_t len = in_len - kCredentialIdSize - 4;
+        return vault_.set(in, type, data, len) ? kOk : kBadArgument;
+      }
+      case kScrdGet: {
+        if (!in || in_len < kCredentialIdSize + 4) return kBadArgument;
+        uint32_t type = 0;
+        memcpy(&type, in + kCredentialIdSize, 4);
+        size_t len = 0;
+        uint8_t buf[kCredentialMaxBytes];
+        if (!vault_.get(in, type, buf, sizeof buf, len)) return kBadArgument;
+        out.assign(buf, buf + len);
+        return kOk;
+      }
+      case kScrdDelete: {
+        if (!in || in_len < kCredentialIdSize) return kBadArgument;
+        return vault_.remove(in) ? kOk : kBadArgument;
+      }
+      default:
+        return kBadArgument;
+    }
+  }
+
   RootKeys root_;
   Drbg rng_;
   Nonces nonces_;
+  CredentialVault vault_;
   Art art_current_{};  // 当前装载的 ART（由固件加载路径安装）
   Art art_seen_{};     // 已接受的最高票据（防重放水位）
+  uint64_t sars_counter_ = 0;  // sars 防重放代次
+  uint8_t sars_last_[kDigestSize]{};  // 上一次消费的摘要
+  bool sars_has_last_ = false;
+  struct XartEntry {
+    bool used = false;
+    uint8_t name[kXartMaxName]{};
+    size_t name_len = 0;
+    size_t plain_len = 0;
+    size_t sealed_len = 0;
+    uint8_t sealed[kXartMaxData + kSealedOverhead]{};
+  };
+  XartEntry xart_[kXartMaxEntries]{};
 };
 
 // ---- AppleKeyStore keybag 状态机（可单测）----------------------------------------------------
@@ -674,18 +1130,24 @@ inline bool is_per_user_bag(uint64_t raw_handle) {
   return bag < kPerUserBagBoundary;
 }
 
-// 编码 aks_get_(extended_)device_state 的完整 DER 字典。sls 为锁状态；返回字节数。
-inline size_t encode_device_state(uint8_t* out, size_t cap, uint32_t sls) {
+// 设备状态字典的解码结果：与 encode_device_state 的十个字段一一对应。
+struct DeviceState {
+  uint32_t ss = 0, sls = 0, sb = 0, sfa = 0, sgs = 0;
+  uint32_t sas = 0, sgpe = 0, srcd = 0, sms = 0, bh = 0;
+};
+
+// 编码完整 10 字段 DER 字典，使用调用方给定的字段值（有密码设备的 ss/sls/sfa/sb 随状态变化）。
+inline size_t encode_device_state_full(uint8_t* out, size_t cap, const DeviceState& state) {
   struct Entry { const char* key; uint32_t value; };
   const Entry entries[] = {
-      {"ss", 4}, {"sls", sls}, {"sb", 0}, {"sfa", 0}, {"sgs", 0},
-      {"sas", 0}, {"sgpe", 0}, {"srcd", 0}, {"sms", 0}, {"bh", 0},
+      {"ss", state.ss}, {"sls", state.sls}, {"sb", state.sb}, {"sfa", state.sfa},
+      {"sgs", state.sgs}, {"sas", state.sas}, {"sgpe", state.sgpe}, {"srcd", state.srcd},
+      {"sms", state.sms}, {"bh", state.bh},
   };
   size_t n = 0;
   auto put = [&](uint8_t b) { if (n < cap) out[n++] = b; };
-  // 先算内容总长（每个 SEQUENCE = 2 + keylen + 2 + 1）。
   size_t total = 0;
-  for (const auto& e : entries) total += 4 + strlen(e.key) + 3;  // seq hdr(2)+utf8 hdr(2)+key+int hdr(2)+val(1)
+  for (const auto& e : entries) total += 4 + strlen(e.key) + 3;
   put(0x31);  // SET
   if (total < 0x80) put(static_cast<uint8_t>(total));
   else { put(0x81); put(static_cast<uint8_t>(total)); }
@@ -695,16 +1157,18 @@ inline size_t encode_device_state(uint8_t* out, size_t cap, uint32_t sls) {
     put(0x0c); put(static_cast<uint8_t>(kl));
     for (size_t i = 0; i < kl; ++i) put(static_cast<uint8_t>(e.key[i]));
     put(0x02); put(1);
-    put(static_cast<uint8_t>(e.value > 0x7f ? 0 : e.value));  // 本环境值均为 0..4
+    put(static_cast<uint8_t>(e.value > 0x7f ? 0 : e.value));  // 本模型值均在 0..0x7f
   }
   return n;
 }
 
-// 设备状态字典的解码结果：与 encode_device_state 的十个字段一一对应。
-struct DeviceState {
-  uint32_t ss = 0, sls = 0, sb = 0, sfa = 0, sgs = 0;
-  uint32_t sas = 0, sgpe = 0, srcd = 0, sms = 0, bh = 0;
-};
+// 兼容旧调用：ss 固定 4，仅指定 sls（无密码设备 sls=3 的既有输出字节保持不变）。
+inline size_t encode_device_state(uint8_t* out, size_t cap, uint32_t sls) {
+  DeviceState state;
+  state.ss = 4;
+  state.sls = sls;
+  return encode_device_state_full(out, cap, state);
+}
 
 // 解析 aks_get_(extended_)device_state 的 DER SET{ SEQ{ UTF8 key, INT value }... }。
 // 严格按 DER 解析并拒绝未知键、重复键与未解析尾字节，便于 guest 侧可靠读取状态。
@@ -750,25 +1214,191 @@ inline int32_t decode_device_state(const uint8_t* data, size_t len, DeviceState&
 
 class Keybag {
  public:
-  // 无密码设备：无密码位(2) + 自启动解锁位(4)。
-  uint64_t lock_state() const { return 2 | 4; }
-  uint32_t device_state_sls() const { return 3; }  // 3 = no passcode
-
-  // selector 9：无密码设备即使空密码解锁也成功；有密码输入则清除 latch。
-  int32_t unlock(bool has_passcode) {
-    if (has_passcode) locked_ = false;
-    return kOk;  // 无密码设备：MKBUnlockDevice(NULL,NULL) 也成功
+  bool passcode_set() const { return passcode_set_; }
+  bool locked() const { return locked_; }
+  bool unlocked_since_boot() const { return unlocked_since_boot_; }
+  uint32_t failed_attempts() const { return failed_attempts_; }
+  uint32_t backoff_seconds(uint64_t now) const {
+    return lockout_until_ > now ? static_cast<uint32_t>(lockout_until_ - now) : 0;
   }
-  // selector 8/32：无密码设备锁屏只做记录，不影响 key wrapping；per-user 句柄不支持。
+
+  // 设备状态字典字段：ss（安全状态标志）与 sls（锁定状态）。
+  // 无密码：ss=4, sls=3（沿用已验证的无密码判定）；有密码：未认证 ss=1/sls=1、
+  // 解锁后 ss=4/sls=0、再次锁定 ss=5/sls=1（与公开 keybag 状态 ABI 一致）。
+  uint32_t state_ss() const {
+    if (!passcode_set_) return 4;
+    if (!unlocked_since_boot_) return 1;
+    return locked_ ? 5 : 4;
+  }
+  uint32_t device_state_sls() const {
+    if (!passcode_set_) return 3;
+    return locked_ ? 1 : 0;
+  }
+  // selector 7 的锁状态位：bit0 已锁定，bit1 未设密码，bit2 本次启动后解锁过。
+  uint64_t lock_state() const {
+    if (!passcode_set_) return 2 | 4;
+    uint64_t s = 0;
+    if (locked_) s |= 1;
+    if (unlocked_since_boot_) s |= 4;
+    return s;
+  }
+
+  // selector 15 change-secret：首次设置、修改（验证旧密码）或删除（new_len == 0）。
+  // salt_override 仅用于主机测试注入固定盐；正常路径从系统随机源取盐。
+  int32_t set_passcode(const RootKeys& root, const uint8_t* old_pwd, size_t old_len,
+                       const uint8_t* new_pwd, size_t new_len, uint64_t now,
+                       const uint8_t* salt_override = nullptr) {
+    if (passcode_set_) {
+      if (const int32_t r = verify_secret(root, old_pwd, old_len, now, false)) return r;
+    } else if (old_len) {
+      return kAuthFailed;  // 无密码设备不应携带旧密码
+    }
+    if (new_len > kMaxPasscode) return kBadArgument;
+    if (new_len == 0) {
+      // 删除密码：清空校验器与盐，回到无密码（始终解锁）状态。
+      passcode_set_ = false;
+      locked_ = false;
+      unlocked_since_boot_ = true;
+      memset(salt_, 0, sizeof salt_);
+      memset(verifier_, 0, sizeof verifier_);
+      failed_attempts_ = 0;
+      lockout_until_ = 0;
+      return kOk;
+    }
+    uint8_t salt[kPasscodeSaltSize];
+    if (salt_override) {
+      memcpy(salt, salt_override, sizeof salt);
+    } else if (!system_random(salt, sizeof salt)) {
+      return kNoResources;
+    }
+    uint8_t verifier[kKeySize];
+    passcode_derive(root, salt, new_pwd, new_len, verifier);
+    const bool was_set = passcode_set_;
+    memcpy(salt_, salt, sizeof salt_);
+    memcpy(verifier_, verifier, sizeof verifier_);
+    passcode_set_ = true;
+    if (!was_set) {
+      // 从无密码设备首次设置：设备仍处于使用中，保持解锁并记为本次启动已解锁。
+      locked_ = false;
+      unlocked_since_boot_ = true;
+    }
+    failed_attempts_ = 0;
+    lockout_until_ = 0;
+    return kOk;
+  }
+
+  // selector 9：解锁并进入本次启动已解锁状态；无密码设备始终成功。
+  int32_t unlock(const RootKeys& root, const uint8_t* pwd, size_t len, uint64_t now) {
+    return verify_secret(root, pwd, len, now, true);
+  }
+
+  // selector 42 kAKSVerifyPassword：只校验密码，不改变解锁状态（成功同样清除失败计数）。
+  int32_t verify(const RootKeys& root, const uint8_t* pwd, size_t len, uint64_t now) {
+    return verify_secret(root, pwd, len, now, false);
+  }
+
+  // selector 8/32：无密码设备只记录 latch；有密码设备进入已锁定状态。
   int32_t lock(uint64_t handle) {
     if (is_per_user_bag(handle)) return kAksNotFound;
     locked_ = true;
     return kOk;
   }
-  bool locked() const { return locked_; }
+
+  // ---- 持久化（写入 guest 数据卷，重启后密码仍然生效） ------------------------------------
+  // 固定 96 字节记录：magic(8) + failed_attempts(4) + flags(1) + reserved(3) + salt(16)
+  // + verifier(32) + tag(32)。只用设备根派生的 HMAC 密钥认证，不保存明文密码；
+  // 换设备/改身份后 tag 校验失败，记录被拒（与真机换机后密码不可复用的语义一致）。
+  static constexpr size_t kPersistSize = 96;
+  void persist(const RootKeys& root, uint8_t out[kPersistSize]) const {
+    memset(out, 0, kPersistSize);
+    memcpy(out, "IDKBAG01", 8);
+    for (int i = 0; i < 4; ++i)
+      out[8 + i] = static_cast<uint8_t>((failed_attempts_ >> (8 * i)) & 0xff);
+    out[12] = passcode_set_ ? 1 : 0;
+    if (passcode_set_) {
+      memcpy(out + 16, salt_, kPasscodeSaltSize);
+      memcpy(out + 32, verifier_, kKeySize);
+    }
+    uint8_t key[kKeySize];
+    static constexpr char kLabel[] = "idroid-sep-keybag-store-v1";
+    hmac_sha256(root.uid.data(), kKeySize, reinterpret_cast<const uint8_t*>(kLabel),
+                sizeof kLabel - 1, key);
+    hmac_sha256(key, kKeySize, out, 64, out + 64);
+  }
+
+  // 返回 true 表示记录合法并已整体替换当前状态；失败时保持原状态不变。
+  bool restore(const RootKeys& root, const uint8_t* in, size_t len) {
+    if (!in || len != kPersistSize || memcmp(in, "IDKBAG01", 8) != 0) return false;
+    uint8_t key[kKeySize], tag[kKeySize];
+    static constexpr char kLabel[] = "idroid-sep-keybag-store-v1";
+    hmac_sha256(root.uid.data(), kKeySize, reinterpret_cast<const uint8_t*>(kLabel),
+                sizeof kLabel - 1, key);
+    hmac_sha256(key, kKeySize, in, 64, tag);
+    if (!ct_equal(tag, in + 64, kKeySize)) return false;
+    if (in[12] & ~static_cast<uint8_t>(1)) return false;
+    uint32_t failed = 0;
+    for (int i = 0; i < 4; ++i) failed |= static_cast<uint32_t>(in[8 + i]) << (8 * i);
+    if (failed > kMaxPasscodeAttempts) failed = kMaxPasscodeAttempts;
+    const bool has = (in[12] & 1) != 0;
+    passcode_set_ = has;
+    // 重启后的语义：有密码设备处于锁定、本次启动尚未解锁；无密码设备始终开放。
+    locked_ = has;
+    unlocked_since_boot_ = !has;
+    memset(salt_, 0, sizeof salt_);
+    memset(verifier_, 0, sizeof verifier_);
+    if (has) {
+      memcpy(salt_, in + 16, kPasscodeSaltSize);
+      memcpy(verifier_, in + 32, kKeySize);
+    }
+    failed_attempts_ = failed;
+    lockout_until_ = 0;
+    return true;
+  }
 
  private:
+  int32_t verify_secret(const RootKeys& root, const uint8_t* pwd, size_t len, uint64_t now,
+                        bool unlock_on_success) {
+    if (!passcode_set_) {
+      if (unlock_on_success) {
+        locked_ = false;
+        unlocked_since_boot_ = true;
+      }
+      return kOk;  // 无密码设备接受任意输入，保持既有语义
+    }
+    if (len > kMaxPasscode) return kBadArgument;
+    if (lockout_until_ > now) return kAuthFailed;
+    if (lockout_until_ && now >= lockout_until_) {
+      lockout_until_ = 0;
+      failed_attempts_ = 0;
+    }
+    uint8_t candidate[kKeySize];
+    passcode_derive(root, salt_, pwd, len, candidate);
+    if (!ct_equal(candidate, verifier_, kKeySize)) {
+      record_failure(now);
+      return kAuthFailed;
+    }
+    failed_attempts_ = 0;
+    lockout_until_ = 0;
+    if (unlock_on_success) {
+      locked_ = false;
+      unlocked_since_boot_ = true;
+    }
+    return kOk;
+  }
+
+  void record_failure(uint64_t now) {
+    locked_ = true;  // 校验失败立即视为未解锁
+    if (failed_attempts_ < kMaxPasscodeAttempts) ++failed_attempts_;
+    if (failed_attempts_ >= kMaxPasscodeAttempts) lockout_until_ = now + kLockoutSeconds;
+  }
+
+  bool passcode_set_ = false;
   bool locked_ = false;
+  bool unlocked_since_boot_ = false;
+  uint8_t salt_[kPasscodeSaltSize] = {};
+  uint8_t verifier_[kKeySize] = {};
+  uint32_t failed_attempts_ = 0;
+  uint64_t lockout_until_ = 0;
 };
 
 }  // namespace idroid::sep

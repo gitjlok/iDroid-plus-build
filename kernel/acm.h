@@ -23,6 +23,11 @@ constexpr uint32_t kRatchetStateSize = 0x200;
 // Photos takes to mean there is nothing to ask for. Nothing is ever answered as satisfied.
 constexpr uint32_t kUnsatisfiedPasscode[] = {0, 1, 1, 1, 4, 0};
 
+// The answer to "verify policy" once the context holds a passcode verified by the SEP within
+// the reuse window: satisfied (1), and no requirement attached (20 bytes, as the library
+// reads a 4-byte verdict followed by an optional requirement).
+constexpr uint32_t kSatisfiedPolicy[] = {1, 0, 0, 0, 0};
+
 // The request: the command header (8 bytes), the context (16), the policy's name and its
 // NUL, then flags and parameters. True where the request holds a name and it is one of the
 // device owner's policies (DeviceOwnerAuthentication, ...WithBiometrics, ...WithWatch);

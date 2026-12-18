@@ -615,6 +615,85 @@ int main() {
   check(ref_key_method(0, create_req.data(), create_req.size(), out, failing_rng) == kReturnError,
         "RNG failure returns kReturnError");
 
+  // 8. WhenPasscodeSetThisDeviceOnly (akpu) becomes available once a passcode is set.
+  {
+    const auto akpu_create = make_dict({
+        {"o", der_str("oc")},
+        {"bc", der_num(kKeyClassAkpu)},
+        {"kt", der_num(0)},
+        {"ed", ed_empty},
+    });
+    std::vector<uint8_t> akpu_blob;
+    check(ref_key_method(0, akpu_create.data(), akpu_create.size(), out, fixed_rng) ==
+              kReturnNotFound,
+          "akpu ref-key refused while no passcode is set");
+    check(ref_key_method(0, akpu_create.data(), akpu_create.size(), akpu_blob, fixed_rng, true) ==
+              kReturnSuccess,
+          "akpu ref-key allowed once a passcode is set");
+    const auto akpu_enc = make_dict({
+        {"o", der_str("oe")},
+        {"rk", akpu_blob},
+        {"d", der_data(plaintext)},
+    });
+    std::vector<uint8_t> akpu_cipher, akpu_plain;
+    check(ref_key_method(0, akpu_enc.data(), akpu_enc.size(), akpu_cipher, fixed_rng, true) ==
+              kReturnSuccess,
+          "akpu encrypt succeeds with passcode set");
+    const auto akpu_dec = make_dict({
+        {"o", der_str("od")},
+        {"rk", akpu_blob},
+        {"d", akpu_cipher},
+    });
+    check(ref_key_method(0, akpu_dec.data(), akpu_dec.size(), akpu_plain, fixed_rng, true) ==
+                  kReturnSuccess &&
+              read_exact_tlv({akpu_plain.data(), akpu_plain.size()}, kTagOctet, recovered) &&
+              recovered.len == plaintext.size() &&
+              memcmp(recovered.data, plaintext.data(), plaintext.size()) == 0,
+          "akpu decrypt recovers plaintext with passcode set");
+    check(ref_key_method(0, akpu_dec.data(), akpu_dec.size(), akpu_plain, fixed_rng, false) ==
+              kReturnNotFound,
+          "akpu ref-key unavailable again once passcode is removed");
+  }
+
+  // 9. selector 42 packed verify buffer: [count][slot0Len][slot0 padded 4B][optional handle].
+  {
+    VerifySecretRequest vr;
+    std::vector<uint8_t> packed(8 + 8, 0);
+    const uint32_t count1 = 1, len1 = 6;
+    memcpy(packed.data(), &count1, 4);
+    memcpy(packed.data() + 4, &len1, 4);
+    memcpy(packed.data() + 8, "123456", 6);
+    check(parse_verify_request(packed.data(), packed.size(), vr) == kReturnSuccess &&
+              vr.secret.size() == 6 && memcmp(vr.secret.data(), "123456", 6) == 0 &&
+              !vr.has_acm_handle,
+          "verify packed buffer parses a single passcode slot");
+
+    std::vector<uint8_t> packed2 = packed;
+    const uint32_t count2 = 2, len2 = 16;
+    packed2.resize(16);
+    const size_t at = packed2.size();
+    packed2.resize(at + 4 + 16, 0);
+    memcpy(packed2.data(), &count2, 4);
+    memcpy(packed2.data() + at, &len2, 4);
+    for (size_t i = 0; i < 16; ++i) packed2[at + 4 + i] = static_cast<uint8_t>(0xa0 + i);
+    check(parse_verify_request(packed2.data(), packed2.size(), vr) == kReturnSuccess &&
+              vr.has_acm_handle && vr.acm_handle[0] == 0xa0 && vr.acm_handle[15] == 0xaf,
+          "verify packed buffer parses the optional ACM handle");
+
+    check(parse_verify_request(packed.data(), packed.size() - 1, vr) != kReturnSuccess,
+          "verify packed buffer truncated is rejected");
+    std::vector<uint8_t> bad_count = packed;
+    const uint32_t count0 = 0;
+    memcpy(bad_count.data(), &count0, 4);
+    check(parse_verify_request(bad_count.data(), bad_count.size(), vr) != kReturnSuccess,
+          "verify packed buffer with zero slots is rejected");
+    std::vector<uint8_t> huge = packed;
+    const uint32_t huge_len = 129;
+    memcpy(huge.data() + 4, &huge_len, 4);
+    check(parse_verify_request(huge.data(), huge.size(), vr) != kReturnSuccess,
+          "verify packed buffer with oversized slot is rejected");
+  }
+
   if (failures) {
     fprintf(stderr, "akstest: %d failed\n", failures);
     return 1;
