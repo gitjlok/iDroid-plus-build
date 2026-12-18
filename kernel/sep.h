@@ -398,8 +398,8 @@ inline constexpr uint8_t kEndpointXart = 7;
 enum SksOp : uint8_t {
   kSksWrap = 1,         // class(u32) + plain -> sealed
   kSksUnwrap = 2,       // class(u32) + sealed -> plain
-  kSksKeyRegister = 3,  // key_id(16B)：登记 ref-key 为有效
-  kSksKeyRevoke = 4,    // key_id(16B)：吊销（删除后旧 blob / 旧密文失效）
+  kSksKeyRegister = 3,  // key_id(16B)：登记 ref-key（已吊销则 kNotFound，否则成功且不占表项）
+  kSksKeyRevoke = 4,    // key_id(16B)：吊销（写入墓碑环，旧 blob / 旧密文失效）
   kSksKeyCheck = 5,     // key_id(16B) -> kOk / kNotFound（已吊销）
 };
 enum ScrdOp : uint8_t {
@@ -907,22 +907,29 @@ class Enclave {
   // 恢复失败时保持当前状态不变。sars 摘要水位也会恢复，因此重放上一次摘要跨重启同样被拒。
   static constexpr size_t kXartSlotSize =
       1 + kXartMaxName + 4 + 4 + (kXartMaxData + kSealedOverhead);
-  // ref-key 登记表：创建时登记为有效、删除时改为已吊销（保留墓碑），随 SEP 状态一起持久化。
+  // ref-key 吊销墓碑环：只记录最近被删除（吊销）的 key id，随 SEP 状态一起持久化。
+  // 早期 v2 记录用 32 条「有效/已吊销」登记表；v3 起改为仅墓碑环，避免正常使用中
+  // 表项被耗尽，同时兼容读取 v2 并把其中的已吊销项迁移为墓碑。
   static constexpr size_t kKeyIdSize = 16;
-  static constexpr size_t kMaxKeyRecords = 32;
+  static constexpr size_t kMaxKeyRecords = 32;  // v2 记录的固定表项数（仅兼容读取）
   struct KeyRecord {
     uint8_t id[kKeyIdSize];  // ref-key 的 16 字节 key id
     uint8_t state;           // 0 空、1 有效、2 已吊销
   };
   static constexpr size_t kKeyRecordSize = kKeyIdSize + 1;
+  static constexpr size_t kMaxTombstones = 64;
   static constexpr size_t kStatePayloadSizeV1 =
       8 + 4 + 8 + 1 + kDigestSize +              // magic, version, sars counter, has_last, last
       4 + kDigestSize + 1 + kDigestSize + 1 + kDigestSize +  // art_seen
       4 +                                        // xart used mask
       kXartMaxEntries * kXartSlotSize;
-  static constexpr size_t kStatePayloadSize =
+  static constexpr size_t kStatePayloadSizeV2 =
       kStatePayloadSizeV1 + kMaxKeyRecords * kKeyRecordSize;
+  static constexpr size_t kStatePayloadSizeV3 =
+      kStatePayloadSizeV1 + 4 + kMaxTombstones * kKeyIdSize;
+  static constexpr size_t kStatePayloadSize = kStatePayloadSizeV3;
   static constexpr size_t kLegacyStateRecordSize = kStatePayloadSizeV1 + kSealedOverhead;
+  static constexpr size_t kV2StateRecordSize = kStatePayloadSizeV2 + kSealedOverhead;
   static constexpr size_t kStateRecordSize = kStatePayloadSize + kSealedOverhead;
 
   void persist_state(std::vector<uint8_t>& out) const {
@@ -932,9 +939,9 @@ class Enclave {
       memcpy(p.data() + o, src, n);
       o += n;
     };
-    static constexpr char kMagic[8] = {'I', 'D', 'E', 'N', 'S', 'T', '0', '2'};
+    static constexpr char kMagic[8] = {'I', 'D', 'E', 'N', 'S', 'T', '0', '3'};
     put(kMagic, 8);
-    const uint32_t ver = 2;
+    const uint32_t ver = 3;
     put(&ver, 4);
     put(&sars_counter_, 8);
     const uint8_t has_last = sars_has_last_ ? 1 : 0;
@@ -964,20 +971,25 @@ class Enclave {
       put(&sealed_len, 4);
       put(e.sealed, kXartMaxData + kSealedOverhead);
     }
-    for (size_t i = 0; i < kMaxKeyRecords; ++i) {
-      put(keys_[i].id, kKeyIdSize);
-      put(&keys_[i].state, 1);
-    }
+    const uint32_t tcount = tombstone_count_;
+    put(&tcount, 4);
+    for (size_t i = 0; i < kMaxTombstones; ++i) put(tombstones_[i], kKeyIdSize);
     Drbg unused;
     seal(root_, kStateKeyClass, p.data(), p.size(), unused, out);
   }
 
   bool restore_state(const uint8_t* in, size_t len) {
-    const bool v2 = len == kStateRecordSize;
-    if (!in || (!v2 && len != kLegacyStateRecordSize)) return false;
+    int version = 0;
+    if (len == kStateRecordSize) version = 3;
+    else if (len == kV2StateRecordSize) version = 2;
+    else if (len == kLegacyStateRecordSize) version = 1;
+    if (!in || version == 0) return false;
+    const size_t want_payload = version == 3   ? kStatePayloadSizeV3
+                                : version == 2 ? kStatePayloadSizeV2
+                                               : kStatePayloadSizeV1;
     std::vector<uint8_t> p;
     if (unseal(root_, kStateKeyClass, in, len, p) != kOk) return false;
-    if (p.size() != (v2 ? kStatePayloadSize : kStatePayloadSizeV1)) return false;
+    if (p.size() != want_payload) return false;
     size_t o = 0;
     auto take = [&](void* dst, size_t n) {
       memcpy(dst, p.data() + o, n);
@@ -985,10 +997,13 @@ class Enclave {
     };
     char magic[8];
     take(magic, 8);
-    if (v2 ? memcmp(magic, "IDENST02", 8) != 0 : memcmp(magic, "IDENST01", 8) != 0) return false;
+    static constexpr char kMagics[3][8] = {{'I', 'D', 'E', 'N', 'S', 'T', '0', '1'},
+                                           {'I', 'D', 'E', 'N', 'S', 'T', '0', '2'},
+                                           {'I', 'D', 'E', 'N', 'S', 'T', '0', '3'}};
+    if (memcmp(magic, kMagics[version - 1], 8) != 0) return false;
     uint32_t ver = 0;
     take(&ver, 4);
-    if (ver != (v2 ? 2u : 1u)) return false;
+    if (ver != static_cast<uint32_t>(version)) return false;
 
     uint64_t sars_counter = 0;
     take(&sars_counter, 8);
@@ -1038,8 +1053,20 @@ class Enclave {
       e.plain_len = plain_len;
       e.sealed_len = sealed_len;
     }
-    KeyRecord keys[kMaxKeyRecords]{};
-    if (v2) {
+    uint8_t tombstones[kMaxTombstones][kKeyIdSize]{};
+    uint32_t tcount = 0;
+    if (version == 3) {
+      take(&tcount, 4);
+      if (tcount > kMaxTombstones) return false;
+      for (size_t i = 0; i < kMaxTombstones; ++i) take(tombstones[i], kKeyIdSize);
+      for (size_t i = 0; i < kMaxTombstones; ++i) {
+        bool nonzero = false;
+        for (size_t j = 0; j < kKeyIdSize; ++j) nonzero = nonzero || tombstones[i][j] != 0;
+        // 已占用槽必须是合法（非零）key id，未占用槽必须全零，拒绝夹带数据。
+        if (i < tcount ? !nonzero : nonzero) return false;
+      }
+    } else if (version == 2) {
+      KeyRecord keys[kMaxKeyRecords]{};
       for (size_t i = 0; i < kMaxKeyRecords; ++i) {
         take(keys[i].id, kKeyIdSize);
         take(&keys[i].state, 1);
@@ -1047,6 +1074,10 @@ class Enclave {
         if (keys[i].state == 0) {
           for (size_t j = 0; j < kKeyIdSize; ++j)
             if (keys[i].id[j] != 0) return false;  // 空槽必须全零，拒绝夹带数据
+        }
+        if (keys[i].state == 2) {  // 迁移 v2 的吊销记录为墓碑
+          if (tcount >= kMaxTombstones) return false;
+          memcpy(tombstones[tcount++], keys[i].id, kKeyIdSize);
         }
       }
     }
@@ -1058,7 +1089,8 @@ class Enclave {
     memcpy(sars_last_, sars_last, kDigestSize);
     art_seen_ = art;
     for (size_t i = 0; i < kXartMaxEntries; ++i) xart_[i] = tmp[i];
-    for (size_t i = 0; i < kMaxKeyRecords; ++i) keys_[i] = keys[i];
+    memcpy(tombstones_, tombstones, sizeof tombstones);
+    tombstone_count_ = tcount;
     state_generation_ = 0;
     return true;
   }
@@ -1291,48 +1323,34 @@ class Enclave {
     return h;
   }
 
-  // ref-key 登记表操作：未登记的 key id 视为旧版兼容密钥（可通过校验），
-  // 已吊销的 key id 不可再注册、不可再用于加解密；表格满时拒绝新的登记/墓碑。
+  // ref-key 吊销墓碑环操作：未吊销的 key id 一律放行（旧版兼容密钥同样如此），
+  // 已吊销的 key id 不可重新登记、不可再用于加解密。只持久化最近的墓碑而不是所有
+  // 有效 key：有效的 ref-key 本身就靠随机 key id + 设备根认证，SEP 不必为每个钥匙串
+  // 项占一个表项，因此长期创建/删除不会把表占满导致后续 key 创建失败；墓碑环满时
+  // 淘汰最旧的墓碑（key id 是 128 位随机值，旧墓碑被淘汰后也无法被重新构造出来）。
   int32_t key_op(uint8_t op, const uint8_t* id) {
-    size_t found = kMaxKeyRecords;
-    for (size_t i = 0; i < kMaxKeyRecords; ++i) {
-      if (keys_[i].state != 0 && memcmp(keys_[i].id, id, kKeyIdSize) == 0) {
-        found = i;
+    int found = -1;
+    for (uint32_t i = 0; i < tombstone_count_; ++i) {
+      if (memcmp(tombstones_[i], id, kKeyIdSize) == 0) {
+        found = static_cast<int>(i);
         break;
       }
     }
-    if (op == kSksKeyCheck) {
-      if (found != kMaxKeyRecords && keys_[found].state == 2) return kNotFound;
-      return kOk;
-    }
-    if (op == kSksKeyRegister) {
-      if (found != kMaxKeyRecords) return keys_[found].state == 1 ? kOk : kNotFound;
-      for (size_t i = 0; i < kMaxKeyRecords; ++i) {
-        if (keys_[i].state == 0) {
-          memcpy(keys_[i].id, id, kKeyIdSize);
-          keys_[i].state = 1;
-          ++state_generation_;
-          return kOk;
-        }
-      }
-      return kNoResources;
-    }
+    if (op == kSksKeyCheck) return found >= 0 ? kNotFound : kOk;
+    if (op == kSksKeyRegister) return found >= 0 ? kNotFound : kOk;
     // kSksKeyRevoke
-    if (found != kMaxKeyRecords) {
-      if (keys_[found].state == 2) return kNotFound;
-      keys_[found].state = 2;
-      ++state_generation_;
-      return kOk;
+    if (found >= 0) return kNotFound;
+    bool nonzero = false;
+    for (size_t i = 0; i < kKeyIdSize; ++i) nonzero = nonzero || id[i] != 0;
+    if (!nonzero) return kBadArgument;  // 全零不是合法 key id，也不能写入墓碑槽
+    if (tombstone_count_ >= kMaxTombstones) {
+      memmove(tombstones_[0], tombstones_[1], (kMaxTombstones - 1) * kKeyIdSize);
+      tombstone_count_ = static_cast<uint32_t>(kMaxTombstones - 1);
     }
-    for (size_t i = 0; i < kMaxKeyRecords; ++i) {
-      if (keys_[i].state == 0) {
-        memcpy(keys_[i].id, id, kKeyIdSize);
-        keys_[i].state = 2;
-        ++state_generation_;
-        return kOk;
-      }
-    }
-    return kNoResources;
+    memcpy(tombstones_[tombstone_count_], id, kKeyIdSize);
+    ++tombstone_count_;
+    ++state_generation_;
+    return kOk;
   }
 
   // sks 端点：按保护类做带认证的密钥封装/解封，复用设备根与 Enclave TRNG；
@@ -1474,8 +1492,9 @@ class Enclave {
     uint8_t sealed[kXartMaxData + kSealedOverhead]{};
   };
   XartEntry xart_[kXartMaxEntries]{};
-  KeyRecord keys_[kMaxKeyRecords]{};
-  uint64_t state_generation_ = 0;  // sars/arts/xart/ref-key 登记表状态版本号，用于触发落盘
+  uint8_t tombstones_[kMaxTombstones][kKeyIdSize]{};  // 最近吊销的 key id，按时间从旧到新
+  uint32_t tombstone_count_ = 0;
+  uint64_t state_generation_ = 0;  // sars/arts/xart/ref-key 墓碑环状态版本号，用于触发落盘
 };
 
 // ---- AppleKeyStore keybag 状态机（可单测）----------------------------------------------------

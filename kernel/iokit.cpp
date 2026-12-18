@@ -596,6 +596,7 @@ static void sep_ensure_init() {
         buf.insert(buf.end(), chunk, chunk + n);
       fclose(f);
       if (buf.size() == sep::Enclave::kStateRecordSize ||
+          buf.size() == sep::Enclave::kV2StateRecordSize ||
           buf.size() == sep::Enclave::kLegacyStateRecordSize) {
         reinterpret_cast<sep::Enclave*>(g_sep->enclave)->restore_state(buf.data(), buf.size());
       }

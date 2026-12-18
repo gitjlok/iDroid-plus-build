@@ -572,7 +572,7 @@ inline int32_t unseal_payload(const sep::RootKeys& root, const ParsedRefKey& rk,
   return kReturnSuccess;
 }
 
-// SEP 侧 ref-key 登记接口（由 iokit 层经 sks 端点桥接到 Enclave 的持久化登记表）。
+// SEP 侧 ref-key 吊销接口（由 iokit 层经 sks 端点桥接到 Enclave 的持久化墓碑环）。
 // 返回 kReturnSuccess 表示允许，kReturnNotFound 表示该 key id 已被吊销。
 struct RefKeyRegistry {
   virtual ~RefKeyRegistry() = default;
@@ -675,8 +675,8 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
     return kReturnSuccess;
   }
 
-  // Stateless software model: validates the blob, protection class, and delete ACL, but keeps
-  // no server-side revocation table (callers already drop the ref-key blob on delete).
+  // Delete: validates the blob, protection class, and delete ACL, then revokes the key id in
+  // the SEP registry (when present) so the old blob and ciphertexts stop working everywhere.
   if (str_eq(op_str, "odel")) {
     DerView rk_der;
     if (!dict_find(req, "rk", rk_der)) return kReturnBadArgument;

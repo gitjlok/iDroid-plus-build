@@ -2056,6 +2056,24 @@ static void test_refkey_revocation() {
   expect("refkey revoke: second delete returns NotFound",
          call_method(conn, 43, {0}, del_in.data(), del_in.size(), 128).ret, kNotFound);
 
+  // 连续创建并删除 36 个 ref-key（超过旧的 32 项登记表容量）：每次创建都必须成功，
+  // 吊销墓碑只保留最近记录，不会因表满导致系统后续 key 创建失败；最早的吊销仍然有效。
+  bool churn_ok = true;
+  for (int i = 0; i < 36; ++i) {
+    const auto ci = der_d({{"o", der_s("oc")}, {"bc", der_i(10)}, {"kt", der_i(0)}, {"ed", ed}});
+    auto cr = call_method(conn, 43, {0}, ci.data(), ci.size(), 4096);
+    if (cr.ret != 0) { churn_ok = false; break; }
+    uint32_t clen = 0;
+    if (cr.payload.size() >= 4) memcpy(&clen, cr.payload.data(), 4);
+    if (4 + clen > cr.payload.size()) { churn_ok = false; break; }
+    std::vector<uint8_t> cb(cr.payload.begin() + 4, cr.payload.begin() + 4 + clen);
+    const auto di = der_d({{"o", der_s("odel")}, {"rk", cb}});
+    if (call_method(conn, 43, {0}, di.data(), di.size(), 128).ret != 0) { churn_ok = false; break; }
+  }
+  expect("refkey revoke: 36 create/delete cycles all succeed", churn_ok ? 1 : 0, 1);
+  expect("refkey revoke: first revoked key still refused after churn",
+         call_method(conn, 43, {0}, dec_in.data(), dec_in.size(), 4096).ret, kNotFound);
+
   // 状态记录已写入数据卷，尺寸为最新固定封包。
   const std::string store = std::string(path::root()) + "/private/var/db/idroid/sep-state.bin";
   size_t fsize = 0;
