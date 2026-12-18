@@ -1981,6 +1981,100 @@ static void test_acl_passcode_gate() {
   munmap(mem, 64);
 }
 
+// 删除设备密码触发 SEP 销毁 akpu 保护类密钥：删除前创建的 class 12 ref-key 密文在重新设置
+// 新密码并解锁后仍然无法解封，而新密码下新建的 class 12 key 可正常加解密。
+static void test_akpu_destroyed_on_passcode_remove() {
+  constexpr int32_t kDecodeError = static_cast<int32_t>(0xe007c013);
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleKeyStore</string></dict>");
+  put32(type, 0);
+  const uint64_t iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const uint64_t node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  const uint64_t conn = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  expect("akpu destroy: open AppleKeyStore", conn != ~0ull, 1);
+  if (conn == ~0ull) return;
+
+  using namespace aks;
+  auto der_s = [](const char* s) { std::vector<uint8_t> v; write_utf8(v, s); return v; };
+  auto der_i = [](int64_t n) { std::vector<uint8_t> v; write_int(v, n); return v; };
+  auto der_o = [](const uint8_t* p, size_t n) { std::vector<uint8_t> v; write_octet(v, p, n); return v; };
+  auto der_d = [](std::vector<std::pair<const char*, std::vector<uint8_t>>> kvs) {
+    std::vector<std::vector<uint8_t>> es;
+    for (const auto& kv : kvs)
+      es.push_back(make_dict_entry(kv.first, kv.second.data(), kv.second.size()));
+    std::vector<uint8_t> out;
+    write_dict(out, std::move(es));
+    return out;
+  };
+  const auto open_acl = der_d({{"dacl", {0x01, 0x01, 0xff}}});
+  const auto ed = der_d({{"acl", open_acl}});
+  const auto akpu_create =
+      der_d({{"o", der_s("oc")}, {"bc", der_i(kKeyClassAkpu)}, {"kt", der_i(0)}, {"ed", ed}});
+  const uint8_t secret[16] = {'a', 'k', 'p', 'u', '_', 'k', 'e', 'y', '_', '1', '6', 'b', 'y', 't', 'e', '!'};
+
+  auto create_encrypt = [&](std::vector<uint8_t>& blob, std::vector<uint8_t>& cipher) -> bool {
+    auto cr = call_method(conn, 43, {0}, akpu_create.data(), akpu_create.size(), 4096);
+    if (cr.ret != 0) return false;
+    uint32_t blen = 0;
+    if (cr.payload.size() >= 4) memcpy(&blen, cr.payload.data(), 4);
+    if (4 + blen > cr.payload.size()) return false;
+    blob.assign(cr.payload.begin() + 4, cr.payload.begin() + 4 + blen);
+    const auto ei = der_d({{"o", der_s("oe")}, {"rk", blob}, {"d", der_o(secret, sizeof secret)}});
+    auto er = call_method(conn, 43, {0}, ei.data(), ei.size(), 4096);
+    if (er.ret != 0) return false;
+    uint32_t clen = 0;
+    if (er.payload.size() >= 4) memcpy(&clen, er.payload.data(), 4);
+    if (4 + clen > er.payload.size()) return false;
+    cipher.assign(er.payload.begin() + 4, er.payload.begin() + 4 + clen);
+    return true;
+  };
+  auto change_secret = [&](uint64_t old_addr, uint64_t old_len, uint64_t new_addr,
+                           uint64_t new_len) -> int32_t {
+    return call_method(conn, 15, {1, 0, 0, old_addr, old_len, new_addr, new_len, 0, 0, 0, 0},
+                       nullptr, 0, 0).ret;
+  };
+
+  void* mem = alloc_guest_ool(64);
+  if (!mem) {
+    expect("akpu destroy: guest password buffer", 0, 1);
+    return;
+  }
+  const uint64_t pwd_addr = reinterpret_cast<uint64_t>(mem);
+  // 前置用例结束时设备已无密码，这里直接首次设置密码。
+  memcpy(mem, "123456", 6);
+  expect("akpu destroy: set passcode", change_secret(0, 0, pwd_addr, 6), 0);
+  std::vector<uint8_t> old_blob, old_cipher;
+  expect("akpu destroy: create+encrypt before passcode removal",
+         create_encrypt(old_blob, old_cipher) ? 1 : 0, 1);
+  const auto old_dec =
+      der_d({{"o", der_s("od")}, {"rk", old_blob}, {"d", old_cipher}});
+  expect("akpu destroy: decrypt before removal", call_method(conn, 43, {0}, old_dec.data(),
+                                                              old_dec.size(), 4096).ret, 0);
+
+  // 删除密码：SEP 销毁 akpu 保护类密钥；再设置新密码并解锁，旧密文仍不可解封。
+  expect("akpu destroy: delete passcode", change_secret(pwd_addr, 6, 0, 0), 0);
+  memcpy(mem, "654321", 6);
+  expect("akpu destroy: set new passcode", change_secret(0, 0, pwd_addr, 6), 0);
+  expect("akpu destroy: unlock with new passcode",
+         call_method(conn, 9, {1, pwd_addr, 6}, nullptr, 0, 0).ret, 0);
+  expect("akpu destroy: old ciphertext refused after passcode re-set",
+         call_method(conn, 43, {0}, old_dec.data(), old_dec.size(), 4096).ret, kDecodeError);
+  const auto old_enc = der_d({{"o", der_s("oe")}, {"rk", old_blob},
+                              {"d", der_o(secret, sizeof secret)}});
+  expect("akpu destroy: old ref-key encrypt refused after passcode re-set",
+         call_method(conn, 43, {0}, old_enc.data(), old_enc.size(), 4096).ret, kDecodeError);
+  std::vector<uint8_t> new_blob, new_cipher;
+  expect("akpu destroy: new akpu key works under new passcode",
+         create_encrypt(new_blob, new_cipher) ? 1 : 0, 1);
+  const auto new_dec =
+      der_d({{"o", der_s("od")}, {"rk", new_blob}, {"d", new_cipher}});
+  auto nd = call_method(conn, 43, {0}, new_dec.data(), new_dec.size(), 4096);
+  expect("akpu destroy: decrypt new key", nd.ret, 0);
+  // 清理：删除密码，避免影响其他用例。
+  expect("akpu destroy: cleanup delete passcode", change_secret(pwd_addr, 6, 0, 0), 0);
+  munmap(mem, 64);
+}
+
 // ref-key 吊销：selector 43 创建登记、删除吊销，删除后旧 ref-key blob 与旧密文都不能再用，
 // 吊销记录经 sks 端点写入 SEP 持久化状态（重启后仍生效），重复删除返回 NotFound。
 static void test_refkey_revocation() {
@@ -2369,6 +2463,7 @@ int main() {
   test_acm_vault_across_processes();
   test_protected_key_lock_gate();
   test_acl_passcode_gate();
+  test_akpu_destroyed_on_passcode_remove();
 
   // Battery interest registration must succeed when the battery link is enabled even
   // before the first reading arrives (late host connection after wait_for_report timeout).

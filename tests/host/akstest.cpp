@@ -812,6 +812,70 @@ int main() {
           "akpu decrypt succeeds again once keybag unlocked");
   }
 
+  // 8b. akpu 保护类密钥代次：删除密码后旧密文即使用新密码解锁也无法解开。
+  {
+    const auto create = make_dict({
+        {"o", der_str("oc")},
+        {"bc", der_num(kKeyClassAkpu)},
+        {"kt", der_num(0)},
+        {"ed", ed_empty},
+    });
+    std::vector<uint8_t> blob0;
+    check(ref_key_method(test_root(), 0, create.data(), create.size(), blob0, fixed_rng, true,
+                         true, nullptr, 0) == kReturnSuccess,
+          "epoch: create akpu ref-key");
+    const auto enc = make_dict({{"o", der_str("oe")}, {"rk", blob0}, {"d", der_data(plaintext)}});
+    std::vector<uint8_t> cipher0;
+    check(ref_key_method(test_root(), 0, enc.data(), enc.size(), cipher0, fixed_rng, true, true,
+                         nullptr, 0) == kReturnSuccess,
+          "epoch: encrypt under generation 0");
+    const auto dec = make_dict({{"o", der_str("od")}, {"rk", blob0}, {"d", cipher0}});
+    std::vector<uint8_t> plain_out;
+    check(ref_key_method(test_root(), 0, dec.data(), dec.size(), plain_out, fixed_rng, true, true,
+                         nullptr, 1) == kReturnDecodeError,
+          "epoch: old akpu ciphertext refused after passcode removal");
+    // 新代次下创建并加解密正常，且代次 1 的密文在代次 1 可解、在代次 0 不可解。
+    std::vector<uint8_t> blob1;
+    check(ref_key_method(test_root(), 0, create.data(), create.size(), blob1, fixed_rng, true,
+                         true, nullptr, 1) == kReturnSuccess,
+          "epoch: create akpu ref-key under generation 1");
+    const auto enc1 = make_dict({{"o", der_str("oe")}, {"rk", blob1}, {"d", der_data(plaintext)}});
+    std::vector<uint8_t> cipher1;
+    check(ref_key_method(test_root(), 0, enc1.data(), enc1.size(), cipher1, fixed_rng, true, true,
+                         nullptr, 1) == kReturnSuccess,
+          "epoch: encrypt under generation 1");
+    const auto dec1 = make_dict({{"o", der_str("od")}, {"rk", blob1}, {"d", cipher1}});
+    check(ref_key_method(test_root(), 0, dec1.data(), dec1.size(), plain_out, fixed_rng, true, true,
+                         nullptr, 1) == kReturnSuccess &&
+              read_exact_tlv({plain_out.data(), plain_out.size()}, kTagOctet, recovered) &&
+              recovered.len == plaintext.size() &&
+              memcmp(recovered.data, plaintext.data(), plaintext.size()) == 0,
+          "epoch: decrypt under generation 1 recovers plaintext");
+    check(ref_key_method(test_root(), 0, dec1.data(), dec1.size(), plain_out, fixed_rng, true, true,
+                         nullptr, 0) == kReturnDecodeError,
+          "epoch: generation 1 ciphertext refused under generation 0");
+    // 非 akpu 保护类不受代次影响。
+    const auto create10 = make_dict({
+        {"o", der_str("oc")},
+        {"bc", der_num(10)},
+        {"kt", der_num(0)},
+        {"ed", ed_empty},
+    });
+    std::vector<uint8_t> blob10;
+    check(ref_key_method(test_root(), 0, create10.data(), create10.size(), blob10, fixed_rng, true,
+                         true, nullptr, 0) == kReturnSuccess,
+          "epoch: create class 10 ref-key");
+    const auto enc10 = make_dict({{"o", der_str("oe")}, {"rk", blob10}, {"d", der_data(plaintext)}});
+    std::vector<uint8_t> cipher10;
+    check(ref_key_method(test_root(), 0, enc10.data(), enc10.size(), cipher10, fixed_rng, true,
+                         true, nullptr, 0) == kReturnSuccess,
+          "epoch: encrypt class 10 under generation 0");
+    const auto dec10 = make_dict({{"o", der_str("od")}, {"rk", blob10}, {"d", cipher10}});
+    check(ref_key_method(test_root(), 0, dec10.data(), dec10.size(), plain_out, fixed_rng, true,
+                         true, nullptr, 5) == kReturnSuccess,
+          "epoch: non-akpu ciphertext unaffected by akpu generation");
+  }
+
   // 9. selector 42 packed verify buffer: [count][slot0Len][slot0 padded 4B][optional handle].
   {
     VerifySecretRequest vr;

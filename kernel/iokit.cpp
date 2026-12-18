@@ -596,6 +596,7 @@ static void sep_ensure_init() {
         buf.insert(buf.end(), chunk, chunk + n);
       fclose(f);
       if (buf.size() == sep::Enclave::kStateRecordSize ||
+          buf.size() == sep::Enclave::kV3StateRecordSize ||
           buf.size() == sep::Enclave::kV2StateRecordSize ||
           buf.size() == sep::Enclave::kLegacyStateRecordSize) {
         reinterpret_cast<sep::Enclave*>(g_sep->enclave)->restore_state(buf.data(), buf.size());
@@ -617,6 +618,11 @@ static void sep_keybag_access(bool& passcode_set, bool& unlocked) {
   shm::Hold hold(g_sep->keybag_lock);
   passcode_set = sep_keybag().passcode_set();
   unlocked = !sep_keybag().locked();
+}
+// akpu 保护类密钥代次：selector 43 封装 ref-key 密文时随密钥域一起绑定。
+static uint32_t sep_akpu_epoch() {
+  shm::Hold hold(g_sep->lock);
+  return sep_enclave().akpu_epoch();
 }
 static void sep_random(uint8_t* dst, size_t len) {
   shm::Hold hold(g_sep->lock);
@@ -4525,8 +4531,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         int32_t rr = read_secret(scalars[3], scalars[4], old_pwd);
         if (!rr) rr = read_secret(scalars[5], scalars[6], new_pwd);
         if (rr) { out.ret = rr; return true; }
+        bool had_passcode = false;
         {
           shm::Hold hold(g_sep->keybag_lock);
+          had_passcode = sep_keybag().passcode_set();
           out.ret = sep_keybag().set_passcode(sep_device_root(), old_pwd.data(), old_pwd.size(),
                                           new_pwd.data(), new_pwd.size(), sep_now_seconds());
           if (!out.ret) sep_keybag_save_locked();
@@ -4534,6 +4542,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (out.ret == sep::kOk) {
           std::vector<uint8_t> scrd_out;
           sep_transact(sep::kEndpointScrd, sep::kScrdClearVerified, nullptr, 0, scrd_out);
+          // 删除已有密码：销毁 SEP 的 akpu 保护类密钥，旧 akpu 密文永久不可解封，
+          // 之后再设置新密码也不会让旧密文恢复可用。
+          if (had_passcode && new_pwd.empty()) {
+            const uint32_t akpu = sep::kClassWhenPasscodeSet;
+            std::vector<uint8_t> retire_out;
+            sep_transact(sep::kEndpointSks, sep::kSksRetireClassKey,
+                         reinterpret_cast<const uint8_t*>(&akpu), sizeof akpu, retire_out);
+          }
         }
         inband_out = 0;
         if (out.ret) return true;
@@ -4704,7 +4720,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         int32_t r = aks::ref_key_method(sep_device_root(), static_cast<int32_t>(scalars[0]),
                                         reinterpret_cast<const uint8_t*>(inband.data()), inband.size(),
                                         resp, sep_random_bridge, passcode_set, passcode_unlocked,
-                                        &key_registry);
+                                        &key_registry, sep_akpu_epoch());
         if (r) {
           ILOG(kMissing, "AppleKeyStore ref_key -> %#x (in %zu)", r, inband.size());
           out.ret = r;

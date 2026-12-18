@@ -440,7 +440,7 @@ struct ParsedRefKey {
 };
 
 inline int32_t parse_ref_key_blob(DerView blob, ParsedRefKey& parsed, bool passcode_set = false,
-                                  bool passcode_unlocked = true) {
+                                  bool passcode_unlocked = true, uint32_t akpu_epoch = 0) {
   if (!dict_validate(blob)) return kReturnDecodeError;
   DerView inner_rk;
   if (!dict_find(blob, "rk", inner_rk) || !dict_validate(inner_rk)) return kReturnDecodeError;
@@ -466,7 +466,20 @@ inline int32_t parse_ref_key_blob(DerView blob, ParsedRefKey& parsed, bool passc
   if (!find_external_data(blob, ed)) return kReturnDecodeError;
   parsed.ed = ed;
   if (parsed.key_type != kKeyTypeSym) return kReturnUnsupported;
-  return check_key_class(parsed.key_class, kReturnDecodeError, passcode_set, passcode_unlocked);
+  if (const int32_t r =
+          check_key_class(parsed.key_class, kReturnDecodeError, passcode_set, passcode_unlocked))
+    return r;
+  // akpu ref-key 与创建时的保护类密钥代次绑定：删除密码触发密钥销毁后，旧 blob 对
+  // 加密与解密都失效（新 blob 携带新代次）。缺省字段按代次 0 处理以兼容旧 blob。
+  if ((static_cast<uint32_t>(parsed.key_class) & 0x1fu) == kKeyClassAkpu) {
+    DerView ae_der;
+    int64_t ae = 0;
+    if (dict_find(blob, "ae", ae_der)) {
+      if (!read_int(ae_der, ae) || ae < 0 || ae > 0xffffffffll) return kReturnDecodeError;
+    }
+    if (static_cast<uint32_t>(ae) != akpu_epoch) return kReturnDecodeError;
+  }
+  return kReturnSuccess;
 }
 
 using RandomFn = bool (*)(uint8_t* dst, size_t len);
@@ -488,7 +501,7 @@ inline bool default_random(uint8_t* dst, size_t len) {
 inline int32_t build_ref_key_blob(int64_t key_class, int64_t key_type, DerView ed,
                                   uint8_t key_id_out[kRefKeyIdSize], std::vector<uint8_t>& blob_out,
                                   RandomFn rng, bool passcode_set = false,
-                                  bool passcode_unlocked = true) {
+                                  bool passcode_unlocked = true, uint32_t akpu_epoch = 0) {
   if (key_type != kKeyTypeSym) return kReturnUnsupported;
   if (int32_t r = check_key_class(key_class, kReturnBadArgument, passcode_set, passcode_unlocked))
     return r;
@@ -516,6 +529,11 @@ inline int32_t build_ref_key_blob(int64_t key_class, int64_t key_type, DerView e
   std::vector<std::vector<uint8_t>> outer_entries;
   outer_entries.push_back(make_dict_entry("rk", inner_rk.data(), inner_rk.size()));
   if (ed.data) outer_entries.push_back(make_dict_entry("ed", ed.data, ed.len));
+  if ((static_cast<uint32_t>(key_class) & 0x1fu) == kKeyClassAkpu) {
+    std::vector<uint8_t> ae_der;
+    write_int(ae_der, static_cast<int64_t>(akpu_epoch));
+    outer_entries.push_back(make_dict_entry("ae", ae_der.data(), ae_der.size()));
+  }
 
   blob_out.clear();
   write_dict(blob_out, std::move(outer_entries));
@@ -527,21 +545,31 @@ inline int32_t build_ref_key_blob(int64_t key_class, int64_t key_type, DerView e
 // plaintext: the ciphertext only opens with the same device root, the same protection class,
 // and the same ref-key instance. A legacy 'IDRC' plaintext envelope is still readable on
 // decrypt, but every new ciphertext is produced in the SEAL format.
+// 把保护类映射到 akpu 密钥代次下的实际密钥域，与 Enclave::effective_class 保持一致：
+// 删除密码后 akpu 代次递增，旧密文因密钥域不同而无法解封。
+inline uint32_t epoch_key_class(int64_t key_class, uint32_t akpu_epoch) {
+  if ((static_cast<uint32_t>(key_class) & 0x1fu) == kKeyClassAkpu && akpu_epoch)
+    return static_cast<uint32_t>(key_class) ^ (akpu_epoch * 0x9e3779b9u);
+  return static_cast<uint32_t>(key_class);
+}
+
 inline void seal_payload(const sep::RootKeys& root, int64_t key_class,
                          const uint8_t key_id[kRefKeyIdSize], DerView plain,
-                         std::vector<uint8_t>& cipher_der) {
+                         std::vector<uint8_t>& cipher_der, uint32_t akpu_epoch = 0) {
   std::vector<uint8_t> bound(kRefKeyIdSize + plain.len);
   memcpy(bound.data(), key_id, kRefKeyIdSize);
   if (plain.len) memcpy(bound.data() + kRefKeyIdSize, plain.data, plain.len);
   sep::Drbg unused;
   std::vector<uint8_t> sealed;
-  sep::seal(root, static_cast<uint32_t>(key_class), bound.data(), bound.size(), unused, sealed);
+  sep::seal(root, epoch_key_class(key_class, akpu_epoch), bound.data(), bound.size(), unused,
+            sealed);
   cipher_der.clear();
   write_octet(cipher_der, sealed.data(), sealed.size());
 }
 
 inline int32_t unseal_payload(const sep::RootKeys& root, const ParsedRefKey& rk,
-                              DerView cipher_der, std::vector<uint8_t>& plain_der) {
+                              DerView cipher_der, std::vector<uint8_t>& plain_der,
+                              uint32_t akpu_epoch = 0) {
   DerView env;
   if (!read_exact_tlv(cipher_der, kTagOctet, env) || env.len < 4)
     return kReturnDecodeError;
@@ -550,8 +578,8 @@ inline int32_t unseal_payload(const sep::RootKeys& root, const ParsedRefKey& rk,
   memcpy(&magic, env.data, 4);
   if (magic == sep::kSealedMagic) {
     std::vector<uint8_t> bound;
-    const int32_t r = sep::unseal(root, static_cast<uint32_t>(rk.key_class), env.data, env.len,
-                                  bound);
+    const int32_t r = sep::unseal(root, epoch_key_class(rk.key_class, akpu_epoch), env.data,
+                                  env.len, bound);
     if (r != sep::kOk || bound.size() < kRefKeyIdSize ||
         memcmp(bound.data(), rk.key_id, kRefKeyIdSize) != 0)
       return kReturnDecodeError;
@@ -589,7 +617,7 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
                               const uint8_t* req_in, size_t in_len,
                               std::vector<uint8_t>& out, RandomFn rng = default_random,
                               bool passcode_set = false, bool passcode_unlocked = true,
-                              RefKeyRegistry* registry = nullptr) {
+                              RefKeyRegistry* registry = nullptr, uint32_t akpu_epoch = 0) {
   out.clear();
   const DerView req{req_in, in_len};
   if (!dict_validate(req)) return kReturnBadArgument;
@@ -606,7 +634,7 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
     if (!find_external_data(req, ed_der)) return kReturnBadArgument;
     uint8_t key_id[kRefKeyIdSize];
     const int32_t r = build_ref_key_blob(key_class, key_type, ed_der, key_id, out, rng,
-                                         passcode_set, passcode_unlocked);
+                                         passcode_set, passcode_unlocked, akpu_epoch);
     if (r) return r;
     if (registry) {
       const int32_t rr = registry->register_key(key_id);
@@ -623,12 +651,13 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
         !read_exact_tlv(data_der, kTagOctet, plain))
       return kReturnBadArgument;
     ParsedRefKey rk;
-    if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set, passcode_unlocked)) return r;
+    if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set, passcode_unlocked, akpu_epoch))
+      return r;
     if (registry) {
       if (const int32_t rr = registry->check_key(rk.key_id)) return rr;
     }
     if (int32_t r = check_acl(rk.ed, "oe", passcode_set, passcode_unlocked)) return r;
-    seal_payload(root, rk.key_class, rk.key_id, plain, out);
+    seal_payload(root, rk.key_class, rk.key_id, plain, out, akpu_epoch);
     return kReturnSuccess;
   }
 
@@ -636,12 +665,13 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
     DerView rk_der, data_der;
     if (!dict_find(req, "rk", rk_der) || !dict_find(req, "d", data_der)) return kReturnBadArgument;
     ParsedRefKey rk;
-    if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set, passcode_unlocked)) return r;
+    if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set, passcode_unlocked, akpu_epoch))
+      return r;
     if (registry) {
       if (const int32_t rr = registry->check_key(rk.key_id)) return rr;
     }
     if (int32_t r = check_acl(rk.ed, "od", passcode_set, passcode_unlocked)) return r;
-    return unseal_payload(root, rk, data_der, out);
+    return unseal_payload(root, rk, data_der, out, akpu_epoch);
   }
 
   if (str_eq(op_str, "ocwe") || str_eq(op_str, "ocww")) {
@@ -659,12 +689,12 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
     uint8_t key_id[kRefKeyIdSize];
     std::vector<uint8_t> blob_der, cipher_der;
     if (int32_t r = build_ref_key_blob(key_class, key_type, ed_der, key_id, blob_der, rng,
-                                       passcode_set, passcode_unlocked))
+                                       passcode_set, passcode_unlocked, akpu_epoch))
       return r;
     if (registry) {
       if (const int32_t rr = registry->register_key(key_id)) return rr;
     }
-    seal_payload(root, key_class, key_id, plain, cipher_der);
+    seal_payload(root, key_class, key_id, plain, cipher_der, akpu_epoch);
 
     // aks_ref_key_create_and_{encrypt,wrap} expects a SEQUENCE of two OCTET STRINGs:
     // [0] ciphertext DER, [1] ref-key blob DER.
@@ -681,7 +711,8 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
     DerView rk_der;
     if (!dict_find(req, "rk", rk_der)) return kReturnBadArgument;
     ParsedRefKey rk;
-    if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set, passcode_unlocked)) return r;
+    if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set, passcode_unlocked, akpu_epoch))
+      return r;
     if (int32_t r = check_acl(rk.ed, "odel", passcode_set, passcode_unlocked)) return r;
     if (registry) return registry->revoke_key(rk.key_id);
     return kReturnSuccess;

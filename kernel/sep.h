@@ -401,7 +401,12 @@ enum SksOp : uint8_t {
   kSksKeyRegister = 3,  // key_id(16B)：登记 ref-key（已吊销则 kNotFound，否则成功且不占表项）
   kSksKeyRevoke = 4,    // key_id(16B)：吊销（写入墓碑环，旧 blob / 旧密文失效）
   kSksKeyCheck = 5,     // key_id(16B) -> kOk / kNotFound（已吊销）
+  kSksRetireClassKey = 6,  // class(u32)：销毁该类保护密钥（仅 akpu，密码被删除时调用）
 };
+
+// WhenPasscodeSetThisDeviceOnly 保护类（与 aks::kKeyClassAkpu 一致）。删除设备密码时
+// SEP 销毁该保护类密钥：此前的 akpu 密文永久不可解封，即使之后重新设置密码也不恢复。
+constexpr uint32_t kClassWhenPasscodeSet = 12;
 enum ScrdOp : uint8_t {
   kScrdCreate = 1,         // -> 16B 新上下文标识
   kScrdSet = 2,            // id + type(u32) + data
@@ -927,9 +932,12 @@ class Enclave {
       kStatePayloadSizeV1 + kMaxKeyRecords * kKeyRecordSize;
   static constexpr size_t kStatePayloadSizeV3 =
       kStatePayloadSizeV1 + 4 + kMaxTombstones * kKeyIdSize;
-  static constexpr size_t kStatePayloadSize = kStatePayloadSizeV3;
+  // v4 在 v3 末尾增加 akpu 保护类密钥代次（删除密码一次递增一次，密文随之作废）。
+  static constexpr size_t kStatePayloadSizeV4 = kStatePayloadSizeV3 + 4;
+  static constexpr size_t kStatePayloadSize = kStatePayloadSizeV4;
   static constexpr size_t kLegacyStateRecordSize = kStatePayloadSizeV1 + kSealedOverhead;
   static constexpr size_t kV2StateRecordSize = kStatePayloadSizeV2 + kSealedOverhead;
+  static constexpr size_t kV3StateRecordSize = kStatePayloadSizeV3 + kSealedOverhead;
   static constexpr size_t kStateRecordSize = kStatePayloadSize + kSealedOverhead;
 
   void persist_state(std::vector<uint8_t>& out) const {
@@ -939,9 +947,9 @@ class Enclave {
       memcpy(p.data() + o, src, n);
       o += n;
     };
-    static constexpr char kMagic[8] = {'I', 'D', 'E', 'N', 'S', 'T', '0', '3'};
+    static constexpr char kMagic[8] = {'I', 'D', 'E', 'N', 'S', 'T', '0', '4'};
     put(kMagic, 8);
-    const uint32_t ver = 3;
+    const uint32_t ver = 4;
     put(&ver, 4);
     put(&sars_counter_, 8);
     const uint8_t has_last = sars_has_last_ ? 1 : 0;
@@ -974,17 +982,21 @@ class Enclave {
     const uint32_t tcount = tombstone_count_;
     put(&tcount, 4);
     for (size_t i = 0; i < kMaxTombstones; ++i) put(tombstones_[i], kKeyIdSize);
+    const uint32_t epoch = akpu_epoch_;
+    put(&epoch, 4);
     Drbg unused;
     seal(root_, kStateKeyClass, p.data(), p.size(), unused, out);
   }
 
   bool restore_state(const uint8_t* in, size_t len) {
     int version = 0;
-    if (len == kStateRecordSize) version = 3;
+    if (len == kStateRecordSize) version = 4;
+    else if (len == kV3StateRecordSize) version = 3;
     else if (len == kV2StateRecordSize) version = 2;
     else if (len == kLegacyStateRecordSize) version = 1;
     if (!in || version == 0) return false;
-    const size_t want_payload = version == 3   ? kStatePayloadSizeV3
+    const size_t want_payload = version == 4   ? kStatePayloadSizeV4
+                                : version == 3 ? kStatePayloadSizeV3
                                 : version == 2 ? kStatePayloadSizeV2
                                                : kStatePayloadSizeV1;
     std::vector<uint8_t> p;
@@ -997,9 +1009,10 @@ class Enclave {
     };
     char magic[8];
     take(magic, 8);
-    static constexpr char kMagics[3][8] = {{'I', 'D', 'E', 'N', 'S', 'T', '0', '1'},
+    static constexpr char kMagics[4][8] = {{'I', 'D', 'E', 'N', 'S', 'T', '0', '1'},
                                            {'I', 'D', 'E', 'N', 'S', 'T', '0', '2'},
-                                           {'I', 'D', 'E', 'N', 'S', 'T', '0', '3'}};
+                                           {'I', 'D', 'E', 'N', 'S', 'T', '0', '3'},
+                                           {'I', 'D', 'E', 'N', 'S', 'T', '0', '4'}};
     if (memcmp(magic, kMagics[version - 1], 8) != 0) return false;
     uint32_t ver = 0;
     take(&ver, 4);
@@ -1055,7 +1068,8 @@ class Enclave {
     }
     uint8_t tombstones[kMaxTombstones][kKeyIdSize]{};
     uint32_t tcount = 0;
-    if (version == 3) {
+    uint32_t akpu_epoch = 0;
+    if (version >= 3) {
       take(&tcount, 4);
       if (tcount > kMaxTombstones) return false;
       for (size_t i = 0; i < kMaxTombstones; ++i) take(tombstones[i], kKeyIdSize);
@@ -1065,6 +1079,7 @@ class Enclave {
         // 已占用槽必须是合法（非零）key id，未占用槽必须全零，拒绝夹带数据。
         if (i < tcount ? !nonzero : nonzero) return false;
       }
+      if (version >= 4) take(&akpu_epoch, 4);
     } else if (version == 2) {
       KeyRecord keys[kMaxKeyRecords]{};
       for (size_t i = 0; i < kMaxKeyRecords; ++i) {
@@ -1091,6 +1106,7 @@ class Enclave {
     for (size_t i = 0; i < kXartMaxEntries; ++i) xart_[i] = tmp[i];
     memcpy(tombstones_, tombstones, sizeof tombstones);
     tombstone_count_ = tcount;
+    akpu_epoch_ = akpu_epoch;
     state_generation_ = 0;
     return true;
   }
@@ -1098,7 +1114,18 @@ class Enclave {
   // 每次可变状态推进都会递增，供内核侧判断是否需要落盘。
   uint64_t state_generation() const { return state_generation_; }
 
+  // akpu 保护类密钥代次：删除设备密码时递增，旧密文随之永久不可解封。
+  uint32_t akpu_epoch() const { return akpu_epoch_; }
+
  private:
+  // 把保护类映射为当前代次下的实际密钥域：akpu 类在代次变化后派生密钥/流种子不同，
+  // 旧密文在 unseal 的 magic/class/MAC 校验处失败；代次为 0 时与原格式完全一致。
+  uint32_t effective_class(uint32_t key_class) const {
+    if ((key_class & 0x1fu) == kClassWhenPasscodeSet && akpu_epoch_)
+      return key_class ^ (akpu_epoch_ * 0x9e3779b9u);
+    return key_class;
+  }
+
   // sepd 控制端点：无副作用的查询直接答，破坏性 opcode（擦除/panic）显式拒绝，
   // 避免误伤 guest；SET_OOL_* 只登记尺寸，数据留在请求里，兼容真实 OOL 语义。
   int32_t control(uint8_t op, const uint8_t* in, size_t in_len, std::vector<uint8_t>& out) {
@@ -1360,17 +1387,30 @@ class Enclave {
       if (!in || in_len != kKeyIdSize) return kBadArgument;
       return key_op(op, in);
     }
+    if (op == kSksRetireClassKey) {
+      // 销毁 akpu 保护类密钥：递增代次使旧密文永久不可解封（密码删除时由内核触发）。
+      if (!in || in_len != 4) return kBadArgument;
+      uint32_t cls = 0;
+      memcpy(&cls, in, 4);
+      if ((cls & 0x1fu) != kClassWhenPasscodeSet) return kBadArgument;
+      if (akpu_epoch_ == 0xffffffffu) return kNoResources;
+      ++akpu_epoch_;
+      ++state_generation_;
+      out.clear();
+      return kOk;
+    }
     if (!in || in_len < 4) return kBadArgument;
     uint32_t key_class = 0;
     memcpy(&key_class, in, 4);
     const uint8_t* body = in + 4;
     const size_t body_len = in_len - 4;
+    const uint32_t eff_class = effective_class(key_class);
     if (op == kSksWrap) {
-      seal(root_, key_class, body, body_len, rng_, out);
+      seal(root_, eff_class, body, body_len, rng_, out);
       return kOk;
     }
     if (op == kSksUnwrap) {
-      return unseal(root_, key_class, body, body_len, out);
+      return unseal(root_, eff_class, body, body_len, out);
     }
     return kBadArgument;
   }
@@ -1494,7 +1534,8 @@ class Enclave {
   XartEntry xart_[kXartMaxEntries]{};
   uint8_t tombstones_[kMaxTombstones][kKeyIdSize]{};  // 最近吊销的 key id，按时间从旧到新
   uint32_t tombstone_count_ = 0;
-  uint64_t state_generation_ = 0;  // sars/arts/xart/ref-key 墓碑环状态版本号，用于触发落盘
+  uint32_t akpu_epoch_ = 0;  // akpu 保护类密钥代次（删除密码时递增）
+  uint64_t state_generation_ = 0;  // sars/arts/xart/ref-key 墓碑环/akpu 代次状态版本号，用于触发落盘
 };
 
 // ---- AppleKeyStore keybag 状态机（可单测）----------------------------------------------------

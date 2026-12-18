@@ -928,6 +928,69 @@ int main() {
             "sks 淘汰后的 key id 可重新吊销并推进墓碑环");
     }
 
+    // akpu 保护类密钥销毁：删除密码触发后旧 akpu 封装永久不可解封，重新设置密码也不恢复；
+    // 非 akpu 保护类不受影响，代次随状态记录持久化。
+    {
+      Enclave e(root);
+      const uint32_t ak = kClassWhenPasscodeSet;
+      const char aksecret[] = "akpu-secret";
+      std::vector<uint8_t> ak_wrap(4);
+      memcpy(ak_wrap.data(), &ak, 4);
+      ak_wrap.insert(ak_wrap.end(), aksecret, aksecret + sizeof aksecret - 1);
+      std::vector<uint8_t> sealed_old;
+      check(e.transact(kEndpointSks, kSksWrap, ak_wrap.data(), ak_wrap.size(), sealed_old) == kOk,
+            "akpu 封装成功（代次 0）");
+      std::vector<uint8_t> ak_unwrap(4);
+      memcpy(ak_unwrap.data(), &ak, 4);
+      ak_unwrap.insert(ak_unwrap.end(), sealed_old.begin(), sealed_old.end());
+      check(e.transact(kEndpointSks, kSksUnwrap, ak_unwrap.data(), ak_unwrap.size(), out) == kOk &&
+                out.size() == sizeof aksecret - 1,
+            "akpu 代次 0 可解封");
+      check(e.transact(kEndpointSks, kSksRetireClassKey,
+                       reinterpret_cast<const uint8_t*>(&ak), 3, out) == kBadArgument,
+            "akpu 销毁密钥长度不符被拒");
+      const uint32_t other_cls = 10;
+      check(e.transact(kEndpointSks, kSksRetireClassKey,
+                       reinterpret_cast<const uint8_t*>(&other_cls), 4, out) == kBadArgument,
+            "非 akpu 保护类不支持销毁密钥");
+      check(e.transact(kEndpointSks, kSksRetireClassKey,
+                       reinterpret_cast<const uint8_t*>(&ak), 4, out) == kOk &&
+                e.akpu_epoch() == 1,
+            "akpu 销毁密钥推进代次");
+      check(e.transact(kEndpointSks, kSksUnwrap, ak_unwrap.data(), ak_unwrap.size(), out) != kOk,
+            "akpu 代次推进后旧封装无法解封");
+      check(e.transact(kEndpointSks, kSksWrap, ak_wrap.data(), ak_wrap.size(), out) == kOk,
+            "akpu 新代次封装成功");
+      const std::vector<uint8_t> sealed_new = out;
+      std::vector<uint8_t> ak_unwrap_new(4);
+      memcpy(ak_unwrap_new.data(), &ak, 4);
+      ak_unwrap_new.insert(ak_unwrap_new.end(), sealed_new.begin(), sealed_new.end());
+      check(e.transact(kEndpointSks, kSksUnwrap, ak_unwrap_new.data(), ak_unwrap_new.size(), out) ==
+                    kOk &&
+                out.size() == sizeof aksecret - 1 &&
+                memcmp(out.data(), aksecret, out.size()) == 0,
+            "akpu 新代次封装可正常解封");
+      // 非 akpu 类不受代次影响：同保护类旧封装仍可解封且新封装与旧代次一致。
+      const uint32_t normal = 10;
+      std::vector<uint8_t> n_wrap(4);
+      memcpy(n_wrap.data(), &normal, 4);
+      n_wrap.insert(n_wrap.end(), aksecret, aksecret + sizeof aksecret - 1);
+      std::vector<uint8_t> n_sealed;
+      check(e.transact(kEndpointSks, kSksWrap, n_wrap.data(), n_wrap.size(), n_sealed) == kOk,
+            "非 akpu 类封装不受代次影响");
+      // 代次随状态持久化：恢复后旧 akpu 仍拒绝、新 akpu 可解封。
+      std::vector<uint8_t> rec;
+      e.persist_state(rec);
+      Enclave e2(root);
+      check(e2.restore_state(rec.data(), rec.size()) && e2.akpu_epoch() == 1,
+            "akpu 代次随状态记录持久化");
+      check(e2.transact(kEndpointSks, kSksUnwrap, ak_unwrap.data(), ak_unwrap.size(), out) != kOk &&
+                e2.transact(kEndpointSks, kSksUnwrap, ak_unwrap_new.data(), ak_unwrap_new.size(),
+                            out) == kOk &&
+                out.size() == sizeof aksecret - 1,
+            "恢复后旧 akpu 密文仍失效、新密文可用");
+    }
+
     // arts：读取当前票据，接受递增票据后拒绝重放。
     Art a;
     a.counter = 21;
@@ -1178,15 +1241,33 @@ int main() {
       check(v2_restored.transact(kEndpointSks, kSksKeyCheck, dead_id, Enclave::kKeyIdSize, out) ==
                 kNotFound,
             "v2 记录中的已吊销项迁移为墓碑");
-      // 迁移后的状态再以 v3 落盘恢复，墓碑仍保留。
-      std::vector<uint8_t> v3_rec;
-      v2_restored.persist_state(v3_rec);
+      // 迁移后的状态再以当前格式（v4）落盘恢复，墓碑仍保留。
+      std::vector<uint8_t> migrated_rec;
+      v2_restored.persist_state(migrated_rec);
+      Enclave migrated_restored(root);
+      check(migrated_rec.size() == Enclave::kStateRecordSize &&
+                migrated_restored.restore_state(migrated_rec.data(), migrated_rec.size()) &&
+                migrated_restored.transact(kEndpointSks, kSksKeyCheck, dead_id,
+                                           Enclave::kKeyIdSize, out) == kNotFound,
+            "v2 迁移后的墓碑可写入新格式记录并保留");
+
+      // 兼容恢复 v3 记录（IDENST03，墓碑环但无 akpu 代次）：墓碑保留、代次从 0 开始。
+      std::vector<uint8_t> v3(Enclave::kStatePayloadSizeV3, 0);
+      memcpy(v3.data(), "IDENST03", 8);
+      const uint32_t v3_ver_ok = 3;
+      memcpy(v3.data() + 8, &v3_ver_ok, 4);
+      const uint32_t v3_count = 1;
+      memcpy(v3.data() + Enclave::kStatePayloadSizeV1, &v3_count, 4);
+      memcpy(v3.data() + Enclave::kStatePayloadSizeV1 + 4, dead_id, Enclave::kKeyIdSize);
+      std::vector<uint8_t> v3_ok_rec;
+      seal(root, kStateKeyClass, v3.data(), v3.size(), unused, v3_ok_rec);
       Enclave v3_restored(root);
-      check(v3_rec.size() == Enclave::kStateRecordSize &&
-                v3_restored.restore_state(v3_rec.data(), v3_rec.size()) &&
+      check(v3_ok_rec.size() == Enclave::kV3StateRecordSize &&
+                v3_restored.restore_state(v3_ok_rec.data(), v3_ok_rec.size()) &&
+                v3_restored.akpu_epoch() == 0 &&
                 v3_restored.transact(kEndpointSks, kSksKeyCheck, dead_id, Enclave::kKeyIdSize,
                                      out) == kNotFound,
-            "v2 迁移后的墓碑可写入 v3 记录并保留");
+            "旧版 v3 记录可恢复且墓碑保留、代次为 0");
 
       // v3 载荷里未占用墓碑槽夹带数据必须被拒。
       std::vector<uint8_t> v3_bad(Enclave::kStatePayloadSizeV3, 0);
