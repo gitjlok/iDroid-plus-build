@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// AppleKeyStore reference-key (selector 43 / 0x2b) stand-in for a device with no passcode
-// set. Handles DER-encoded ref-key operations (create, encrypt, decrypt, wrap, unwrap,
-// create-and-encrypt, create-and-wrap, delete) while refusing passcode/biometry/user-presence
-// ACL constraints and passcode-only protection classes.
+// AppleKeyStore reference-key (selector 43 / 0x2b) stand-in backed by the software SEP
+// device root: ciphertexts are authenticated envelopes bound to the protection class and the
+// ref-key's key id (legacy plaintext-tagged envelopes remain readable). Handles DER-encoded
+// ref-key operations (create, encrypt, decrypt, wrap, unwrap, create-and-encrypt,
+// create-and-wrap, delete) while refusing passcode/biometry/user-presence ACL constraints and
+// passcode-only protection classes when no passcode is set.
 //
 // Interface provenance: selector 43 ("o"/"bc"/"kt"/"kv"/"id"/"rk"/"ed"/"d" DER layout and
 // 32 KiB OOL replies) follows observed iOS 27.2.1 (24B156) libaks / securityd IOKit calls;
@@ -22,6 +24,8 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+
+#include "sep.h"
 
 namespace idroid::aks {
 
@@ -80,12 +84,14 @@ constexpr uint32_t kKeyClassAkpu = 12;
 // require SEP hardware and public-key generation, so they return kReturnUnsupported.
 constexpr int64_t kKeyTypeSym = 0;
 
-// Internal envelope markers for software ref-keys and their ciphertexts (there is no SEP).
+// Internal envelope markers for software ref-keys; ciphertexts use the SEP authenticated
+// envelope (sep::seal, bound to the ref-key's key id) while the legacy plaintext-tagged
+// format below is still accepted on decrypt for data written before the upgrade.
 constexpr uint32_t kRefKeyMagic = 0x4b524449u;     // 'IDRK'
-constexpr uint32_t kRefCipherMagic = 0x43524449u;  // 'IDRC'
+constexpr uint32_t kLegacyCipherMagic = 0x43524449u;  // 'IDRC'：旧纯标记密文（只读兼容）
 constexpr size_t kRefKeyIdSize = 16;
 constexpr size_t kRefKeyIdFieldSize = 4 + kRefKeyIdSize;
-constexpr size_t kCipherHeaderSize = 4 + 4 + kRefKeyIdSize;
+constexpr size_t kLegacyCipherHeaderSize = 4 + 4 + kRefKeyIdSize;
 
 // ---- minimal canonical ASN.1 DER reader & writer -------------------------------------------
 
@@ -442,43 +448,61 @@ inline int32_t build_ref_key_blob(int64_t key_class, int64_t key_type, DerView e
   return kReturnSuccess;
 }
 
-// Like selector 10 (aks_wrap_key) in kernel/iokit.cpp, there is no SEP here and nothing
-// that keeps secrets from whoever holds the files: this software envelope stores plaintext
-// tagged with magic, class, and key id (no cryptographic confidentiality or integrity), and
-// only unseals with the matching ref-key and protection class.
-inline void seal_payload(int64_t key_class, const uint8_t key_id[kRefKeyIdSize], DerView plain,
+// Encrypts `plain` into the SEP authenticated envelope (same primitive as AppleKeyStore
+// selector 10/11 wrap/unwrap) with the ref-key's 16-byte key id bound into the sealed
+// plaintext: the ciphertext only opens with the same device root, the same protection class,
+// and the same ref-key instance. A legacy 'IDRC' plaintext envelope is still readable on
+// decrypt, but every new ciphertext is produced in the SEAL format.
+inline void seal_payload(const sep::RootKeys& root, int64_t key_class,
+                         const uint8_t key_id[kRefKeyIdSize], DerView plain,
                          std::vector<uint8_t>& cipher_der) {
-  std::vector<uint8_t> env(kCipherHeaderSize + plain.len);
-  const uint32_t cls32 = static_cast<uint32_t>(key_class);
-  memcpy(env.data(), &kRefCipherMagic, 4);
-  memcpy(env.data() + 4, &cls32, 4);
-  memcpy(env.data() + 8, key_id, kRefKeyIdSize);
-  if (plain.len) memcpy(env.data() + kCipherHeaderSize, plain.data, plain.len);
+  std::vector<uint8_t> bound(kRefKeyIdSize + plain.len);
+  memcpy(bound.data(), key_id, kRefKeyIdSize);
+  if (plain.len) memcpy(bound.data() + kRefKeyIdSize, plain.data, plain.len);
+  sep::Drbg unused;
+  std::vector<uint8_t> sealed;
+  sep::seal(root, static_cast<uint32_t>(key_class), bound.data(), bound.size(), unused, sealed);
   cipher_der.clear();
-  write_octet(cipher_der, env.data(), env.size());
+  write_octet(cipher_der, sealed.data(), sealed.size());
 }
 
-inline int32_t unseal_payload(const ParsedRefKey& rk, DerView cipher_der,
-                              std::vector<uint8_t>& plain_der) {
+inline int32_t unseal_payload(const sep::RootKeys& root, const ParsedRefKey& rk,
+                              DerView cipher_der, std::vector<uint8_t>& plain_der) {
   DerView env;
-  if (!read_exact_tlv(cipher_der, kTagOctet, env) || env.len < kCipherHeaderSize)
+  if (!read_exact_tlv(cipher_der, kTagOctet, env) || env.len < 4)
     return kReturnDecodeError;
 
-  uint32_t magic = 0, cls32 = 0;
+  uint32_t magic = 0;
   memcpy(&magic, env.data, 4);
+  if (magic == sep::kSealedMagic) {
+    std::vector<uint8_t> bound;
+    const int32_t r = sep::unseal(root, static_cast<uint32_t>(rk.key_class), env.data, env.len,
+                                  bound);
+    if (r != sep::kOk || bound.size() < kRefKeyIdSize ||
+        memcmp(bound.data(), rk.key_id, kRefKeyIdSize) != 0)
+      return kReturnDecodeError;
+    plain_der.clear();
+    write_octet(plain_der, bound.data() + kRefKeyIdSize, bound.size() - kRefKeyIdSize);
+    return kReturnSuccess;
+  }
+
+  // 旧 IDRC 纯标记密文（兼容读取）：magic, class, key id, plaintext。
+  if (magic != kLegacyCipherMagic || env.len < kLegacyCipherHeaderSize) return kReturnDecodeError;
+  uint32_t cls32 = 0;
   memcpy(&cls32, env.data + 4, 4);
-  if (magic != kRefCipherMagic || cls32 != static_cast<uint32_t>(rk.key_class) ||
+  if (cls32 != static_cast<uint32_t>(rk.key_class) ||
       memcmp(env.data + 8, rk.key_id, kRefKeyIdSize) != 0)
     return kReturnDecodeError;
-
   plain_der.clear();
-  write_octet(plain_der, env.data + kCipherHeaderSize, env.len - kCipherHeaderSize);
+  write_octet(plain_der, env.data + kLegacyCipherHeaderSize, env.len - kLegacyCipherHeaderSize);
   return kReturnSuccess;
 }
 
 // Handles AppleKeyStore selector 43 (0x2b): input is a DER dictionary carrying operation "o"
-// and operation parameters; output is written to `out`.
-inline int32_t ref_key_method(int32_t /*keybag_handle*/, const uint8_t* req_in, size_t in_len,
+// and operation parameters; output is written to `out`. `root` is the SEP device root that
+// authenticates ref-key ciphertexts.
+inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle*/,
+                              const uint8_t* req_in, size_t in_len,
                               std::vector<uint8_t>& out, RandomFn rng = default_random,
                               bool passcode_set = false) {
   out.clear();
@@ -509,7 +533,7 @@ inline int32_t ref_key_method(int32_t /*keybag_handle*/, const uint8_t* req_in, 
     ParsedRefKey rk;
     if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set)) return r;
     if (int32_t r = check_acl(rk.ed, "oe")) return r;
-    seal_payload(rk.key_class, rk.key_id, plain, out);
+    seal_payload(root, rk.key_class, rk.key_id, plain, out);
     return kReturnSuccess;
   }
 
@@ -519,7 +543,7 @@ inline int32_t ref_key_method(int32_t /*keybag_handle*/, const uint8_t* req_in, 
     ParsedRefKey rk;
     if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set)) return r;
     if (int32_t r = check_acl(rk.ed, "od")) return r;
-    return unseal_payload(rk, data_der, out);
+    return unseal_payload(root, rk, data_der, out);
   }
 
   if (str_eq(op_str, "ocwe") || str_eq(op_str, "ocww")) {
@@ -537,7 +561,7 @@ inline int32_t ref_key_method(int32_t /*keybag_handle*/, const uint8_t* req_in, 
     uint8_t key_id[kRefKeyIdSize];
     std::vector<uint8_t> blob_der, cipher_der;
     if (int32_t r = build_ref_key_blob(key_class, key_type, ed_der, key_id, blob_der, rng, passcode_set)) return r;
-    seal_payload(key_class, key_id, plain, cipher_der);
+    seal_payload(root, key_class, key_id, plain, cipher_der);
 
     // aks_ref_key_create_and_{encrypt,wrap} expects a SEQUENCE of two OCTET STRINGs:
     // [0] ciphertext DER, [1] ref-key blob DER.

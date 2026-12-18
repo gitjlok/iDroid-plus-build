@@ -599,6 +599,10 @@ static void sep_random(uint8_t* dst, size_t len) {
   shm::Hold hold(g_sep->lock);
   sep_enclave().rng().generate(dst, len);
 }
+static bool sep_random_bridge(uint8_t* dst, size_t len) {
+  sep_random(dst, len);
+  return true;
+}
 static uint64_t sep_now_seconds() {
   struct timespec ts {};
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -4603,9 +4607,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           shm::Hold hold(g_sep->keybag_lock);
           passcode_set = sep_keybag().passcode_set();
         }
-        int32_t r = aks::ref_key_method(static_cast<int32_t>(scalars[0]),
+        int32_t r = aks::ref_key_method(sep_device_root(), static_cast<int32_t>(scalars[0]),
                                         reinterpret_cast<const uint8_t*>(inband.data()), inband.size(),
-                                        resp, aks::default_random, passcode_set);
+                                        resp, sep_random_bridge, passcode_set);
         if (r) {
           ILOG(kMissing, "AppleKeyStore ref_key -> %#x (in %zu)", r, inband.size());
           out.ret = r;
