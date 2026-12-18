@@ -4495,7 +4495,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = kIOReturnBadArgument;
           return true;
         }
-        if (sep::is_per_user_bag(scalars[0])) { out.ret = kIOReturnNotFound; return true; }
+        // 单用户设备上 per-user 句柄与设备键袋是同一份，因此不拒绝这类句柄。
         const uint64_t options = scalars.size() >= 12 ? scalars[11] : 0;
         auto read_secret = [&](uint64_t ptr, uint64_t len, std::vector<uint8_t>& secret) -> int32_t {
           secret.clear();

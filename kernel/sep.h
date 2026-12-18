@@ -135,9 +135,10 @@ inline bool ct_equal(const uint8_t* a, const uint8_t* b, size_t n) {
 }
 
 // ---- 密码校验器：由设备根 + 盐 + 密码派生的软件 verifier --------------------------------------
-// 真实 SEP 用 PBKDF2 与硬件密钥保护密码校验；这里只做迭代 HMAC-SHA256，作为语义层的
-// 「不保存明文、改密码后旧校验器失效、跨设备不可用」模型，明确不提供硬件级抗暴力能力。
-// rounds 随记录版本保存：旧版记录用 1024 轮，新版用 kPasscodeRounds。
+// 公开的 keybag 格式说明密码校验器基于 PBKDF2；软件模型先用标准 PBKDF2-HMAC-SHA256
+// 从密码与盐派生，再用设备根派生的密钥做一次 HMAC 绑定设备（「与 UID 缠绕」的软件近似），
+// 作为语义层的「不保存明文、改密码后旧校验器失效、跨设备不可用」模型，明确不提供硬件级
+// 抗暴力能力。旧记录仍用迭代 HMAC-SHA256 校验器（passcode_derive），由记录里的 KDF 字段区分。
 inline void passcode_derive(const RootKeys& root, const uint8_t salt[kPasscodeSaltSize],
                             const uint8_t* pwd, size_t len, uint8_t out[kKeySize],
                             uint32_t rounds = kPasscodeRounds) {
@@ -158,6 +159,42 @@ inline void passcode_derive(const RootKeys& root, const uint8_t salt[kPasscodeSa
     memcpy(h, next, kKeySize);
   }
   memcpy(out, h, kKeySize);
+}
+
+// 标准 PBKDF2-HMAC-SHA256（RFC 8018 第 5.2 节），输出一个 32 字节块（dkLen = 32）。
+// 参数为密码、盐、迭代轮数；用于软件密码校验器，可与公开测试向量对照。
+inline void pbkdf2_hmac_sha256(const uint8_t* pwd, size_t plen, const uint8_t* salt,
+                               size_t slen, uint32_t rounds, uint8_t out[kKeySize]) {
+  if (rounds == 0) rounds = 1;
+  std::vector<uint8_t> msg(slen + 4);
+  if (slen) memcpy(msg.data(), salt, slen);
+  msg[slen] = 0;
+  msg[slen + 1] = 0;
+  msg[slen + 2] = 0;
+  msg[slen + 3] = 1;  // INT(1) big-endian
+  uint8_t u[kKeySize], t[kKeySize];
+  hmac_sha256(pwd ? pwd : reinterpret_cast<const uint8_t*>(""), plen, msg.data(), msg.size(), u);
+  memcpy(t, u, kKeySize);
+  for (uint32_t i = 1; i < rounds; ++i) {
+    uint8_t next[kKeySize];
+    hmac_sha256(pwd ? pwd : reinterpret_cast<const uint8_t*>(""), plen, u, kKeySize, next);
+    memcpy(u, next, kKeySize);
+    for (size_t j = 0; j < kKeySize; ++j) t[j] = static_cast<uint8_t>(t[j] ^ u[j]);
+  }
+  memcpy(out, t, kKeySize);
+}
+
+inline void passcode_derive_v2(const RootKeys& root, const uint8_t salt[kPasscodeSaltSize],
+                               const uint8_t* pwd, size_t len, uint8_t out[kKeySize],
+                               uint32_t rounds = kPasscodeRounds) {
+  if (len > kMaxPasscode) len = kMaxPasscode;
+  uint8_t derived[kKeySize];
+  pbkdf2_hmac_sha256(pwd, len, salt, kPasscodeSaltSize, rounds, derived);
+  static constexpr char kKeyLabel[] = "idroid-sep-passcode-key-v2";
+  uint8_t key[kKeySize];
+  hmac_sha256(root.uid.data(), kKeySize, reinterpret_cast<const uint8_t*>(kKeyLabel),
+              sizeof kKeyLabel - 1, key);
+  hmac_sha256(key, kKeySize, derived, kKeySize, out);
 }
 
 // ---- CTR-DRBG：SEP 真随机源的软件模型（HMAC 构造，确定性可注入种子便于单测）----------------
@@ -1447,7 +1484,9 @@ class Enclave {
 //   selector 7 返回锁定状态位（bit2=unlocked since boot，bit1=no passcode）；
 //   selector 17/35 返回 DER SET{ SEQ{ UTF8 key, INTEGER value }... }，ss=4、sls=3(no passcode)；
 //   selector 8/32 lock、9 unlock：无密码设备不设真实口令，锁屏 latch 只做参数校验并成功返回。
-// 句柄语义：0..-3 设备键袋；< -3 为 per-user 会话键袋（本环境无此键袋，返回 NotFound）。
+// 句柄语义：0..-3 设备键袋；< -3 为 per-user 用户键袋。公开的 Apple 平台安全指南说明：
+// 单用户配置（iPhone / iPad 默认）下设备键袋与用户键袋是同一份，均受用户密码保护。
+// 因此这里的 per-user 句柄别名同一份 Keybag 状态，而不是另建独立副本或返回 NotFound。
 
 constexpr int32_t kAksNotPermitted = static_cast<int32_t>(0xe00002e2);
 constexpr int32_t kAksNotFound = static_cast<int32_t>(0xe00002f0);
@@ -1593,6 +1632,7 @@ class Keybag {
       memset(salt_, 0, sizeof salt_);
       memset(verifier_, 0, sizeof verifier_);
       rounds_ = kPasscodeRounds;
+      kdf_ = kKdfPbkdf2;
       failed_attempts_ = 0;
       lockout_until_ = 0;
       return kOk;
@@ -1604,11 +1644,12 @@ class Keybag {
       return kNoResources;
     }
     uint8_t verifier[kKeySize];
-    passcode_derive(root, salt, new_pwd, new_len, verifier, kPasscodeRounds);
+    passcode_derive_v2(root, salt, new_pwd, new_len, verifier, kPasscodeRounds);
     const bool was_set = passcode_set_;
     memcpy(salt_, salt, sizeof salt_);
     memcpy(verifier_, verifier, sizeof verifier_);
     rounds_ = kPasscodeRounds;
+    kdf_ = kKdfPbkdf2;
     passcode_set_ = true;
     if (!was_set) {
       // 从无密码设备首次设置：设备仍处于使用中，保持解锁并记为本次启动已解锁。
@@ -1631,15 +1672,16 @@ class Keybag {
   }
 
   // selector 8/32：无密码设备只记录 latch；有密码设备进入已锁定状态。
-  int32_t lock(uint64_t handle) {
-    if (is_per_user_bag(handle)) return kAksNotFound;
+  // 单用户设备上 per-user 句柄与设备键袋是同一份，因此不按句柄拒绝。
+  int32_t lock(uint64_t /*handle*/) {
     locked_ = true;
     return kOk;
   }
 
   // ---- 持久化（写入 guest 数据卷，重启后密码与退避仍然生效） --------------------------------
-  // 104 字节记录（IDKBAG02）：magic(8) + failed_attempts(4) + flags(1) + reserved(3)
-  // + salt(16) + verifier(32) + lockout_remaining(4) + rounds(4) + tag(32)。
+  // 104 字节记录（IDKBAG02）：magic(8) + failed_attempts(4) + flags(1) + reserved(1)
+  // + kdf(1) + reserved(1) + salt(16) + verifier(32) + lockout_remaining(4) + rounds(4)
+  // + tag(32)。kdf=0 为旧迭代 HMAC-SHA256 校验器，kdf=1 为标准 PBKDF2-HMAC-SHA256。
   // 只用设备根派生的 HMAC 密钥认证，不保存明文密码；换设备/改身份后 tag 校验失败，
   // 记录被拒（与真机换机后密码不可复用的语义一致）。为兼容已有设备上的旧数据卷，
   // restore 仍接受 96 字节旧记录（IDKBAG01，1024 轮、无退避字段）。
@@ -1653,6 +1695,7 @@ class Keybag {
     for (int i = 0; i < 4; ++i)
       out[8 + i] = static_cast<uint8_t>((failed_attempts_ >> (8 * i)) & 0xff);
     out[12] = passcode_set_ ? 1 : 0;
+    out[13] = passcode_set_ ? static_cast<uint8_t>(kdf_) : 0;
     if (passcode_set_) {
       memcpy(out + 16, salt_, kPasscodeSaltSize);
       memcpy(out + 32, verifier_, kKeySize);
@@ -1694,7 +1737,8 @@ class Keybag {
     hmac_sha256(key, kKeySize, in, tag_off, tag);
     if (!ct_equal(tag, in + tag_off, kKeySize)) return false;
     if (in[12] & ~static_cast<uint8_t>(1)) return false;
-    if (in[13] || in[14] || in[15]) return false;
+    if (in[14] || in[15]) return false;
+    if (v2 ? in[13] > kKdfPbkdf2 : in[13] != 0) return false;  // v1 记录没有 KDF 字段
     uint32_t failed = 0, remaining = 0, rounds = 0;
     for (int i = 0; i < 4; ++i) {
       failed |= static_cast<uint32_t>(in[8 + i]) << (8 * i);
@@ -1712,6 +1756,7 @@ class Keybag {
     }
     const bool has = (in[12] & 1) != 0;
     passcode_set_ = has;
+    kdf_ = has ? (v2 ? in[13] : 0) : 0;
     // 重启后的语义：有密码设备处于锁定、本次启动尚未解锁；无密码设备始终开放。
     locked_ = has;
     unlocked_since_boot_ = !has;
@@ -1744,7 +1789,10 @@ class Keybag {
       lockout_until_ = 0;
     }
     uint8_t candidate[kKeySize];
-    passcode_derive(root, salt_, pwd, len, candidate, rounds_);
+    if (kdf_ == kKdfPbkdf2)
+      passcode_derive_v2(root, salt_, pwd, len, candidate, rounds_);
+    else
+      passcode_derive(root, salt_, pwd, len, candidate, rounds_);
     if (!ct_equal(candidate, verifier_, kKeySize)) {
       record_failure(now);
       return kAuthFailed;
@@ -1765,9 +1813,13 @@ class Keybag {
     if (backoff) lockout_until_ = now + backoff;
   }
 
+  static constexpr uint8_t kKdfLegacyHmac = 0;
+  static constexpr uint8_t kKdfPbkdf2 = 1;
+
   bool passcode_set_ = false;
   bool locked_ = false;
   bool unlocked_since_boot_ = false;
+  uint8_t kdf_ = kKdfPbkdf2;
   uint8_t salt_[kPasscodeSaltSize] = {};
   uint8_t verifier_[kKeySize] = {};
   uint32_t rounds_ = kPasscodeRounds;

@@ -361,7 +361,26 @@ int main() {
     check(kb.unlock(root, reinterpret_cast<const uint8_t*>("1234"), 4, 100) == kOk &&
               !kb.locked(),
           "无密码设备任意输入仍解锁（保持兼容语义）");
-    check(kb.lock(0xfffffffcULL) == kAksNotFound, "per-user 句柄锁屏返回 NotFound");
+    check(kb.lock(0xfffffffcULL) == kOk && kb.locked(),
+          "per-user 句柄别名同一份单用户 keybag，锁屏成功");
+    // PBKDF2-HMAC-SHA256 标准测试向量：确保软件校验器与公开实现一致。
+    {
+      uint8_t dk[kKeySize];
+      pbkdf2_hmac_sha256(reinterpret_cast<const uint8_t*>("password"), 8,
+                         reinterpret_cast<const uint8_t*>("salt"), 4, 1, dk);
+      static const uint8_t expect1[kKeySize] = {
+          0x12, 0x0f, 0xb6, 0xcf, 0xfc, 0xf8, 0xb3, 0x2c, 0x43, 0xe7, 0x22, 0x52, 0x56, 0xc4, 0xf8,
+          0x37, 0xa8, 0x65, 0x48, 0xc9, 0x2c, 0xcc, 0x35, 0x48, 0x08, 0x05, 0x98, 0x7c, 0xb7, 0x0b,
+          0xe1, 0x7b};
+      check(memcmp(dk, expect1, kKeySize) == 0, "PBKDF2-HMAC-SHA256 1 轮向量一致");
+      pbkdf2_hmac_sha256(reinterpret_cast<const uint8_t*>("password"), 8,
+                         reinterpret_cast<const uint8_t*>("salt"), 4, 2, dk);
+      static const uint8_t expect2[kKeySize] = {
+          0xae, 0x4d, 0x0c, 0x95, 0xaf, 0x6b, 0x46, 0xd3, 0x2d, 0x0a, 0xdf, 0xf9, 0x28, 0xf0, 0x6d,
+          0xd0, 0x2a, 0x30, 0x3f, 0x8e, 0xf3, 0xc2, 0x51, 0xdf, 0xd6, 0xe2, 0xd8, 0x5a, 0x95, 0x47,
+          0x4c, 0x43};
+      check(memcmp(dk, expect2, kKeySize) == 0, "PBKDF2-HMAC-SHA256 2 轮向量一致");
+    }
 
     // 有密码设备：首次设置（固定盐便于复现）。
     const uint8_t salt[kPasscodeSaltSize] = {1, 2, 3, 4, 5, 6, 7, 8,
@@ -617,6 +636,49 @@ int main() {
       Keybag bad_legacy;
       check(!bad_legacy.restore(root, v1, sizeof v1, 52) && !bad_legacy.passcode_set(),
             "篡改的旧版记录被拒绝");
+    }
+
+    // 新版记录使用 PBKDF2 校验器（kdf=1），旧版 IDKBAG02（kdf=0，迭代 HMAC）仍可验证。
+    {
+      Keybag fresh;
+      uint8_t frec[Keybag::kPersistSize];
+      check(fresh.set_passcode(root, nullptr, 0, pwd, sizeof pwd, 70, salt) == kOk,
+            "PBKDF2 记录：设置密码");
+      fresh.persist(root, 70, frec);
+      check(frec[13] == 1, "PBKDF2 记录带 kdf=1 标记");
+      Keybag frestored;
+      check(frestored.restore(root, frec, sizeof frec, 71) &&
+                frestored.unlock(root, pwd, sizeof pwd, 72) == kOk,
+            "PBKDF2 记录可恢复并解锁");
+      // 旧 IDKBAG02 记录（kdf=0）用迭代 HMAC 校验器，升级后仍可恢复与验证。
+      uint8_t oldrec[Keybag::kPersistSize] = {};
+      memcpy(oldrec, "IDKBAG02", 8);
+      oldrec[12] = 1;
+      memcpy(oldrec + 16, salt, kPasscodeSaltSize);
+      uint8_t oldver[kKeySize];
+      passcode_derive(root, salt, pwd, sizeof pwd, oldver, kPasscodeRounds);
+      memcpy(oldrec + 32, oldver, kKeySize);
+      const uint32_t rounds = kPasscodeRounds;
+      memcpy(oldrec + 68, &rounds, 4);
+      uint8_t key[kKeySize], tag[kKeySize];
+      static constexpr char kLabel[] = "idroid-sep-keybag-store-v1";
+      hmac_sha256(root.uid.data(), kKeySize, reinterpret_cast<const uint8_t*>(kLabel),
+                  sizeof kLabel - 1, key);
+      hmac_sha256(key, kKeySize, oldrec, 72, tag);
+      memcpy(oldrec + 72, tag, kKeySize);
+      Keybag oldk;
+      check(oldk.restore(root, oldrec, sizeof oldrec, 80),
+            "旧 kdf=0 的 IDKBAG02 记录可恢复");
+      check(oldk.verify(root, pwd, sizeof pwd, 81) == kOk,
+            "旧 kdf=0 记录密码仍可验证");
+      // 非法 KDF 值（重新计算合法 MAC 后）必须被拒绝。
+      uint8_t badk[Keybag::kPersistSize];
+      memcpy(badk, frec, sizeof badk);
+      badk[13] = 2;
+      hmac_sha256(key, kKeySize, badk, 72, badk + 72);
+      Keybag reject;
+      check(!reject.restore(root, badk, sizeof badk) && !reject.passcode_set(),
+            "非法 KDF 字段被拒绝");
     }
 
     // 删除密码后落盘 → 恢复为无密码设备。

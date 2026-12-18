@@ -1284,15 +1284,17 @@ static void test_keystore() {
     expect("AppleKeyStore selector 23 uuid stable", inbandFrom(p) == inbandFrom(p2), 1);
     expect("AppleKeyStore selector 23 short buffer", call(23, 4, &p) != 0, 1);
   }
-  // selector 8/32 lock 与 9 unlock：无密码设备成功，per-user 句柄 NotFound。
+  // selector 8/32 lock 与 9 unlock：无密码设备成功；单用户设备上 per-user 句柄与设备
+  // keybag 是同一份，因此用 0xfffffffc（-4）锁屏同样成功并可由 selector 9 解锁。
   {
     std::string p;
     expect("AppleKeyStore selector 8 lock", call(8, 0, &p), 0);
     expect("AppleKeyStore selector 32 lock now", call(32, 0, &p), 0);
     expect("AppleKeyStore selector 9 unlock empty passcode", call(9, 0, &p), 0);
-    // per-user 句柄（0xfffffffc = -4）锁屏应返回 kIOReturnNotFound。
     const int32_t r = call_method(conn, 8, {0xfffffffcULL}, nullptr, 0, 0).ret;
-    expect("AppleKeyStore selector 8 per-user handle not found", r, static_cast<int32_t>(0xe00002f0));
+    expect("AppleKeyStore selector 8 per-user handle aliases same keybag", r, 0);
+    expect("AppleKeyStore selector 9 unlock after per-user lock",
+           call(9, 0, &p), 0);
   }
   // selector 7 lock state (no passcode: 2|4) and selector 42 verify on a passcode-less device.
   {
