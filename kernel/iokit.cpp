@@ -610,6 +610,12 @@ static sep::Keybag& sep_keybag() {
   sep_ensure_init();
   return *reinterpret_cast<sep::Keybag*>(g_sep->keybag);
 }
+// 读取当前 keybag 的密码保护状态：是否已设密码、是否处于解锁态（供保护类可用性判定）。
+static void sep_keybag_access(bool& passcode_set, bool& unlocked) {
+  shm::Hold hold(g_sep->keybag_lock);
+  passcode_set = sep_keybag().passcode_set();
+  unlocked = !sep_keybag().locked();
+}
 static void sep_random(uint8_t* dst, size_t len) {
   shm::Hold hold(g_sep->lock);
   sep_enclave().rng().generate(dst, len);
@@ -4551,6 +4557,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // sks 端点用设备根封装 key（保护类、密钥标识与 MAC 一起封入），只有同一设备、
         // 同一保护类且封包未被篡改时才能解封（selector 11）。旧 'IDKW' 格式仍可读。
         const uint32_t key_class = scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0;
+        bool passcode_set = false, unlocked = true;
+        sep_keybag_access(passcode_set, unlocked);
+        if (const int32_t cr = aks::check_key_class(key_class, kIOReturnBadArgument, passcode_set,
+                                                    unlocked)) {
+          out.ret = cr;  // akpu 类：无密码 NotFound、锁定态 PolicyError
+          return true;
+        }
         std::vector<uint8_t> req(4 + inband.size());
         memcpy(req.data(), &key_class, 4);
         memcpy(req.data() + 4, inband.data(), inband.size());
@@ -4575,6 +4588,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       } else if (cls == "AppleKeyStore" && selector == 11) {
         // aks_unwrap_key(wrapped, class, handle) -> key
         uint32_t cls_wanted = scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0;
+        bool passcode_set = false, unlocked = true;
+        sep_keybag_access(passcode_set, unlocked);
+        if (const int32_t cr = aks::check_key_class(cls_wanted, kIOReturnBadArgument, passcode_set,
+                                                    unlocked)) {
+          out.ret = cr;  // 与 selector 10 一致的保护类可用性判定
+          return true;
+        }
         uint32_t magic = 0;
         if (inband.size() >= 4) memcpy(&magic, inband.data(), 4);
         if (magic == sep::kSealedMagic) {
@@ -4649,14 +4669,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
         std::vector<uint8_t> resp;
-        bool passcode_set = false;
-        {
-          shm::Hold hold(g_sep->keybag_lock);
-          passcode_set = sep_keybag().passcode_set();
-        }
+        bool passcode_set = false, passcode_unlocked = true;
+        sep_keybag_access(passcode_set, passcode_unlocked);
         int32_t r = aks::ref_key_method(sep_device_root(), static_cast<int32_t>(scalars[0]),
                                         reinterpret_cast<const uint8_t*>(inband.data()), inband.size(),
-                                        resp, sep_random_bridge, passcode_set);
+                                        resp, sep_random_bridge, passcode_set, passcode_unlocked);
         if (r) {
           ILOG(kMissing, "AppleKeyStore ref_key -> %#x (in %zu)", r, inband.size());
           out.ret = r;

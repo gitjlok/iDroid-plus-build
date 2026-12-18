@@ -708,6 +708,24 @@ int main() {
     check(ref_key_method(test_root(), 0, akpu_dec.data(), akpu_dec.size(), akpu_plain, fixed_rng, false) ==
               kReturnNotFound,
           "akpu ref-key unavailable again once passcode is removed");
+
+    // 密码已设但 keybag 锁定（重启后首次解锁前 / 锁屏后）：class 12 按策略拒绝。
+    check(ref_key_method(test_root(), 0, akpu_create.data(), akpu_create.size(), out, fixed_rng, true,
+                         false) == kReturnPolicyError,
+          "akpu ref-key refused while passcode set but keybag locked");
+    check(ref_key_method(test_root(), 0, akpu_enc.data(), akpu_enc.size(), akpu_cipher, fixed_rng, true,
+                         false) == kReturnPolicyError,
+          "akpu encrypt refused while keybag locked");
+    check(ref_key_method(test_root(), 0, akpu_dec.data(), akpu_dec.size(), akpu_plain, fixed_rng, true,
+                         false) == kReturnPolicyError,
+          "akpu decrypt refused while keybag locked");
+    // 解锁后恢复可用：同一 blob 仍能解出原明文。
+    check(ref_key_method(test_root(), 0, akpu_dec.data(), akpu_dec.size(), akpu_plain, fixed_rng, true,
+                         true) == kReturnSuccess &&
+              read_exact_tlv({akpu_plain.data(), akpu_plain.size()}, kTagOctet, recovered) &&
+              recovered.len == plaintext.size() &&
+              memcmp(recovered.data, plaintext.data(), plaintext.size()) == 0,
+          "akpu decrypt succeeds again once keybag unlocked");
   }
 
   // 9. selector 42 packed verify buffer: [count][slot0Len][slot0 padded 4B][optional handle].

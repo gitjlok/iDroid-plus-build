@@ -1677,6 +1677,135 @@ static void test_acm_vault_across_processes() {
   munmap(mem, 64);
 }
 
+// 保护类 WhenPasscodeSetThisDeviceOnly (class 12) 的可访问性：密码已设但 keybag 锁定
+// （重启后首次解锁前或锁屏后）时，selector 43 的 ref-key 操作与 selector 10/11 的
+// wrap/unwrap 均按策略拒绝；解锁后恢复，删除密码后回到 NotFound。
+static void test_protected_key_lock_gate() {
+  constexpr int32_t kNotFound = static_cast<int32_t>(0xe00002f0);
+  constexpr int32_t kPolicyError = static_cast<int32_t>(0xe007c008);
+
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleKeyStore</string></dict>");
+  put32(type, 0);
+  const uint64_t iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const uint64_t node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  const uint64_t conn = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  expect("key gate: open AppleKeyStore", conn != ~0ull, 1);
+  if (conn == ~0ull) return;
+
+  using namespace aks;
+  auto der_s = [](const char* s) { std::vector<uint8_t> v; write_utf8(v, s); return v; };
+  auto der_i = [](int64_t n) { std::vector<uint8_t> v; write_int(v, n); return v; };
+  auto der_o = [](const uint8_t* p, size_t n) { std::vector<uint8_t> v; write_octet(v, p, n); return v; };
+  auto der_d = [](std::vector<std::pair<const char*, std::vector<uint8_t>>> kvs) {
+    std::vector<std::vector<uint8_t>> es;
+    for (const auto& kv : kvs) es.push_back(make_dict_entry(kv.first, kv.second.data(), kv.second.size()));
+    std::vector<uint8_t> out;
+    write_dict(out, std::move(es));
+    return out;
+  };
+  const auto ed = der_d({{"acl", der_d({{"dacl", {0x01, 0x01, 0xff}}})}});
+  const auto create_in =
+      der_d({{"o", der_s("oc")}, {"bc", der_i(12)}, {"kt", der_i(0)}, {"ed", ed}});
+
+  void* mem = alloc_guest_ool(64);
+  if (!mem) {
+    expect("key gate: guest password buffer", 0, 1);
+    return;
+  }
+  const uint64_t pwd_addr = reinterpret_cast<uint64_t>(mem);
+  memcpy(mem, "123456", 6);
+  auto state_bits = [&]() -> uint64_t {
+    auto st = call_method(conn, 7, {}, nullptr, 0, 0, 1);
+    uint64_t bits = ~0ull;
+    if (st.ret == 0 && st.payload.size() >= 16) memcpy(&bits, st.payload.data() + 8, 8);
+    return bits;
+  };
+  auto change_secret = [&](uint64_t old_addr, uint64_t old_len, uint64_t new_addr,
+                           uint64_t new_len) -> int32_t {
+    return call_method(conn, 15, {1, 0, 0, old_addr, old_len, new_addr, new_len, 0, 0, 0, 0},
+                       nullptr, 0, 0).ret;
+  };
+
+  // 无密码：class 12 不可用。
+  expect("key gate: class 12 refused without passcode",
+         call_method(conn, 43, {0}, create_in.data(), create_in.size(), 1024).ret, kNotFound);
+  expect("key gate: class 12 wrap refused without passcode",
+         call_method(conn, 10, {0, 12, 0}, "0123456789abcdef", 16, 128, 1).ret, kNotFound);
+
+  // 设置密码后设备处于解锁态：class 12 可用，wrap/unwrap 与 ref-key 加解密正常。
+  expect("key gate: set passcode", change_secret(0, 0, pwd_addr, 6), 0);
+  expect("key gate: passcode set unlocked bits", state_bits(), 4u);
+
+  auto c_rep = call_method(conn, 43, {0}, create_in.data(), create_in.size(), 1024);
+  expect("key gate: class 12 ref-key created while unlocked", c_rep.ret, 0);
+  uint32_t blob_len = 0;
+  if (c_rep.payload.size() >= 4) memcpy(&blob_len, c_rep.payload.data(), 4);
+  std::vector<uint8_t> blob;
+  if (c_rep.ret == 0 && 4 + blob_len <= c_rep.payload.size())
+    blob.assign(c_rep.payload.begin() + 4, c_rep.payload.begin() + 4 + blob_len);
+  expect("key gate: class 12 ref-key blob well-formed", blob.empty() ? 0 : 1, 1);
+
+  const uint8_t secret[16] = {'g', 'a', 't', 'e', 'd', '_', 'k', 'e', 'y', '_', '1', '6', 'b', 'y', 't', 'e'};
+  const auto enc_in = der_d({{"o", der_s("oe")}, {"rk", blob}, {"d", der_o(secret, sizeof secret)}});
+  auto e_rep = call_method(conn, 43, {0}, enc_in.data(), enc_in.size(), 1024);
+  expect("key gate: class 12 encrypt while unlocked", e_rep.ret, 0);
+  uint32_t cipher_len = 0;
+  if (e_rep.payload.size() >= 4) memcpy(&cipher_len, e_rep.payload.data(), 4);
+  std::vector<uint8_t> cipher;
+  if (e_rep.ret == 0 && 4 + cipher_len <= e_rep.payload.size())
+    cipher.assign(e_rep.payload.begin() + 4, e_rep.payload.begin() + 4 + cipher_len);
+
+  auto wrap_rep = call_method(conn, 10, {0, 12, 0}, secret, sizeof secret, 128, 1);
+  uint32_t wlen = 0;
+  if (wrap_rep.payload.size() >= 4) memcpy(&wlen, wrap_rep.payload.data(), 4);
+  std::vector<uint8_t> wrapped;
+  if (wrap_rep.ret == 0 && 4 + wlen <= wrap_rep.payload.size())
+    wrapped.assign(wrap_rep.payload.begin() + 4, wrap_rep.payload.begin() + 4 + wlen);
+  expect("key gate: class 12 wrap while unlocked", wrapped.empty() ? 0 : 1, 1);
+  expect("key gate: class 12 unwrap while unlocked",
+         wrapped.empty() ? kPolicyError
+                         : call_method(conn, 11, {0, 12}, wrapped.data(), wrapped.size(), 128, 0).ret,
+         0);
+
+  // 锁屏：已存在的 class 12 ref-key 与 wrap 均被策略拒绝。
+  expect("key gate: lock device", call_method(conn, 8, {0}, nullptr, 0, 0).ret, 0);
+  expect("key gate: keybag locked bits", state_bits(), 5u);
+  expect("key gate: class 12 create refused while locked",
+         call_method(conn, 43, {0}, create_in.data(), create_in.size(), 1024).ret, kPolicyError);
+  expect("key gate: class 12 encrypt refused while locked",
+         call_method(conn, 43, {0}, enc_in.data(), enc_in.size(), 1024).ret, kPolicyError);
+  if (!cipher.empty()) {
+    const auto dec_in = der_d({{"o", der_s("od")}, {"rk", blob}, {"d", der_o(cipher.data(), cipher.size())}});
+    expect("key gate: class 12 decrypt refused while locked",
+           call_method(conn, 43, {0}, dec_in.data(), dec_in.size(), 1024).ret, kPolicyError);
+  }
+  expect("key gate: class 12 wrap refused while locked",
+         call_method(conn, 10, {0, 12, 0}, secret, sizeof secret, 128, 1).ret, kPolicyError);
+  expect("key gate: class 12 unwrap refused while locked",
+         wrapped.empty() ? kPolicyError
+                         : call_method(conn, 11, {0, 12}, wrapped.data(), wrapped.size(), 128, 0).ret,
+         kPolicyError);
+
+  // 解锁：class 12 恢复可用。
+  expect("key gate: unlock with passcode",
+         call_method(conn, 9, {1, pwd_addr, 6}, nullptr, 0, 0).ret, 0);
+  expect("key gate: unlocked bits restored", state_bits(), 4u);
+  auto e2 = call_method(conn, 43, {0}, enc_in.data(), enc_in.size(), 1024);
+  expect("key gate: class 12 encrypt works after unlock", e2.ret, 0);
+  expect("key gate: class 12 unwrap works after unlock",
+         wrapped.empty() ? kPolicyError
+                         : call_method(conn, 11, {0, 12}, wrapped.data(), wrapped.size(), 128, 0).ret,
+         0);
+
+  // 删除密码后回到无密码设备：class 12 再次 NotFound。
+  expect("key gate: delete passcode", change_secret(pwd_addr, 6, 0, 0), 0);
+  expect("key gate: no passcode bits", state_bits(), 6u);
+  expect("key gate: class 12 refused after passcode removed",
+         call_method(conn, 43, {0}, create_in.data(), create_in.size(), 1024).ret, kNotFound);
+  munmap(mem, 64);
+}
+
 static void test_surface_copyout() {
   std::string match;
   putCStr(match, "<dict><key>IOProviderClass</key><string>IOSurfaceRoot</string></dict>");
@@ -1957,6 +2086,7 @@ int main() {
   test_sep_state_file();
   test_sep_mailbox_bridge();
   test_acm_vault_across_processes();
+  test_protected_key_lock_gate();
 
   // Battery interest registration must succeed when the battery link is enabled even
   // before the first reading arrives (late host connection after wait_for_report timeout).

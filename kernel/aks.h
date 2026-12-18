@@ -281,11 +281,17 @@ inline bool is_supported_acl_op(DerView k) {
 
 // Validates a keybag protection class before use. Rejects values outside 32-bit unsigned range.
 // kKeyClassAkpu (WhenPasscodeSetThisDeviceOnly) exists only once a passcode is set; on a
-// passcode-less device it is reported NotFound, as before.
-inline int32_t check_key_class(int64_t key_class, int32_t range_err, bool passcode_set = false) {
+// passcode-less device it is reported NotFound, as before. Per Apple's documented
+// accessibility of this class it is additionally available only while the device is unlocked:
+// with a passcode set but the keybag locked (before the first unlock after boot, or after
+// locking), access is refused with kReturnPolicyError until the keybag is unlocked again.
+inline int32_t check_key_class(int64_t key_class, int32_t range_err, bool passcode_set = false,
+                               bool passcode_unlocked = true) {
   if (key_class < 0 || key_class > 0xffffffffll) return range_err;
-  if ((static_cast<uint32_t>(key_class) & 0x1fu) == kKeyClassAkpu && !passcode_set)
-    return kReturnNotFound;
+  if ((static_cast<uint32_t>(key_class) & 0x1fu) == kKeyClassAkpu) {
+    if (!passcode_set) return kReturnNotFound;
+    if (!passcode_unlocked) return kReturnPolicyError;
+  }
   return kReturnSuccess;
 }
 
@@ -368,7 +374,8 @@ struct ParsedRefKey {
   DerView ed{};
 };
 
-inline int32_t parse_ref_key_blob(DerView blob, ParsedRefKey& parsed, bool passcode_set = false) {
+inline int32_t parse_ref_key_blob(DerView blob, ParsedRefKey& parsed, bool passcode_set = false,
+                                  bool passcode_unlocked = true) {
   if (!dict_validate(blob)) return kReturnDecodeError;
   DerView inner_rk;
   if (!dict_find(blob, "rk", inner_rk) || !dict_validate(inner_rk)) return kReturnDecodeError;
@@ -394,7 +401,7 @@ inline int32_t parse_ref_key_blob(DerView blob, ParsedRefKey& parsed, bool passc
   if (!find_external_data(blob, ed)) return kReturnDecodeError;
   parsed.ed = ed;
   if (parsed.key_type != kKeyTypeSym) return kReturnUnsupported;
-  return check_key_class(parsed.key_class, kReturnDecodeError, passcode_set);
+  return check_key_class(parsed.key_class, kReturnDecodeError, passcode_set, passcode_unlocked);
 }
 
 using RandomFn = bool (*)(uint8_t* dst, size_t len);
@@ -415,9 +422,11 @@ inline bool default_random(uint8_t* dst, size_t len) {
 
 inline int32_t build_ref_key_blob(int64_t key_class, int64_t key_type, DerView ed,
                                   uint8_t key_id_out[kRefKeyIdSize], std::vector<uint8_t>& blob_out,
-                                  RandomFn rng, bool passcode_set = false) {
+                                  RandomFn rng, bool passcode_set = false,
+                                  bool passcode_unlocked = true) {
   if (key_type != kKeyTypeSym) return kReturnUnsupported;
-  if (int32_t r = check_key_class(key_class, kReturnBadArgument, passcode_set)) return r;
+  if (int32_t r = check_key_class(key_class, kReturnBadArgument, passcode_set, passcode_unlocked))
+    return r;
   if (int32_t r = check_acl(ed, nullptr)) return r;
   if (!rng(key_id_out, kRefKeyIdSize)) return kReturnError;
 
@@ -504,7 +513,7 @@ inline int32_t unseal_payload(const sep::RootKeys& root, const ParsedRefKey& rk,
 inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle*/,
                               const uint8_t* req_in, size_t in_len,
                               std::vector<uint8_t>& out, RandomFn rng = default_random,
-                              bool passcode_set = false) {
+                              bool passcode_set = false, bool passcode_unlocked = true) {
   out.clear();
   const DerView req{req_in, in_len};
   if (!dict_validate(req)) return kReturnBadArgument;
@@ -520,7 +529,8 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
     if (!dict_find(req, "kt", kt_der) || !read_int(kt_der, key_type)) return kReturnBadArgument;
     if (!find_external_data(req, ed_der)) return kReturnBadArgument;
     uint8_t key_id[kRefKeyIdSize];
-    return build_ref_key_blob(key_class, key_type, ed_der, key_id, out, rng, passcode_set);
+    return build_ref_key_blob(key_class, key_type, ed_der, key_id, out, rng, passcode_set,
+                              passcode_unlocked);
   }
 
   // SecAccessControl names encrypt/wrap with kAKSKeyOpEncrypt ("oe") and decrypt/unwrap with
@@ -531,7 +541,7 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
         !read_exact_tlv(data_der, kTagOctet, plain))
       return kReturnBadArgument;
     ParsedRefKey rk;
-    if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set)) return r;
+    if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set, passcode_unlocked)) return r;
     if (int32_t r = check_acl(rk.ed, "oe")) return r;
     seal_payload(root, rk.key_class, rk.key_id, plain, out);
     return kReturnSuccess;
@@ -541,7 +551,7 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
     DerView rk_der, data_der;
     if (!dict_find(req, "rk", rk_der) || !dict_find(req, "d", data_der)) return kReturnBadArgument;
     ParsedRefKey rk;
-    if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set)) return r;
+    if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set, passcode_unlocked)) return r;
     if (int32_t r = check_acl(rk.ed, "od")) return r;
     return unseal_payload(root, rk, data_der, out);
   }
@@ -560,7 +570,9 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
 
     uint8_t key_id[kRefKeyIdSize];
     std::vector<uint8_t> blob_der, cipher_der;
-    if (int32_t r = build_ref_key_blob(key_class, key_type, ed_der, key_id, blob_der, rng, passcode_set)) return r;
+    if (int32_t r = build_ref_key_blob(key_class, key_type, ed_der, key_id, blob_der, rng,
+                                       passcode_set, passcode_unlocked))
+      return r;
     seal_payload(root, key_class, key_id, plain, cipher_der);
 
     // aks_ref_key_create_and_{encrypt,wrap} expects a SEQUENCE of two OCTET STRINGs:
@@ -578,7 +590,7 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
     DerView rk_der;
     if (!dict_find(req, "rk", rk_der)) return kReturnBadArgument;
     ParsedRefKey rk;
-    if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set)) return r;
+    if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set, passcode_unlocked)) return r;
     if (int32_t r = check_acl(rk.ed, "odel")) return r;
     return kReturnSuccess;
   }
