@@ -4438,8 +4438,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
         if (!out.ret) {
           // 锁屏后先前由 SEP 验证过的 ACM 密码上下文不再复用，调用方须重新校验。
-          shm::Hold hold(g_sep->lock);
-          sep_enclave().vault().clear_verified();
+          std::vector<uint8_t> scrd_out;
+          sep_transact(sep::kEndpointScrd, sep::kScrdClearVerified, nullptr, 0, scrd_out);
         }
         if (out.ret) return true;
       } else if (cls == "AppleKeyStore" && selector == 9) {
@@ -4509,8 +4509,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (!out.ret) sep_keybag_save_locked();
         }
         if (out.ret == sep::kOk) {
-          shm::Hold hold(g_sep->lock);
-          sep_enclave().vault().clear_verified();  // 密码变化后旧验证上下文失效
+          std::vector<uint8_t> scrd_out;
+          sep_transact(sep::kEndpointScrd, sep::kScrdClearVerified, nullptr, 0, scrd_out);
         }
         inband_out = 0;
         if (out.ret) return true;
@@ -4538,9 +4538,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           sep_keybag_save_locked();  // 失败计数与退避随状态落盘
         }
         if (out.ret == sep::kOk && vr.has_acm_handle) {
-          shm::Hold hold(g_sep->lock);
-          sep_enclave().vault().mark_verified(vr.acm_handle, sep_now_seconds(),
-                                              sep::kVerifiedPassphraseTtl);
+          std::vector<uint8_t> req(sep::kCredentialIdSize + 16);
+          memcpy(req.data(), vr.acm_handle, sep::kCredentialIdSize);
+          const uint64_t now = sep_now_seconds();
+          const uint64_t ttl = sep::kVerifiedPassphraseTtl;
+          memcpy(req.data() + sep::kCredentialIdSize, &now, 8);
+          memcpy(req.data() + sep::kCredentialIdSize + 8, &ttl, 8);
+          std::vector<uint8_t> scrd_out;
+          sep_transact(sep::kEndpointScrd, sep::kScrdMarkVerified, req.data(), req.size(),
+                       scrd_out);
         }
         inband_out = 0;
         if (out.ret) return true;
@@ -4864,19 +4870,25 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               }
               uint32_t type = 0, present = 0;
               memcpy(&type, inband.data() + 24, 4);
-              uint8_t tmp[sep::kCredentialMaxBytes];
-              size_t n = 0;
-              bool verified = false;
-              {
-                shm::Hold hold(g_sep->lock);
-                const sep::CredentialVault& vault = sep_enclave().vault();
-                verified = vault.is_verified(
-                    reinterpret_cast<const uint8_t*>(inband.data() + 8), sep_now_seconds());
-                if (type == 1 || type == 2)
-                  present = verified ? 1 : 0;
-                else
-                  present = vault.get(reinterpret_cast<const uint8_t*>(inband.data() + 8),
-                                      type, tmp, sizeof tmp, n) ? 1 : 0;
+              const uint8_t* id = reinterpret_cast<const uint8_t*>(inband.data() + 8);
+              std::vector<uint8_t> scrd_out;
+              if (type == 1 || type == 2) {
+                std::vector<uint8_t> req(sep::kCredentialIdSize + 8);
+                memcpy(req.data(), id, sep::kCredentialIdSize);
+                const uint64_t now = sep_now_seconds();
+                memcpy(req.data() + sep::kCredentialIdSize, &now, 8);
+                if (sep_transact(sep::kEndpointScrd, sep::kScrdIsVerified, req.data(), req.size(),
+                                 scrd_out) == sep::kOk &&
+                    scrd_out.size() == 1)
+                  present = scrd_out[0] ? 1 : 0;
+              } else {
+                std::vector<uint8_t> req(sep::kCredentialIdSize + 4);
+                memcpy(req.data(), id, sep::kCredentialIdSize);
+                memcpy(req.data() + sep::kCredentialIdSize, &type, 4);
+                present = sep_transact(sep::kEndpointScrd, sep::kScrdGet, req.data(), req.size(),
+                                       scrd_out) == sep::kOk
+                              ? 1
+                              : 0;
               }
               inband_out = 4;
               obytes.assign(4, 0);
@@ -4891,10 +4903,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               if (inband.size() >= 32) {
                 uint32_t type = 0;
                 memcpy(&type, inband.data() + 24, 4);
-                shm::Hold hold(g_sep->lock);
                 const uint8_t* id = reinterpret_cast<const uint8_t*>(inband.data() + 8);
-                if (!sep_enclave().vault().exists(id)) { out.ret = kIOReturnNotFound; return true; }
-                sep_enclave().vault().clear_data(id, type);
+                std::vector<uint8_t> scrd_out;
+                if (sep_transact(sep::kEndpointScrd, sep::kScrdExists, id, sep::kCredentialIdSize,
+                                 scrd_out) != sep::kOk) {
+                  out.ret = kIOReturnNotFound;
+                  return true;
+                }
+                std::vector<uint8_t> req(sep::kCredentialIdSize + 4);
+                memcpy(req.data(), id, sep::kCredentialIdSize);
+                memcpy(req.data() + sep::kCredentialIdSize, &type, 4);
+                sep_transact(sep::kEndpointScrd, sep::kScrdClearData, req.data(), req.size(),
+                             scrd_out);
               }
               inband_out = 0;
               break;
@@ -4904,9 +4924,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               if (inband.size() < 24) { out.ret = kIOReturnBadArgument; return true; }
               bool ok = false;
               {
-                shm::Hold hold(g_sep->lock);
-                ok = sep_enclave().vault().exists(
-                    reinterpret_cast<const uint8_t*>(inband.data() + 8));
+                std::vector<uint8_t> scrd_out;
+                ok = sep_transact(sep::kEndpointScrd, sep::kScrdExists,
+                                  reinterpret_cast<const uint8_t*>(inband.data() + 8),
+                                  sep::kCredentialIdSize, scrd_out) == sep::kOk;
               }
               if (!ok) { out.ret = kIOReturnNotFound; return true; }
               if (inband_out < 5) { out.ret = kIOReturnNoSpace; return true; }
@@ -4920,9 +4941,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               if (inband.size() >= 24) {
                 bool ok = false;
                 {
-                  shm::Hold hold(g_sep->lock);
-                  ok = sep_enclave().vault().exists(
-                      reinterpret_cast<const uint8_t*>(inband.data() + 8));
+                  std::vector<uint8_t> scrd_out;
+                  ok = sep_transact(sep::kEndpointScrd, sep::kScrdExists,
+                                    reinterpret_cast<const uint8_t*>(inband.data() + 8),
+                                    sep::kCredentialIdSize, scrd_out) == sep::kOk;
                 }
                 if (!ok) { out.ret = kIOReturnNotFound; return true; }
               }
@@ -4934,9 +4956,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               if (inband.size() < 24) { out.ret = kIOReturnBadArgument; return true; }
               bool ok = false;
               {
-                shm::Hold hold(g_sep->lock);
-                ok = sep_enclave().vault().exists(
-                    reinterpret_cast<const uint8_t*>(inband.data() + 8));
+                std::vector<uint8_t> scrd_out;
+                ok = sep_transact(sep::kEndpointScrd, sep::kScrdExists,
+                                  reinterpret_cast<const uint8_t*>(inband.data() + 8),
+                                  sep::kCredentialIdSize, scrd_out) == sep::kOk;
               }
               if (!ok) { out.ret = kIOReturnNotFound; return true; }
               if (inband_out < 9) { out.ret = kIOReturnNoSpace; return true; }
@@ -4982,8 +5005,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                   uint8_t info[26] = {};
                   uint16_t active = 0;
                   {
-                    shm::Hold hold(g_sep->lock);
-                    active = static_cast<uint16_t>(sep_enclave().vault().count());
+                    std::vector<uint8_t> scrd_out;
+                    if (sep_transact(sep::kEndpointScrd, sep::kScrdCount, nullptr, 0,
+                                     scrd_out) == sep::kOk &&
+                        scrd_out.size() == 4)
+                      active = static_cast<uint16_t>(scrd_out[0] | (scrd_out[1] << 8));
                   }
                   const uint16_t max_total = 256, max_disp = 192;
                   memcpy(info + 0, &max_total, 2);
@@ -4994,16 +5020,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                   obytes.assign(info, info + 26);
                   break;
                 }
-                uint8_t val[64];
-                size_t n = 0;
+                std::vector<uint8_t> val;
                 bool found = false;
                 {
-                  shm::Hold hold(g_sep->lock);
-                  found = sep_enclave().vault().env_get(var_id, val, sizeof val, n);
+                  std::vector<uint8_t> req(4);
+                  memcpy(req.data(), &var_id, 4);
+                  found = sep_transact(sep::kEndpointScrd, sep::kScrdEnvGet, req.data(),
+                                       req.size(), val) == sep::kOk;
                 }
+                const size_t n = val.size();
                 if (found && n && inband_out >= n) {
                   inband_out = static_cast<uint32_t>(n);
-                  obytes.assign(val, val + n);
+                  obytes.assign(val.begin(), val.end());
                   break;
                 }
               }
@@ -5018,12 +5046,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               memcpy(&var_id, inband.data() + 8, 4);
               const uint8_t* val = reinterpret_cast<const uint8_t*>(inband.data() + 12);
               const size_t len = inband.size() - 12;
-              bool ok = false;
-              {
-                shm::Hold hold(g_sep->lock);
-                ok = sep_enclave().vault().env_set(var_id, val, len);
+              std::vector<uint8_t> req(4 + len), scrd_out;
+              memcpy(req.data(), &var_id, 4);
+              if (len) memcpy(req.data() + 4, val, len);
+              if (sep_transact(sep::kEndpointScrd, sep::kScrdEnvSet, req.data(), req.size(),
+                               scrd_out) != sep::kOk) {
+                out.ret = kIOReturnBadArgument;
+                return true;
               }
-              if (!ok) { out.ret = kIOReturnBadArgument; return true; }
               inband_out = 0;
               break;
             }
@@ -5059,8 +5089,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                     }
                   }
                   if (!found) {
-                    shm::Hold hold(g_sep->lock);
-                    found = sep_enclave().vault().get_passcode(id, data, sizeof data, n);
+                    std::vector<uint8_t> scrd_out;
+                    if (sep_transact(sep::kEndpointScrd, sep::kScrdPasscodeGet, id,
+                                     sep::kCredentialIdSize, scrd_out) == sep::kOk &&
+                        scrd_out.size() <= sizeof data) {
+                      n = scrd_out.size();
+                      if (n) memcpy(data, scrd_out.data(), n);
+                      found = true;
+                    }
                   }
                 }
               }
@@ -5092,9 +5128,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               }
               bool verified = false;
               if (inband.size() >= 8 + sep::kCredentialIdSize) {
-                shm::Hold hold(g_sep->lock);
-                verified = sep_enclave().vault().is_verified(
-                    reinterpret_cast<const uint8_t*>(inband.data() + 8), sep_now_seconds());
+                std::vector<uint8_t> req(sep::kCredentialIdSize + 8), scrd_out;
+                memcpy(req.data(), inband.data() + 8, sep::kCredentialIdSize);
+                const uint64_t now = sep_now_seconds();
+                memcpy(req.data() + sep::kCredentialIdSize, &now, 8);
+                if (sep_transact(sep::kEndpointScrd, sep::kScrdIsVerified, req.data(), req.size(),
+                                 scrd_out) == sep::kOk &&
+                    scrd_out.size() == 1)
+                  verified = scrd_out[0] != 0;
               }
               if (verified) {
                 // 上下文里的密码已由 SEP 验证且在复用窗口内：策略满足、无附加要求。

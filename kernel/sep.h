@@ -29,6 +29,7 @@ namespace idroid::sep {
 constexpr int32_t kOk = 0;
 constexpr int32_t kBadArgument = static_cast<int32_t>(0xe00002c2);
 constexpr int32_t kNoResources = static_cast<int32_t>(0xe00002a9);
+constexpr int32_t kNotFound = static_cast<int32_t>(0xe00002f0);  // 与 IOKit/aks 的 NotFound 同值
 
 constexpr size_t kKeySize = 32;
 constexpr size_t kNonceSize = 20;  // seputil --new-nonce 输出的 nonce 长度（20 字节）
@@ -358,7 +359,21 @@ inline constexpr uint8_t kEndpointXart = 7;
 
 // 业务端点 opcode（软件 Enclave 的建模接口；真实端点内部 opcode 未公开，不冒充真机编号）。
 enum SksOp : uint8_t { kSksWrap = 1, kSksUnwrap = 2 };
-enum ScrdOp : uint8_t { kScrdCreate = 1, kScrdSet = 2, kScrdGet = 3, kScrdDelete = 4 };
+enum ScrdOp : uint8_t {
+  kScrdCreate = 1,         // -> 16B 新上下文标识
+  kScrdSet = 2,            // id + type(u32) + data
+  kScrdGet = 3,            // id + type(u32) -> data
+  kScrdDelete = 4,         // id
+  kScrdExists = 5,         // id -> kOk / kNotFound
+  kScrdClearData = 6,      // id + type(u32)
+  kScrdCount = 7,          // -> u32 活跃上下文数
+  kScrdEnvSet = 8,         // varId(u32) + value
+  kScrdEnvGet = 9,         // varId(u32) -> value
+  kScrdPasscodeGet = 10,   // id -> 密码类凭据字节
+  kScrdIsVerified = 11,    // id + now(u64) -> 1 字节 0/1
+  kScrdMarkVerified = 12,  // id + now(u64) + ttl(u64)
+  kScrdClearVerified = 13, // 清空全部已验证标记
+};
 enum ArtsOp : uint8_t { kArtsGet = 1, kArtsAccept = 2 };
 // sbio（生物识别）软件模型：Android 宿主没有安全隔区配套的生物传感器，
 // 因此状态查询恒报“未录入”，校验返回认证失败（让调用方回退到密码），录入被拒绝。
@@ -1252,6 +1267,68 @@ class Enclave {
       case kScrdDelete: {
         if (!in || in_len < kCredentialIdSize) return kBadArgument;
         return vault_.remove(in) ? kOk : kBadArgument;
+      }
+      case kScrdExists: {
+        if (!in || in_len < kCredentialIdSize) return kBadArgument;
+        return vault_.exists(in) ? kOk : kNotFound;
+      }
+      case kScrdClearData: {
+        if (!in || in_len < kCredentialIdSize + 4) return kBadArgument;
+        uint32_t type = 0;
+        memcpy(&type, in + kCredentialIdSize, 4);
+        if (!vault_.exists(in)) return kNotFound;
+        vault_.clear_data(in, type);
+        return kOk;
+      }
+      case kScrdCount: {
+        const uint32_t n = static_cast<uint32_t>(vault_.count());
+        out.resize(4);
+        memcpy(out.data(), &n, 4);
+        return kOk;
+      }
+      case kScrdEnvSet: {
+        if (!in || in_len < 4) return kBadArgument;
+        uint32_t var_id = 0;
+        memcpy(&var_id, in, 4);
+        return vault_.env_set(var_id, in + 4, in_len - 4) ? kOk : kBadArgument;
+      }
+      case kScrdEnvGet: {
+        if (!in || in_len < 4) return kBadArgument;
+        uint32_t var_id = 0;
+        memcpy(&var_id, in, 4);
+        uint8_t buf[64];
+        size_t n = 0;
+        if (!vault_.env_get(var_id, buf, sizeof buf, n)) return kBadArgument;
+        out.assign(buf, buf + n);
+        return kOk;
+      }
+      case kScrdPasscodeGet: {
+        if (!in || in_len < kCredentialIdSize) return kBadArgument;
+        uint8_t buf[kCredentialMaxBytes];
+        size_t n = 0;
+        if (!vault_.get_passcode(in, buf, sizeof buf, n)) return kNotFound;
+        out.assign(buf, buf + n);
+        return kOk;
+      }
+      case kScrdIsVerified: {
+        if (!in || in_len < kCredentialIdSize + 8) return kBadArgument;
+        uint64_t now = 0;
+        memcpy(&now, in + kCredentialIdSize, 8);
+        out.assign(1, vault_.is_verified(in, now) ? 1 : 0);
+        return kOk;
+      }
+      case kScrdMarkVerified: {
+        if (!in || in_len < kCredentialIdSize + 16) return kBadArgument;
+        uint64_t now = 0, ttl = 0;
+        memcpy(&now, in + kCredentialIdSize, 8);
+        memcpy(&ttl, in + kCredentialIdSize + 8, 8);
+        vault_.mark_verified(in, now, ttl);
+        return kOk;
+      }
+      case kScrdClearVerified: {
+        vault_.clear_verified();
+        out.clear();
+        return kOk;
       }
       default:
         return kBadArgument;

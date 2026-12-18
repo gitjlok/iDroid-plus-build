@@ -1561,6 +1561,69 @@ static void test_sep_mailbox_bridge() {
   expect("mailbox bridge: AKS unwraps sks blob", uw.ret, 0);
   const std::string upay(uw.payload.begin(), uw.payload.end());
   expect("mailbox bridge: AKS returns original key", inbandFrom(upay) == std::string(reinterpret_cast<const char*>(key), sizeof key) ? 0 : -1, 0);
+
+  // ACM 环境变量命令与 scrd 端点双向一致。
+  std::string setenv = cmd(0x2c);
+  put32(setenv, 7);
+  setenv.append("envvalue");
+  expect("mailbox bridge: ACM sets env var", acm_call(acm, setenv, 0, reply, logged), 0);
+  {
+    std::vector<uint8_t> eq(4);
+    const uint32_t var_id = 7;
+    memcpy(eq.data(), &var_id, 4);
+    expect("mailbox bridge: scrd reads ACM env var",
+           iokit::sep_transact(idroid::sep::kEndpointScrd, idroid::sep::kScrdEnvGet, eq.data(),
+                               eq.size(), out),
+           0);
+    expect("mailbox bridge: env var bytes match",
+           out.size() == 8 && memcmp(out.data(), "envvalue", 8) == 0, 1);
+  }
+  {
+    std::vector<uint8_t> eq(4);
+    const uint32_t var_id = 123;
+    memcpy(eq.data(), &var_id, 4);
+    eq.insert(eq.end(), {'s', 'c', 'r', 'd'});
+    expect("mailbox bridge: scrd sets env var",
+           iokit::sep_transact(idroid::sep::kEndpointScrd, idroid::sep::kScrdEnvSet, eq.data(),
+                               eq.size(), out),
+           0);
+    std::string getenv = cmd(0x19);
+    put32(getenv, var_id);
+    expect("mailbox bridge: ACM reads scrd env var", acm_call(acm, getenv, 64, reply, logged), 0);
+    expect("mailbox bridge: ACM returns scrd env bytes", inbandFrom(reply) == "scrd" ? 0 : -1, 0);
+  }
+
+  // 验证态标记与策略查询：scrd 标记后 ACM 0x04 视为已持凭据，清除后归零。
+  {
+    std::vector<uint8_t> mark(16 + 16);
+    memcpy(mark.data(), ctx2, 16);
+    const uint64_t now = 0, ttl = 1ull << 30;
+    memcpy(mark.data() + 16, &now, 8);
+    memcpy(mark.data() + 24, &ttl, 8);
+    expect("mailbox bridge: scrd marks context verified",
+           iokit::sep_transact(idroid::sep::kEndpointScrd, idroid::sep::kScrdMarkVerified,
+                               mark.data(), mark.size(), out),
+           0);
+    std::string has = cmd(0x04);
+    has.append(reinterpret_cast<const char*>(ctx2), 16);
+    put32(has, 1);
+    put32(has, 0);
+    expect("mailbox bridge: ACM sees verified credential", acm_call(acm, has, 4, reply, logged),
+           0);
+    const std::string hv = inbandFrom(reply);
+    uint32_t present = 0;
+    if (hv.size() >= 4) memcpy(&present, hv.data(), 4);
+    expect("mailbox bridge: verified flag reaches ACM", present, 1u);
+    expect("mailbox bridge: scrd clears verified",
+           iokit::sep_transact(idroid::sep::kEndpointScrd, idroid::sep::kScrdClearVerified,
+                               nullptr, 0, out),
+           0);
+    expect("mailbox bridge: ACM sees cleared verified", acm_call(acm, has, 4, reply, logged), 0);
+    const std::string hv2 = inbandFrom(reply);
+    uint32_t present2 = 0xff;
+    if (hv2.size() >= 4) memcpy(&present2, hv2.data(), 4);
+    expect("mailbox bridge: cleared flag reaches ACM", present2, 0u);
+  }
 }
 
 // ACM 凭据上下文与软件 keybag 一样在进程间共享：子进程创建上下文并写入密码凭据，

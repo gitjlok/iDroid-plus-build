@@ -683,13 +683,77 @@ int main() {
     memcpy(get_req.data() + ctx_id.size(), &wrong_type, 4);
     check(sep.transact(kEndpointScrd, kScrdGet, get_req.data(), get_req.size(), out) != kOk,
           "scrd 类型不匹配读取失败");
-    sep.vault().mark_verified(ctx_id.data(), 1000, kVerifiedPassphraseTtl);
-    check(sep.vault().is_verified(ctx_id.data(), 1200) &&
-              !sep.vault().is_verified(ctx_id.data(), 1000 + kVerifiedPassphraseTtl),
-          "验证上下文在 300 秒窗口内有效、到期失效");
+    // 密码类凭据读取端点：按类型 5 优先取数，不存在的上下文返回 NotFound。
+    check(sep.transact(kEndpointScrd, kScrdPasscodeGet, ctx_id.data(), ctx_id.size(), out) == kOk &&
+              out.size() == 6 && memcmp(out.data(), "123456", 6) == 0,
+          "scrd 密码类取数返回已存凭据");
+    check(sep.transact(kEndpointScrd, kScrdPasscodeGet, creat_again.data(), creat_again.size(),
+                       out) == kNotFound,
+          "scrd 密码类取数对空上下文返回 NotFound");
+    // 上下文存在性与计数端点。
+    check(sep.transact(kEndpointScrd, kScrdExists, ctx_id.data(), ctx_id.size(), out) == kOk &&
+              sep.transact(kEndpointScrd, kScrdExists, creat_again.data(), creat_again.size(),
+                           out) == kOk,
+          "scrd exists 对已建上下文返回成功");
+    check(sep.transact(kEndpointScrd, kScrdCount, nullptr, 0, out) == kOk && out.size() == 4 &&
+              (out[0] | (out[1] << 8)) == 2,
+          "scrd count 返回活跃上下文数 2");
+    // 验证态端点：标记 → 窗口内有效、到期失效 → 统一清除。
+    {
+      std::vector<uint8_t> mark_req(ctx_id);
+      mark_req.resize(ctx_id.size() + 16);
+      const uint64_t now = 1000, ttl = kVerifiedPassphraseTtl;
+      memcpy(mark_req.data() + ctx_id.size(), &now, 8);
+      memcpy(mark_req.data() + ctx_id.size() + 8, &ttl, 8);
+      check(sep.transact(kEndpointScrd, kScrdMarkVerified, mark_req.data(), mark_req.size(),
+                         out) == kOk,
+            "scrd mark_verified 成功");
+      auto is_verified_at = [&](uint64_t t) {
+        std::vector<uint8_t> q(ctx_id);
+        q.resize(ctx_id.size() + 8);
+        memcpy(q.data() + ctx_id.size(), &t, 8);
+        std::vector<uint8_t> r;
+        if (sep.transact(kEndpointScrd, kScrdIsVerified, q.data(), q.size(), r) != kOk ||
+            r.size() != 1)
+          return -1;
+        return r[0] ? 1 : 0;
+      };
+      check(is_verified_at(1200) == 1 && is_verified_at(1000 + kVerifiedPassphraseTtl) == 0,
+            "scrd is_verified 在 300 秒窗口内有效、到期失效");
+      check(sep.transact(kEndpointScrd, kScrdClearVerified, nullptr, 0, out) == kOk &&
+                is_verified_at(1200) == 0,
+            "scrd clear_verified 清除全部验证标记");
+    }
+    // 环境变量端点：按 varId 覆盖写入并读回，未设置返回错误。
+    {
+      std::vector<uint8_t> ev_req(4);
+      const uint32_t var_id = 7;
+      memcpy(ev_req.data(), &var_id, 4);
+      ev_req.insert(ev_req.end(), {'a', 'b', 'c'});
+      check(sep.transact(kEndpointScrd, kScrdEnvSet, ev_req.data(), ev_req.size(), out) == kOk,
+            "scrd env_set 写入成功");
+      std::vector<uint8_t> gq(4);
+      memcpy(gq.data(), &var_id, 4);
+      check(sep.transact(kEndpointScrd, kScrdEnvGet, gq.data(), gq.size(), out) == kOk &&
+                out.size() == 3 && memcmp(out.data(), "abc", 3) == 0,
+            "scrd env_get 读回一致");
+      const uint32_t missing = 8;
+      memcpy(gq.data(), &missing, 4);
+      check(sep.transact(kEndpointScrd, kScrdEnvGet, gq.data(), gq.size(), out) != kOk,
+            "scrd env_get 对未设置变量返回错误");
+      std::vector<uint8_t> too_long(4 + 65, 'z');
+      memcpy(too_long.data(), &var_id, 4);
+      check(sep.transact(kEndpointScrd, kScrdEnvSet, too_long.data(), too_long.size(), out) != kOk,
+            "scrd env_set 拒绝超长值");
+    }
     check(sep.transact(kEndpointScrd, kScrdDelete, ctx_id.data(), ctx_id.size(), out) == kOk &&
               !sep.vault().exists(ctx_id.data()),
           "scrd 删除上下文成功");
+    check(sep.transact(kEndpointScrd, kScrdExists, ctx_id.data(), ctx_id.size(), out) == kNotFound,
+          "scrd exists 对已删上下文返回 NotFound");
+    check(sep.transact(kEndpointScrd, kScrdCount, nullptr, 0, out) == kOk && out.size() == 4 &&
+              (out[0] | (out[1] << 8)) == 1,
+          "scrd count 在删除后降为 1");
 
     // sks：按保护类封包/解封，跨保护类与跨设备隔离。
     const char secret[] = "sks-wrapped-secret";
