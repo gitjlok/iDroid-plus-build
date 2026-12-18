@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 from collections import deque
+import json
 import os
 import plistlib
 import posixpath
@@ -15,10 +16,43 @@ import zlib
 # (CPU types), mach-o/fat.h (fat_header, fat_arch) and mach-o/loader.h
 # (mach_header_64, load_command and encryption_info_command[_64]).
 ARM64 = 0x0100000C
+ARM64E = 0x80000002  # cpu subtype, with capability bit set
+X86_64 = 0x01000007
 MH_MAGIC_64 = 0xFEEDFACF
 FAT_MAGIC = 0xCAFEBABE
 LC_ENCRYPTION_INFO = 0x21
 LC_ENCRYPTION_INFO_64 = 0x2C
+LC_LOAD_DYLIB = 0x0C
+LC_LOAD_WEAK_DYLIB = 0x80000018
+LC_REEXPORT_DYLIB = 0x8000001F
+LC_LOAD_UPWARD_DYLIB = 0x80000023
+LC_ID_DYLIB = 0x0D
+LC_BUILD_VERSION = 0x32
+LC_VERSION_MIN_IPHONEOS = 0x25
+LC_VERSION_MIN_MACOSX = 0x24
+LC_VERSION_MIN_WATCHOS = 0x30
+LC_VERSION_MIN_TVOS = 0x2F
+LC_CODE_SIGNATURE = 0x1D
+LC_RPATH = 0x8000001C
+LC_SEGMENT_64 = 0x19
+LC_UUID = 0x1B
+LC_DYLD_INFO_ONLY = 0x80000022
+LC_MAIN = 0x80000028
+
+# LC_BUILD_VERSION / LC_VERSION_MIN_* platform identifiers (mach-o/loader.h).
+PLATFORMS = {
+    1: "macos", 2: "ios", 3: "tvos", 4: "watchos", 5: "bridgeos",
+    6: "maccatalyst", 7: "ios-simulator", 8: "tvos-simulator",
+    9: "watchos-simulator", 10: "driverkit", 11: "xros", 12: "xros-simulator",
+}
+DYLIB_COMMANDS = {
+    LC_LOAD_DYLIB: "load", LC_LOAD_WEAK_DYLIB: "weak",
+    LC_REEXPORT_DYLIB: "reexport", LC_LOAD_UPWARD_DYLIB: "upward", LC_ID_DYLIB: "id",
+}
+MINOS_COMMANDS = {
+    LC_VERSION_MIN_MACOSX: "macos", LC_VERSION_MIN_IPHONEOS: "ios",
+    LC_VERSION_MIN_TVOS: "tvos", LC_VERSION_MIN_WATCHOS: "watchos",
+}
 
 
 def fail(message, code=1):
@@ -106,6 +140,167 @@ def check_slice(stream, offset, size):
             if struct.unpack("<I", read_at(stream, offset + 16, 4, end))[0]:
                 fail("this app is encrypted. Use an unencrypted build from its developer.", 2)
         offset += length
+
+
+def lc_string(data, start, offset, limit):
+    """Read an lc_str (offset from the start of the load command) as UTF-8."""
+    if offset < 8 or offset >= limit:
+        return None
+    raw = data[start + offset:start + limit]
+    raw = raw.split(b"\0", 1)[0]
+    return raw.decode("utf-8", errors="replace") or None
+
+
+def describe_slice(stream, offset, size, detail=True):
+    """Parse one thin Mach-O slice into a metadata dict (no decryption, header only)."""
+    end = offset + size
+    header = read_at(stream, offset, 32, end)
+    magic, cputype, subtype, filetype, count, command_bytes, flags, _ = struct.unpack("<8I", header)
+    info = {
+        "cputype": cputype, "cpusubtype": subtype, "filetype": filetype,
+        "ncmds": count, "flags": flags,
+    }
+    cpu = "arm64" if cputype == ARM64 else ("x86_64" if cputype == X86_64 else hex(cputype))
+    if cputype == ARM64 and (subtype & 0x00ffffff) == (ARM64E & 0x00ffffff):
+        cpu = "arm64e"
+    info["arch"] = cpu
+    if not detail:
+        return info
+
+    pos = offset + 32
+    if command_bytes > end - pos or count > command_bytes // 8:
+        fail("invalid Mach-O load command table")
+    limit = pos + command_bytes
+    libs = []
+    platforms = []
+    crypt = []
+    info["uuid"] = None
+    info["code_signature"] = False
+    info["encrypted_sections"] = 0
+    for _ in range(count):
+        cmd, length = struct.unpack("<II", read_at(stream, pos, 8, limit))
+        if length < 8 or length > limit - pos:
+            fail("invalid Mach-O load command size")
+        if cmd in (LC_ENCRYPTION_INFO, LC_ENCRYPTION_INFO_64) and length >= 20:
+            body = read_at(stream, pos, min(length, 24), limit)
+            cryptoff, cryptsize, cryptid = struct.unpack_from("<III", body, 8)
+            crypt.append({"version": 64 if cmd == LC_ENCRYPTION_INFO_64 else 32,
+                          "cryptid": cryptid, "cryptoff": cryptoff, "cryptsize": cryptsize})
+            if cryptid:
+                info["encrypted_sections"] += 1
+        elif cmd == LC_BUILD_VERSION and length >= 24:
+            platform, minos, sdk = struct.unpack("<III", read_at(stream, pos + 8, 12, limit))
+            platforms.append({"source": "build", "platform": PLATFORMS.get(platform, str(platform)),
+                              "minos": version_tuple(minos), "sdk": version_tuple(sdk)})
+        elif cmd in MINOS_COMMANDS and length >= 16:
+            minos, sdk = struct.unpack("<II", read_at(stream, pos + 8, 8, limit))
+            platforms.append({"source": "minos", "platform": MINOS_COMMANDS[cmd],
+                              "minos": version_tuple(minos), "sdk": version_tuple(sdk)})
+        elif cmd in DYLIB_COMMANDS:
+            body = read_at(stream, pos, length, limit)
+            name_off = struct.unpack_from("<I", body, 8)[0]
+            name = lc_string(body, 0, name_off, len(body))
+            if name:
+                libs.append({"kind": DYLIB_COMMANDS[cmd], "path": name})
+        elif cmd == LC_RPATH and length >= 12:
+            body = read_at(stream, pos, length, limit)
+            path = lc_string(body, 0, struct.unpack_from("<I", body, 8)[0], len(body))
+            if path:
+                info.setdefault("rpaths", []).append(path)
+        elif cmd == LC_UUID and length >= 24:
+            info["uuid"] = read_at(stream, pos + 8, 16, limit).hex()
+        elif cmd == LC_CODE_SIGNATURE:
+            info["code_signature"] = True
+        pos += length
+    info["encryption"] = crypt
+    info["platforms"] = platforms
+    info["dylibs"] = libs
+    return info
+
+
+def version_tuple(value):
+    return "{}.{}.{}".format((value >> 16) & 0xffff, (value >> 8) & 0xff, value & 0xff)
+
+
+def describe_executable(stream, size):
+    """Describe thin or universal binaries; returns a list of slice dicts."""
+    magic = struct.unpack(">I", read_at(stream, 0, 4, size))[0]
+    if magic != FAT_MAGIC:
+        return [describe_slice(stream, 0, size)]
+    count = struct.unpack(">I", read_at(stream, 4, 4, size))[0]
+    if count > (size - 8) // 20 or count > 4096:
+        fail("invalid universal binary architecture table")
+    result = []
+    seen = set()
+    for i in range(count):
+        cpu, subtype, start, length, _ = struct.unpack(">5I", read_at(stream, 8 + i * 20, 20, size))
+        if start < 8 + count * 20 or start + length > size:
+            fail("invalid architecture slice range")
+        if (start, length) in seen:
+            continue
+        seen.add((start, length))
+        result.append(describe_slice(stream, start, length))
+    return result
+
+
+def describe(archive):
+    """Read-only structural parse of an IPA, emitted as JSON on stdout.
+
+    This reports metadata only (bundle info, architectures, encryption status,
+    platforms, dylib dependencies, signature). It never decrypts FairPlay content:
+    an encrypted executable is reported as such, not made installable.
+    """
+    app, members = payload(archive)
+    root = "Payload/" + app + "/"
+    plist = member(archive, members, root, "Info.plist", 1)
+    if plist.file_size > 16 * 1024 * 1024:
+        fail("Info.plist is too large")
+    raw = plistlib.loads(archive.read(plist))
+    if not isinstance(raw, dict):
+        fail("Info.plist is not a dictionary")
+
+    def field(name, default=None):
+        value = raw.get(name, default)
+        if isinstance(value, (str, int, bool)):
+            return value
+        if isinstance(value, list) and all(isinstance(x, (str, int, bool)) for x in value):
+            return value
+        return default
+
+    report = {
+        "app": app,
+        "bundle_id": field("CFBundleIdentifier"),
+        "name": field("CFBundleDisplayName", field("CFBundleName")),
+        "version": field("CFBundleShortVersionString", field("CFBundleVersion")),
+        "build": field("CFBundleVersion"),
+        "minimum_os": field("MinimumOSVersion"),
+        "executable": field("CFBundleExecutable"),
+        "platforms": field("CFBundleSupportedPlatforms", []),
+        "device_family": field("UIDeviceFamily", []),
+        "required_capabilities": field("UIRequiredDeviceCapabilities", []),
+        "background_modes": field("UIBackgroundModes", []),
+    }
+    exe = report["executable"]
+    if isinstance(exe, str) and exe and "/" not in exe:
+        executable = member(archive, members, root, exe, 3)
+        if executable.file_size:
+            with archive.open(executable) as stream:
+                slices = describe_executable(stream, executable.file_size)
+            report["slices"] = slices
+            arch64 = any(s.get("arch", "").startswith("arm64") for s in slices)
+            encrypted = any(s.get("encrypted_sections", 0) for s in slices)
+            report["has_arm64"] = arch64
+            report["store_encrypted"] = encrypted
+            report["verdict"] = (
+                "app-store-encrypted" if encrypted else
+                "no-arm64" if not arch64 else
+                "parseable"
+            )
+        else:
+            report["verdict"] = "empty-executable"
+    else:
+        report["verdict"] = "missing-executable"
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
 
 
 def check_executable(stream, size):
@@ -224,7 +419,9 @@ def preflight(archive, out=None):
 if __name__ == "__main__":
     try:
         with zipfile.ZipFile(sys.argv[1]) as archive:
-            if len(sys.argv) == 4 and sys.argv[2] == "--extract":
+            if len(sys.argv) == 3 and sys.argv[2] == "--describe":
+                describe(archive)
+            elif len(sys.argv) == 4 and sys.argv[2] == "--extract":
                 preflight(archive, sys.argv[3])
             else:
                 preflight(archive)

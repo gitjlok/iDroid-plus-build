@@ -51,6 +51,7 @@
 - [x] 进一步减少绘制与链路高频分配：`WatchCase` 缓存表壳/背板/表冠/侧键着色器并复用投影角点数组；`DisplayLink` 缓存面板几何与透明度以跳过重复 JNI 调用；`HostSocket` 缓存输出流；内核缩放器复用 YUV 采样权重缓冲，`PROC_PIDLISTFDS` 复用描述符列表
 - [x] 继续减少视频、电量与网络创建路径分配：`AvcProtocol` 待配对时间戳改用定长 `long` 数组消除每帧装箱；`BatteryLink` 复用草稿数组并跳过未变化广播；内核环回 socket 别名列表改用栈数组优先
 - [x] 降低高负载下的突发卡顿：内核 IPC 端口表新增活跃端口位图，通知环溢出与定时器重建不再在全局锁下扫描完整端口表；`hostlink` 条件变量改用单调时钟等待；GPU 宿主服务线程用复用字节区统一存放控制环非内联回复，`FrameHint` 预留帧耗时数组容量
+- [x] 新增 IPA 只读结构解析：`ipa-preflight.py --describe` 把包结构与元数据（bundle 信息、最低系统版本、平台/设备族、后台模式/所需能力）及每个 Mach-O 切片的架构、加密命令 cryptid、平台 minos/sdk、依赖库、签名解析为 JSON，`install-ipa.sh --describe` 无需 adb 即可出报告；对 App Store 加密包明确标注 `store_encrypted`/`verdict`，只解析不解密、不使其可安装
 
 ## 进行中
 
@@ -101,3 +102,4 @@
 - 2026-12-18：继续贴近原生 SEP 硬件结构：借鉴公开端点逆向资料常量化 `sepd`/`disc`/`krnl`/`seprom` 固定端点与控制/SEPROM/发现 opcode、4CC 服务表；完整实现 ART 防重放票据 DER 编解码与 GID-HMAC 绑定、单调计数器防重放；原创 `Enclave` mailbox 交互模型复刻「信箱事务→端点分发→结构化响应」；全系统随机源统一为单一 Enclave TRNG（种子混入真机熵），AKS 封装熵与 ACM 上下文标识均从它取值。`septest` 扩至约 45 项。验证：`septest` 约 45 项、`akstest`、`acmtest` 全部通过，Python 主机测试 43 项、GPU 帧率测试 18 项（1 项设备测试跳过）、翻译测试 7 项与翻译资源检查通过，两套 ikernel 与 `scripts/test-host.sh build` 交叉构建通过。
 - 2026-12-18：补全 AppleKeyStore keybag 与锁屏 selector：selector 0 握手、14 系统 handle、8/32 锁屏 latch、9 无密码解锁、23 bag UUID 从通配零填充改为真实语义；新增可单测 `Keybag` 状态机、10 字段设备状态 DER 字典编码与 per-user 句柄边界，扩展 `iokittest` 与 `septest`（约 55 项），已验证的 17/35 单字段 `sls=3` 输出保持不变。验证：`septest` 约 55 项、`akstest`、`acmtest` 通过，Python 43 项、GPU 18 项（1 项设备测试跳过）、翻译 7 项与资源检查通过，两套 ikernel 与 `scripts/test-host.sh build` 交叉构建通过。
 - 2026-12-18：加固 SEP 软件解码逻辑：`DerCursor` 改按严格 DER 解析（拒绝不定长、前导零长度域、非最短长度编码）并新增 `done()` 无剩余字节校验；`art_decode` 校验顶层与内层无附加数据并解析校验子计数器 SET；`unseal` 在 GID-MAC 之外显式校验 kid 与设备根+保护类派生值一致；新增对称的 `decode_device_state` 可解析设备状态字典并拒绝未知键/重复键/截断/非 SET 标签。验证：`septest` 增至约 65 项（含 ART 顶层多余字节/非最短长度/子计数器篡改、封包 kid 篡改、设备状态往返解码与畸形输入用例）全通过，`akstest`、`acmtest` 通过，Python 43 项、GPU 18 项（1 项设备测试跳过）、翻译 7 项与资源检查通过，两套 ikernel 与 `scripts/test-host.sh build` 交叉构建通过。
+- 2026-12-18：新增 IPA 只读结构解析模式：`scripts/ipa-preflight.py --describe` 解析包结构与元数据（bundle 标识/名称/版本、最低系统版本、平台、设备族、后台模式、所需能力）及每个 Mach-O 切片的架构（含 arm64e）、文件类型、加密命令 `cryptid`/偏移/大小、平台与 minos/sdk、依赖动态库、rpath、UUID、代码签名标记，输出 JSON；对 App Store 加密包明确标注 `store_encrypted` 与 `verdict`，只解析不解密、不使其可安装；`scripts/install-ipa.sh --describe` 无需 adb/设备即可出报告，原安装流程不变。新增 `test_ipa_preflight.py` 的 `Describe` 类 6 项测试。验证：`test_ipa_preflight` 28 项全通过，Python 主机测试 49 项、GPU 18 项（1 项设备测试跳过）、翻译 7 项与资源检查通过，`bash -n install-ipa.sh` 与 `py_compile ipa-preflight.py` 通过。

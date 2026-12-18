@@ -133,6 +133,14 @@
 - 加固 SEP 的软件解码逻辑：DER 游标 `DerCursor` 改按严格 DER 解析，拒绝不定长长度、带前导零的长度域与非最短长度编码，并新增 `done()` 要求结构解析后无剩余字节；`art_decode` 据此校验顶层与内层无附加数据，并解析校验子计数器 SET（`c0 01 00`），防止畸形票据被当作合法票据接受；认证封包 `unseal` 除 GID-MAC 外再显式校验封包内 kid 与「设备根 + 保护类」派生值一致，拒绝保护类被拼接的封包（纵深防御）；新增与 `encode_device_state` 对称的 `decode_device_state`，可解析设备状态字典并拒绝未知键、重复键、截断与非 SET 标签。
 - 新增主机测试 `tests/host/septest.cpp`（约 65 项）：HMAC、根密钥稳定性与域分隔、DRBG 确定性与流式一致性、nonce 生命周期、认证封装往返/篡改检测/跨类与跨设备隔离、4CC 与端点编号、服务指纹稳定性、ART 编解码往返/篡改检测/跨设备隔离/防重放、mailbox 端点分发（NOP、安全模式、自检稳定性、SEPROM ping/random、发现 advertise/expose、ART 安装与防重放推进）、keybag 锁状态与锁屏/解锁、per-user 句柄边界、设备状态 DER 字节与权威实现一致；新增解码健壮性用例：ART 顶层多余字节/非最短长度编码/子计数器篡改被拒、封包 kid 篡改被拒、设备状态字典往返解码与未知键/重复键/截断/非 SET 标签被拒。
 
+### IPA 只读结构解析（含 App Store 应用）
+
+- 安装前的 `scripts/ipa-preflight.py` 原本只做「能否安装」判定：遇到 App Store 加密包只回一句笼统错误。新增 `--describe` 只读解析模式，把 IPA 的结构与元数据完整解析为 JSON 报告：bundle 标识、显示名与版本、最低系统版本、支持的平台、设备族、后台模式、所需能力，以及可执行文件的每个 Mach-O 切片信息（架构含 arm64e、文件类型、加密命令的 `cryptid`/偏移/大小、平台与 minos/sdk、依赖动态库、rpath、UUID、是否有代码签名）。
+- 对 App Store 应用，报告明确标注 `store_encrypted` 与 `verdict`（`app-store-encrypted` / `no-arm64` / `parseable`），让用户清楚看到它是什么、为何不能安装——**这是只读解析，不解密 FairPlay 内容、不提取密钥、也不让加密应用变得可安装**；加密判定沿用系统头文件里的 `LC_ENCRYPTION_INFO[_64]` 结构，与安装器 `idroid-installd` 的判定一致。
+- 解析复用安装前已有的严格 ZIP/符号链接校验与只读流式读取，验证过薄/通用二进制、胖架构表、加载命令边界与畸形输入；`--describe` 不解压、不落盘、不需要连接设备。
+- `scripts/install-ipa.sh` 增加 `--describe` 直通入口，无 adb、无设备也能对任意 IPA 出报告；原有安装流程与参数保持不变。
+- 新增主机测试 `tests/host/test_ipa_preflight.py` 的 `Describe` 类（6 项）：加密/未加密判定、bundle 元数据、arm64e 架构与平台解析、通用二进制切片、以及 `--describe` 入口无需设备即可解析；Python 主机测试增至 49 项。
+
 ### Apple ID 与苹果配套服务（实验性）
 
 - 上游已让 iOS / iPadOS 的 Apple 账户与 iCloud 核心服务按需启动（`cloudd`、`apsd`、`appleaccountd`、`appleidsetupd`、`akd`、`cdpd`、`identityservicesd`、`syncdefaultsd`、查找网络等）；继续把 `backupd`（iCloud 备份）、`itunescloudd`（iCloud 媒体库/媒体云）与 `icloudmailagent`（iCloud 邮件）移入 `accountServiceLabels`，在 iOS / iPadOS 上仅按需启动，watchOS 仍保持原有禁用策略。

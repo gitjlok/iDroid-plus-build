@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Install an unencrypted .ipa from the host PC into iDroid's inbox on a connected Android device.
-# Usage: scripts/install-ipa.sh [--serial SERIAL] [--app-group ID] <path/to/app.ipa>
+# Usage: scripts/install-ipa.sh [--serial SERIAL] [--app-group ID] [--describe] <path/to/app.ipa>
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/install-ipa.sh [--serial SERIAL] [--app-group ID] <path/to/app.ipa>
+Usage: scripts/install-ipa.sh [--serial SERIAL] [--app-group ID] [--describe] <path/to/app.ipa>
 
 Unpacks Payload/ from an unencrypted .ipa on the PC and installs it into
 iDroid's inbox on the connected Android device (requires root `su` or debuggable `run-as`).
@@ -15,6 +15,10 @@ The app icon appears on the iOS Home Screen automatically once idroid-installd p
 
 --app-group ID   Sign an unsigned app and its extensions with group.<app bundle ID>.
                  Requires a host C compiler. The original IPA is unchanged.
+--describe       Parse the IPA read-only and print a JSON structural report (bundle
+                 metadata, architectures, encryption status, platforms, dylib
+                 dependencies, signature). No device needed; nothing is installed
+                 or decrypted. App Store encrypted apps are reported, not unlocked.
 
 Environment:
   ANDROID_SERIAL   Target adb device serial (default: auto-detect USB device)
@@ -24,6 +28,7 @@ EOF
 SERIAL="${ANDROID_SERIAL:-}"
 IPA=""
 APP_GROUP=""
+DESCRIBE=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -31,6 +36,10 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "error: --app-group requires an ID" >&2; exit 2; }
       APP_GROUP="$2"
       shift 2
+      ;;
+    --describe)
+      DESCRIBE=1
+      shift
       ;;
     -h|--help)
       usage
@@ -56,6 +65,10 @@ done
 
 [ -n "$IPA" ] || { usage >&2; exit 2; }
 [ -f "$IPA" ] || { echo "error: file not found: $IPA" >&2; exit 1; }
+
+if [ "$DESCRIBE" = 1 ]; then
+  exec python3 "$(dirname "$0")/ipa-preflight.py" "$IPA" --describe
+fi
 
 command -v adb >/dev/null 2>&1 || {
   echo "error: adb is not on PATH: install Android platform-tools" >&2

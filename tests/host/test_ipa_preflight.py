@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise install-ipa.sh without a device."""
 
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -388,6 +389,78 @@ class Preflight(unittest.TestCase):
     def test_truncated(self):
         self.check(thin()[:-1], 1)
         self.check(fat((ARM64, thin()))[:-1], 1)
+
+
+class Describe(unittest.TestCase):
+    """Read-only structural parsing of App Store (and developer) IPAs."""
+
+    def describe(self, executable, encryption=True, fat_binary=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            ipa = Path(tmp) / "Describe.ipa"
+            blob = fat((ARM, thin(0).ljust(28, b"\0")), (ARM64, executable)) if fat_binary else executable
+            info = dict(CFBundleIdentifier="dev.describe", CFBundleDisplayName="Describe",
+                        CFBundleShortVersionString="4.0", CFBundleVersion="40",
+                        MinimumOSVersion="16.0", CFBundleExecutable="Describe",
+                        CFBundleSupportedPlatforms=["iPhoneOS"], UIDeviceFamily=[1, 2],
+                        UIBackgroundModes=["audio"], UIRequiredDeviceCapabilities=["arm64"])
+            with zipfile.ZipFile(ipa, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr("Payload/Describe.app/Info.plist", plistlib.dumps(info))
+                z.writestr("Payload/Describe.app/Describe", blob)
+            result = subprocess.run([sys.executable, INSTALL.with_name("ipa-preflight.py"),
+                                     ipa, "--describe"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_store_encrypted_is_reported_not_decrypted(self):
+        report = self.describe(thin(1))
+        self.assertTrue(report["store_encrypted"])
+        self.assertEqual(report["verdict"], "app-store-encrypted")
+        self.assertEqual(report["slices"][0]["encryption"][0]["cryptid"], 1)
+        self.assertTrue(report["has_arm64"])
+
+    def test_unencrypted_is_parseable(self):
+        report = self.describe(thin(0))
+        self.assertFalse(report["store_encrypted"])
+        self.assertEqual(report["verdict"], "parseable")
+
+    def test_bundle_metadata(self):
+        report = self.describe(thin(0))
+        self.assertEqual(report["bundle_id"], "dev.describe")
+        self.assertEqual(report["minimum_os"], "16.0")
+        self.assertEqual(report["platforms"], ["iPhoneOS"])
+        self.assertEqual(report["device_family"], [1, 2])
+        self.assertEqual(report["background_modes"], ["audio"])
+        self.assertEqual(report["required_capabilities"], ["arm64"])
+
+    def test_arm64e_arch_and_no_encryption_command(self):
+        # LC_BUILD_VERSION-based arm64e slice with no encryption command at all.
+        build = struct.pack("<II6I", 0x32, 32, 2, (17 << 16), (18 << 16), 0, 0, 0)
+        header = struct.pack("<8I", 0xFEEDFACF, ARM64, 0x80000002, 2, 1, len(build), 0, 0)
+        report = self.describe(header + build)
+        self.assertEqual(report["slices"][0]["arch"], "arm64e")
+        self.assertFalse(report["store_encrypted"])
+
+    def test_universal_binary_slices(self):
+        report = self.describe(thin(0), fat_binary=True)
+        arches = [s["arch"] for s in report["slices"]]
+        self.assertIn("arm64", arches)
+        self.assertTrue(report["has_arm64"])
+
+    def test_installer_describe_needs_no_device(self):
+        # The --describe entry point must parse without adb and without installing.
+        with tempfile.TemporaryDirectory() as tmp:
+            ipa = Path(tmp) / "D.ipa"
+            info = dict(CFBundleIdentifier="dev.d", CFBundleExecutable="D", CFBundleVersion="1")
+            with zipfile.ZipFile(ipa, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr("Payload/D.app/Info.plist", plistlib.dumps(info))
+                z.writestr("Payload/D.app/D", thin(0))
+            # No adb stub in this temp dir; --describe must not need one.
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], ANDROID_SERIAL="")
+            result = subprocess.run(["/bin/bash", str(INSTALL), "--describe", str(ipa)],
+                                    env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["bundle_id"], "dev.d")
+        self.assertNotIn("adb", result.stderr)
 
 
 if __name__ == "__main__":
