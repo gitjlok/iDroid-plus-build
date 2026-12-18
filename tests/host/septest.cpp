@@ -306,6 +306,41 @@ int main() {
     check(!sep.art_accept(next, a.manifest), "Enclave 拒绝重复 ART（防重放）");
   }
 
+  // AppleKeyStore keybag 状态机与 DER 状态字典。
+  {
+    Keybag kb;
+    check(kb.lock_state() == 6, "锁状态含无密码位与启动解锁位");
+    check(kb.device_state_sls() == 3, "设备状态 sls=3 表示无密码");
+    check(!is_per_user_bag(0) && !is_per_user_bag(0xfffffffdULL) && is_per_user_bag(0xfffffffcULL),
+          "per-user 句柄边界正确（< -3）");
+
+    check(kb.unlock(false) == kOk && !kb.locked(), "无密码设备空密码解锁成功");
+    check(kb.lock(0) == kOk && kb.locked(), "设备句柄锁屏成功");
+    check(kb.unlock(true) == kOk && !kb.locked(), "有密码输入解锁清除 latch");
+    check(kb.lock(0xfffffffcULL) == kAksNotFound, "per-user 句柄锁屏返回 NotFound");
+
+    // DER 字节与权威实现对齐（sls=3 的 10 字段字典）。
+    // 每个 SEQUENCE = tag(1)+len(1)+ UTF8(2+kl) + INTEGER(2+1)，内容长度 kl+5。
+    uint8_t der[160];
+    size_t n = encode_device_state(der, sizeof der, 3);
+    static const uint8_t expect[] = {
+        0x31, 0x63,
+        0x30,0x07,0x0c,0x02,'s','s',0x02,0x01,0x04,
+        0x30,0x08,0x0c,0x03,'s','l','s',0x02,0x01,0x03,
+        0x30,0x07,0x0c,0x02,'s','b',0x02,0x01,0x00,
+        0x30,0x08,0x0c,0x03,'s','f','a',0x02,0x01,0x00,
+        0x30,0x08,0x0c,0x03,'s','g','s',0x02,0x01,0x00,
+        0x30,0x08,0x0c,0x03,'s','a','s',0x02,0x01,0x00,
+        0x30,0x09,0x0c,0x04,'s','g','p','e',0x02,0x01,0x00,
+        0x30,0x09,0x0c,0x04,'s','r','c','d',0x02,0x01,0x00,
+        0x30,0x08,0x0c,0x03,'s','m','s',0x02,0x01,0x00,
+        0x30,0x07,0x0c,0x02,'b','h',0x02,0x01,0x00,
+    };
+    check(n == sizeof expect && memcmp(der, expect, n) == 0,
+          "设备状态 DER 字节与权威实现一致");
+    check(encode_device_state(der, 8, 3) <= 8, "小缓冲编码不越界");
+  }
+
   printf("SEP_TESTS_DONE failures=%d\n", failures);
   return failures ? 1 : 0;
 }

@@ -529,6 +529,10 @@ static void sep_random(uint8_t* dst, size_t len) {
   sep_enclave().rng().generate(dst, len);
 }
 
+// 无密码设备 keybag 状态：selector 0/8/9/14/23/32 共用，锁屏 latch 需跨线程保护。
+static std::mutex g_keybag_lock;
+static sep::Keybag g_keybag;
+
 int add_node(const Value& v, int parent) {
   int idx = static_cast<int>(g_nodes.size());
   g_nodes.emplace_back();
@@ -4250,6 +4254,37 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // has been unlocked since boot 4. A phone without a passcode: its keybag is open
         // from boot on (what waits for "first unlock" goes ahead).
         oscal[0] = 2 | 4;
+      } else if (cls == "AppleKeyStore" && selector == 0) {
+        // aks_keybag_init / 打开握手：成功、无输出（与公开的 AppleKeyStore 兼容层一致）。
+        scalar_out = 0;
+        inband_out = 0;
+      } else if (cls == "AppleKeyStore" && selector == 14 && scalar_out >= 1) {
+        // aks_get_system -> 系统 keybag handle 0（keybagd 不需要 systembag.kb）。
+        oscal[0] = sep::kDeviceHandle;
+      } else if (cls == "AppleKeyStore" && (selector == 8 || selector == 32)) {
+        // aks_lock_device(device)/aks_lock_device_now：无密码设备只记录 latch，不影响解封。
+        if (scalars.size() != 1 || scalar_out != 0) { out.ret = kIOReturnBadArgument; return true; }
+        {
+          std::lock_guard<std::mutex> hold(g_keybag_lock);
+          out.ret = g_keybag.lock(scalars[0]);
+        }
+        if (out.ret) return true;
+      } else if (cls == "AppleKeyStore" && selector == 9) {
+        // aks_unlock_device(device, pwd, len)：无密码设备空密码也成功；带密码输入清 latch。
+        {
+          std::lock_guard<std::mutex> hold(g_keybag_lock);
+          out.ret = g_keybag.unlock(!inband.empty() || (scalars.size() >= 3 && scalars[1] && scalars[2]));
+        }
+        scalar_out = 0;
+        if (out.ret) return true;
+      } else if (cls == "AppleKeyStore" && selector == 23) {
+        // aks_get_bag_uuid -> 稳定派生的 16 字节公共元数据（非密钥）。
+        constexpr size_t kUuidSize = 16;
+        if (inband_out < kUuidSize) { out.ret = kIOReturnNoSpace; return true; }
+        uint8_t uuid[kUuidSize];
+        sep::service_hash(sep_device_root(), sep::kSvcSks, uuid);
+        inband_out = kUuidSize;
+        memcpy(obytes.data(), uuid, kUuidSize);
       } else if (cls == "AppleKeyStore" && selector == 10 && !inband.empty() && inband.size() <= 64) {
         // aks_wrap_key(key, class, handle) -> wrapped key, class. 软件 SEP：用设备根派生的
         // 流密钥加密 key，并把保护类、密钥标识与 MAC 一起封入；只有同一设备、同一保护类、

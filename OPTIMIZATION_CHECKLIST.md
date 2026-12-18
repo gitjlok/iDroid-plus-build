@@ -19,6 +19,7 @@
 - [x] 已构建并发布 `v0.10.3` APK（versionCode 990，iOS/iPadOS 流畅度与降低突然卡顿优化，SHA-256 `265c34bdb93025a7cadd6e2034408c3c69c68a528cfaf14c41a76f197b53c1f1`）
 - [x] 新增软件安全隔区（SEP）核心 `kernel/sep.h`：设备根 UID/GID 域分隔派生、HMAC-SHA256、CTR-DRBG、nonce 生命周期与带认证密钥封装；AppleKeyStore wrap/unwrap（selector 10/11）升级为认证封装并兼容旧格式，`AppleSEPManager` 加诊断埋点，新增 `septest` 主机测试
 - [x] 借鉴公开 SEP 端点资料补全语义：固定端点号、sepd/seprom/disc opcode 表、4CC 服务表、ART（防重放票据）DER 编解码与 HMAC 绑定及单调计数器防重放；原创 `Enclave` mailbox 交互模型（信箱事务→端点分发→结构化响应）；统一 SEP 随机源为单一 Enclave TRNG，`septest` 扩至约 45 项
+- [x] 补全 AppleKeyStore keybag/锁屏 selector：新增 0（握手）、14（系统 handle）、8/32（锁屏 latch）、9（无密码解锁）、23（bag UUID）分支，加入可单测 `Keybag` 状态机与完整 10 字段设备状态 DER 字典编码，句柄区分设备/per-user；已验证的 17/35 输出保持不变
 - [x] 显示、输入、相机、DNS、音频、IOKit、GPU 热点路径多轮对象池与缓冲复用优化（详见 `OPTIMIZATIONS.md`）
 - [x] 建立每 2 小时自动继续优化的定时任务，持续按本清单推进源码优化
 - [x] 减少启动动画与界面绘制路径的每帧分配：复用启动动画详情文本 `TextPaint` 与 `StaticLayout` 缓存；复用鼠标/触控板事件归一化坐标数组
@@ -97,3 +98,4 @@
 - 2026-12-18：按用户要求将 `v0.10.3`（versionCode 990，SHA-256 `265c34bdb93025a7cadd6e2034408c3c69c68a528cfaf14c41a76f197b53c1f1`）公开发布到 GitHub Release，附 `iDroid-plus-0.10.3.apk` 与 `.sha256` 校验文件。发布前核对最新构建：`build/apk/idroid.apk` 与 `/workspace/iDroid-plus-0.10.3.apk` 的 SHA-256 一致，条目时间均为最新一次打包（包含 macOS 新构建资产），版本 `0.10.3`/`990`，v2/v3 签名校验通过且证书 SHA-256 与原版一致。
 - 2026-12-18：新增软件安全隔区（SEP）核心 `kernel/sep.h`，语义层模拟设备根派生、安全随机源、nonce 生命周期与带认证密钥封装；AppleKeyStore wrap/unwrap（selector 10/11）改用认证封装（兼容旧 `IDKW` 与只够旧大小的缓冲），`AppleSEPManager` 拆出通配零填充并加 missing 诊断埋点，iOS 27 精确 selector 不臆造、留待真机日志收敛。验证：新增 `septest` 24 项主机测试全部通过，`akstest`/`acmtest` 通过，Python 主机测试 43 项、GPU 帧率测试 18 项（1 项设备测试跳过）、翻译测试 7 项与翻译资源检查通过，`build/kernel-check` 与 `build/android` 两套 ikernel 构建通过，`scripts/test-host.sh build` 全部主机测试二进制交叉构建通过。
 - 2026-12-18：继续贴近原生 SEP 硬件结构：借鉴公开端点逆向资料常量化 `sepd`/`disc`/`krnl`/`seprom` 固定端点与控制/SEPROM/发现 opcode、4CC 服务表；完整实现 ART 防重放票据 DER 编解码与 GID-HMAC 绑定、单调计数器防重放；原创 `Enclave` mailbox 交互模型复刻「信箱事务→端点分发→结构化响应」；全系统随机源统一为单一 Enclave TRNG（种子混入真机熵），AKS 封装熵与 ACM 上下文标识均从它取值。`septest` 扩至约 45 项。验证：`septest` 约 45 项、`akstest`、`acmtest` 全部通过，Python 主机测试 43 项、GPU 帧率测试 18 项（1 项设备测试跳过）、翻译测试 7 项与翻译资源检查通过，两套 ikernel 与 `scripts/test-host.sh build` 交叉构建通过。
+- 2026-12-18：补全 AppleKeyStore keybag 与锁屏 selector：selector 0 握手、14 系统 handle、8/32 锁屏 latch、9 无密码解锁、23 bag UUID 从通配零填充改为真实语义；新增可单测 `Keybag` 状态机、10 字段设备状态 DER 字典编码与 per-user 句柄边界，扩展 `iokittest` 与 `septest`（约 55 项），已验证的 17/35 单字段 `sls=3` 输出保持不变。验证：`septest` 约 55 项、`akstest`、`acmtest` 通过，Python 43 项、GPU 18 项（1 项设备测试跳过）、翻译 7 项与资源检查通过，两套 ikernel 与 `scripts/test-host.sh build` 交叉构建通过。

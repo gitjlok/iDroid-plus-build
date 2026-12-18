@@ -1155,6 +1155,40 @@ static void test_keystore() {
   expect("AppleKeyStore extended device state", call(35, 4096, &p35), 0);
   expect("AppleKeyStore extended device state is sls=3", inbandFrom(p35) == sls, 1);
   expect("AppleKeyStore selectors 17 and 35 reply alike", inbandFrom(p17) == inbandFrom(p35), 1);
+
+  // selector 0 握手：成功、无输出；selector 14 系统 handle = 0。
+  {
+    std::string p;
+    expect("AppleKeyStore selector 0 handshake", call(0, 64, &p), 0);
+    expect("AppleKeyStore selector 0 no output", inbandFrom(p).size(), 0);
+    auto sys = call_method(conn, 14, {}, nullptr, 0, 0, 1);
+    expect("AppleKeyStore selector 14 system handle", sys.ret, 0);
+    // 系统标量输出为 handle 0。
+    // 布局：u32 inband_len(0) + u32 scalar_out(1) + u64 handle。
+    uint64_t h = ~0ull;
+    if (sys.payload.size() >= 16) memcpy(&h, sys.payload.data() + 8, 8);
+    expect("AppleKeyStore selector 14 handle is zero", h, 0);
+  }
+  // selector 23 bag UUID：16 字节稳定公共元数据。
+  {
+    std::string p;
+    expect("AppleKeyStore selector 23 bag uuid", call(23, 64, &p), 0);
+    expect("AppleKeyStore selector 23 uuid length", inbandFrom(p).size(), 16);
+    std::string p2;
+    call(23, 64, &p2);
+    expect("AppleKeyStore selector 23 uuid stable", inbandFrom(p) == inbandFrom(p2), 1);
+    expect("AppleKeyStore selector 23 short buffer", call(23, 4, &p) != 0, 1);
+  }
+  // selector 8/32 lock 与 9 unlock：无密码设备成功，per-user 句柄 NotFound。
+  {
+    std::string p;
+    expect("AppleKeyStore selector 8 lock", call(8, 0, &p), 0);
+    expect("AppleKeyStore selector 32 lock now", call(32, 0, &p), 0);
+    expect("AppleKeyStore selector 9 unlock empty passcode", call(9, 0, &p), 0);
+    // per-user 句柄（0xfffffffc = -4）锁屏应返回 kIOReturnNotFound。
+    const int32_t r = call_method(conn, 8, {0xfffffffcULL}, nullptr, 0, 0).ret;
+    expect("AppleKeyStore selector 8 per-user handle not found", r, static_cast<int32_t>(0xe00002f0));
+  }
 }
 
 static void test_surface_copyout() {

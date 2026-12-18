@@ -129,7 +129,8 @@
 - 实现 ART（Anti-Replay Ticket）的 DER 编解码：`seputil --art get` 的结构（计数器、manifest 摘要、可选 sleep 摘要、可选恢复 nonce、子计数器 SET）与 HMAC-SHA256 绑定；票据由设备 GID 派生密钥签名，未持有设备根者无法伪造，并提供计数器单调递增 + manifest 匹配的防重放校验。这部分是对公开结构的完整软件实现，不涉及 Apple 固件或证明链。
 - **原创的 mailbox 交互模型**（公开资料只有 opcode 常量、没有可搬的实现）：`Enclave` 类模拟真实 SEP 作为独立协处理器的「信箱事务 → 按端点分发 → 结构化响应」流程，持有单一设备根、TRNG、nonce 与 ART 状态；`transact(endpoint, op, in, out)` 复刻 sepd/seprom/disc 三个端点的分发语义，服务指纹由设备根稳定派生。
 - 统一随机源：全系统一个软件 Enclave 实例，其 TRNG（DRBG 种子混入真机熵）作为唯一 SEP 随机出口；AppleKeyStore 密钥封装熵与 AppleCredentialManager 上下文标识统一从它取值，与真实 SEP「单一 TRNG」的硬件结构一致。
-- 新增主机测试 `tests/host/septest.cpp`（约 45 项）：HMAC、根密钥稳定性与域分隔、DRBG 确定性与流式一致性、nonce 生命周期、认证封装往返/篡改检测/跨类与跨设备隔离、4CC 与端点编号、服务指纹稳定性、ART 编解码往返/篡改检测/跨设备隔离/防重放、mailbox 端点分发（NOP、安全模式、自检稳定性、SEPROM ping/random、发现 advertise/expose、ART 安装与防重放推进）。
+- 补全 AppleKeyStore 的 keybag 状态与锁屏 selector（编号与语义来自 UniXNU/AppleKeyStoreState 等公开资料）：selector 0 握手无输出、selector 14 返回系统 keybag handle 0、selector 8/32 锁屏 latch、selector 9 空密码设备解锁、selector 23 返回稳定派生的 16 字节 bag UUID；加入可单测的 `Keybag` 状态机与完整 10 字段设备状态 DER 字典编码（`ss=4`、`sls=3` 等），句柄语义区分设备键袋与 per-user 键袋（`< -3` 返回 NotFound）。已验证的 selector 17/35 单字段 `sls=3` 输出保持不变，避免破坏 SpringBoard 无密码判定。
+- 新增主机测试 `tests/host/septest.cpp`（约 55 项）：HMAC、根密钥稳定性与域分隔、DRBG 确定性与流式一致性、nonce 生命周期、认证封装往返/篡改检测/跨类与跨设备隔离、4CC 与端点编号、服务指纹稳定性、ART 编解码往返/篡改检测/跨设备隔离/防重放、mailbox 端点分发（NOP、安全模式、自检稳定性、SEPROM ping/random、发现 advertise/expose、ART 安装与防重放推进）、keybag 锁状态与锁屏/解锁、per-user 句柄边界、设备状态 DER 字节与权威实现一致。
 
 ### Apple ID 与苹果配套服务（实验性）
 

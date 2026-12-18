@@ -632,4 +632,73 @@ class Enclave {
   Art art_seen_{};     // 已接受的最高票据（防重放水位）
 };
 
+// ---- AppleKeyStore keybag 状态机（可单测）----------------------------------------------------
+// 语义来自 UniXNU/AppleKeyStoreState 与公开 iOS 资料。本环境是「无密码、已从启动解锁」的设备：
+//   selector 0 握手成功无输出；selector 14 返回系统 keybag handle 0；
+//   selector 7 返回锁定状态位（bit2=unlocked since boot，bit1=no passcode）；
+//   selector 17/35 返回 DER SET{ SEQ{ UTF8 key, INTEGER value }... }，ss=4、sls=3(no passcode)；
+//   selector 8/32 lock、9 unlock：无密码设备不设真实口令，锁屏 latch 只做参数校验并成功返回。
+// 句柄语义：0..-3 设备键袋；< -3 为 per-user 会话键袋（本环境无此键袋，返回 NotFound）。
+
+constexpr int32_t kAksNotPermitted = static_cast<int32_t>(0xe00002e2);
+constexpr int32_t kAksNotFound = static_cast<int32_t>(0xe00002f0);
+constexpr uint32_t kDeviceHandle = 0;
+constexpr int32_t kPerUserBagBoundary = -3;  // handle < -3 即 per-user
+
+inline bool is_per_user_bag(uint64_t raw_handle) {
+  uint32_t low = static_cast<uint32_t>(raw_handle);
+  int32_t bag = 0;
+  memcpy(&bag, &low, sizeof bag);
+  return bag < kPerUserBagBoundary;
+}
+
+// 编码 aks_get_(extended_)device_state 的完整 DER 字典。sls 为锁状态；返回字节数。
+inline size_t encode_device_state(uint8_t* out, size_t cap, uint32_t sls) {
+  struct Entry { const char* key; uint32_t value; };
+  const Entry entries[] = {
+      {"ss", 4}, {"sls", sls}, {"sb", 0}, {"sfa", 0}, {"sgs", 0},
+      {"sas", 0}, {"sgpe", 0}, {"srcd", 0}, {"sms", 0}, {"bh", 0},
+  };
+  size_t n = 0;
+  auto put = [&](uint8_t b) { if (n < cap) out[n++] = b; };
+  // 先算内容总长（每个 SEQUENCE = 2 + keylen + 2 + 1）。
+  size_t total = 0;
+  for (const auto& e : entries) total += 4 + strlen(e.key) + 3;  // seq hdr(2)+utf8 hdr(2)+key+int hdr(2)+val(1)
+  put(0x31);  // SET
+  if (total < 0x80) put(static_cast<uint8_t>(total));
+  else { put(0x81); put(static_cast<uint8_t>(total)); }
+  for (const auto& e : entries) {
+    const size_t kl = strlen(e.key);
+    put(0x30); put(static_cast<uint8_t>(4 + kl + 1));  // SEQUENCE: utf8(2+kl) + int(2+1)
+    put(0x0c); put(static_cast<uint8_t>(kl));
+    for (size_t i = 0; i < kl; ++i) put(static_cast<uint8_t>(e.key[i]));
+    put(0x02); put(1);
+    put(static_cast<uint8_t>(e.value > 0x7f ? 0 : e.value));  // 本环境值均为 0..4
+  }
+  return n;
+}
+
+class Keybag {
+ public:
+  // 无密码设备：无密码位(2) + 自启动解锁位(4)。
+  uint64_t lock_state() const { return 2 | 4; }
+  uint32_t device_state_sls() const { return 3; }  // 3 = no passcode
+
+  // selector 9：无密码设备即使空密码解锁也成功；有密码输入则清除 latch。
+  int32_t unlock(bool has_passcode) {
+    if (has_passcode) locked_ = false;
+    return kOk;  // 无密码设备：MKBUnlockDevice(NULL,NULL) 也成功
+  }
+  // selector 8/32：无密码设备锁屏只做记录，不影响 key wrapping；per-user 句柄不支持。
+  int32_t lock(uint64_t handle) {
+    if (is_per_user_bag(handle)) return kAksNotFound;
+    locked_ = true;
+    return kOk;
+  }
+  bool locked() const { return locked_; }
+
+ private:
+  bool locked_ = false;
+};
+
 }  // namespace idroid::sep
