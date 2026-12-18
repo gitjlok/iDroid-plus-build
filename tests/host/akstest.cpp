@@ -466,8 +466,17 @@ int main() {
 
     auto cup_blob = craft_blob(10, make_ed_with_acl(cup_acl), 0x38);
     const auto cup_enc = make_dict({{"o", der_str("oe")}, {"rk", cup_blob}, {"d", der_data(symkey)}});
-    check(ref_key_method(test_root(), 0, cup_enc.data(), cup_enc.size(), out) == kReturnPolicyError,
-          "encrypt on blob with passcode-protected decrypt ACL is refused with kReturnPolicyError");
+    check(ref_key_method(test_root(), 0, cup_enc.data(), cup_enc.size(), out) == kReturnSuccess,
+          "encrypt follows oe and is not blocked by od's passcode constraint");
+    {
+      uint8_t cup_id_raw[kRefKeyIdSize];
+      memset(cup_id_raw, 0x38, sizeof cup_id_raw);
+      std::vector<uint8_t> cup_cipher;
+      seal_payload(test_root(), 10, cup_id_raw, {symkey.data(), symkey.size()}, cup_cipher);
+      const auto cup_dec = make_dict({{"o", der_str("od")}, {"rk", cup_blob}, {"d", cup_cipher}});
+      check(ref_key_method(test_root(), 0, cup_dec.data(), cup_dec.size(), out) == kReturnPolicyError,
+            "decrypt on cup-protected ACL is refused while no passcode is set");
+    }
 
     const auto od_only_ed = make_ed_with_acl(make_dict({{"od", der_bool(true)}}));
     for (const char* op : {"ocwe", "ocww"}) {
@@ -526,6 +535,81 @@ int main() {
       check(ref_key_method(test_root(), 0, bad_cls_del.data(), bad_cls_del.size(), out) == kReturnDecodeError,
             "out-of-range key_class in ref-key blob returns kReturnDecodeError");
     }
+  }
+
+  // 6c. Passcode-backed ACL constraints (cup / cpo DeviceOwnerAuthentication) become usable
+  //     once a passcode is set and the keybag is unlocked; locked or passcode-less devices
+  //     refuse them; biometric/companion/app-password constraints stay refused.
+  {
+    auto create_acl = [&](const std::vector<uint8_t>& acl, bool set, bool unlocked,
+                          std::vector<uint8_t>& blob_out) {
+      const auto req = make_dict({
+          {"o", der_str("oc")},
+          {"bc", der_num(10)},
+          {"kt", der_num(0)},
+          {"ed", make_ed_with_acl(acl)},
+      });
+      return ref_key_method(test_root(), 0, req.data(), req.size(), blob_out, fixed_rng, set, unlocked);
+    };
+    const std::vector<uint8_t> symkey2 = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6};
+    for (const auto& [label, acl] : std::vector<std::pair<const char*, std::vector<uint8_t>>>{
+             {"cup", cup_acl}, {"cpo (DeviceOwnerAuthentication)", cpo_acl}}) {
+      std::vector<uint8_t> blob;
+      check(create_acl(acl, true, true, blob) == kReturnSuccess,
+            (std::string("create succeeds for ") + label + " while unlocked").c_str());
+      check(create_acl(acl, false, true, out) == kReturnPolicyError,
+            (std::string("create refused without passcode for ") + label).c_str());
+      check(create_acl(acl, true, false, out) == kReturnPolicyError,
+            (std::string("create refused while locked for ") + label).c_str());
+      const auto enc = make_dict({{"o", der_str("oe")}, {"rk", blob}, {"d", der_data(symkey2)}});
+      std::vector<uint8_t> cipher;
+      check(ref_key_method(test_root(), 0, enc.data(), enc.size(), cipher, fixed_rng, true, true) ==
+                kReturnSuccess,
+            (std::string("encrypt succeeds for ") + label + " while unlocked").c_str());
+      const auto dec = make_dict({{"o", der_str("od")}, {"rk", blob}, {"d", cipher}});
+      DerView recovered;
+      check(ref_key_method(test_root(), 0, dec.data(), dec.size(), out, fixed_rng, true, true) ==
+                    kReturnSuccess &&
+                read_exact_tlv({out.data(), out.size()}, kTagOctet, recovered) &&
+                recovered.len == symkey2.size() &&
+                memcmp(recovered.data, symkey2.data(), symkey2.size()) == 0,
+            (std::string("decrypt round-trips for ") + label + " while unlocked").c_str());
+      check(ref_key_method(test_root(), 0, dec.data(), dec.size(), out, fixed_rng, true, false) ==
+                kReturnPolicyError,
+            (std::string("decrypt refused while locked for ") + label).c_str());
+      const auto del = make_dict({{"o", der_str("odel")}, {"rk", blob}});
+      check(ref_key_method(test_root(), 0, del.data(), del.size(), out, fixed_rng, true, true) ==
+                kReturnSuccess,
+            (std::string("delete succeeds for ") + label + " while unlocked").c_str());
+      // odel 本身是无约束的 BOOLEAN true：锁屏状态不阻止删除。
+      check(ref_key_method(test_root(), 0, del.data(), del.size(), out, fixed_rng, true, false) ==
+                kReturnSuccess,
+            (std::string("unconstrained delete still allowed while locked for ") + label).c_str());
+    }
+    // odel 带 cup 约束：解锁时允许删除，锁屏时拒绝。
+    {
+      std::vector<uint8_t> blob;
+      check(create_acl(odel_cup_acl, true, true, blob) == kReturnSuccess,
+            "create succeeds for odel cup constraint while unlocked");
+      const auto del = make_dict({{"o", der_str("odel")}, {"rk", blob}});
+      check(ref_key_method(test_root(), 0, del.data(), del.size(), out, fixed_rng, true, false) ==
+                kReturnPolicyError,
+            "delete refused by cup constraint while locked");
+      check(ref_key_method(test_root(), 0, del.data(), del.size(), out, fixed_rng, true, true) ==
+                kReturnSuccess,
+            "delete allowed by cup constraint once unlocked");
+    }
+    const auto bio_policy = make_dict({
+        {"oe", der_bool(true)},
+        {"od", make_dict({{"cpo", der_str("DeviceOwnerAuthenticationWithBiometrics")}})},
+        {"odel", der_bool(true)},
+    });
+    check(create_acl(bio_policy, true, true, out) == kReturnPolicyError,
+          "DeviceOwnerAuthenticationWithBiometrics stays refused with passcode unlocked");
+    check(create_acl(bio_acl, true, true, out) == kReturnPolicyError,
+          "biometric ACL stays refused with passcode unlocked");
+    check(create_acl(cob_acl, true, true, out) == kReturnPolicyError,
+          "companion ACL stays refused with passcode unlocked");
   }
 
   // 6b. Duplicate DER keys and conflicting "ed"/"ad" aliases are rejected at every layer

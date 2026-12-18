@@ -273,10 +273,60 @@ inline void write_dict(std::vector<uint8_t>& out, std::vector<std::vector<uint8_
   write_tlv(out, kTagSet, body.data(), body.size());
 }
 
-// ---- ACL policy enforcement (no passcode, no biometry) -------------------------------------
+// ---- ACL policy enforcement (passcode-backed constraints only; no biometry) ----------------
 
 inline bool is_supported_acl_op(DerView k) {
   return str_eq(k, "dacl") || str_eq(k, "oe") || str_eq(k, "od") || str_eq(k, "odel");
+}
+
+// Evaluates one ACL operation entry: either a BOOLEAN grant, or a SET dictionary of
+// constraints that must all hold:
+//   "cup": BOOLEAN — device passcode required (true) or not (false);
+//   "cpo": UTF8 policy name — only DeviceOwnerAuthentication (biometrics fall back to the
+//          passcode on this device); WithBiometrics/WithWatch are unavailable here.
+// Both passcode-backed constraints need a passcode set and the keybag unlocked; otherwise the
+// entry is unsatisfied (kReturnPolicyError). "cbio" (biometry), "cob" (paired Watch) and
+// "prp" (application password) are not modeled and stay unsatisfied, as do unknown keys.
+// `valid` reports whether the entry is structurally a BOOLEAN or a constraint dictionary.
+inline bool acl_entry_allows(DerView v, bool passcode_set, bool passcode_unlocked, bool& valid) {
+  valid = true;
+  bool b = false;
+  if (read_bool(v, b)) return b;
+  DerView body;
+  if (!read_exact_tlv(v, kTagSet, body) || !dict_validate(v)) {
+    valid = false;
+    return false;
+  }
+  const bool pass_ok = passcode_set && passcode_unlocked;
+  bool ok = true;
+  dict_walk(v, [&](DerView k, DerView cv) {
+    if (str_eq(k, "cup")) {
+      bool need = false;
+      if (!read_bool(cv, need)) {
+        valid = false;
+        return true;
+      }
+      if (need && !pass_ok) ok = false;
+      return true;
+    }
+    if (str_eq(k, "cpo")) {
+      bool need = false;
+      if (read_bool(cv, need)) {
+        if (need && !pass_ok) ok = false;
+        return true;
+      }
+      DerView policy;
+      if (read_exact_tlv(cv, kTagUtf8, policy) && str_eq(policy, "DeviceOwnerAuthentication")) {
+        if (!pass_ok) ok = false;
+        return true;
+      }
+      ok = false;  // WithBiometrics / WithWatch 等：本设备不可用
+      return true;
+    }
+    ok = false;  // cbio / cob / prp / 未知约束
+    return true;
+  });
+  return ok;
 }
 
 // Validates a keybag protection class before use. Rejects values outside 32-bit unsigned range.
@@ -307,10 +357,15 @@ inline bool find_external_data(DerView dict, DerView& out_ed) {
 
 // Checks whether `ed` (the external_data DER dictionary attached to a ref-key) permits `op`.
 // Absent or empty `acl` is unconstrained (matching SecAccessControl's empty-ACL default).
-// A non-empty `acl` must grant at least one supported operation ("dacl", "oe", "od", "odel")
-// with BOOLEAN true; metadata alone (e.g. only "prp": false), unsupported operation keys, or
-// non-true constraints are refused with kReturnPolicyError.
-inline int32_t check_acl(DerView ed, const char* op) {
+// A non-empty `acl` must name at least one supported operation ("dacl", "oe", "od", "odel")
+// whose entry is allowed (BOOLEAN true or all constraints in a dictionary satisfied); metadata
+// alone (e.g. only "prp": false), unsupported operation keys, malformed entries, or unsatisfied
+// constraints are refused with kReturnPolicyError. With `op == nullptr` (key creation) every
+// operation entry must be allowed in the current keybag state; with an operation only the
+// selected entry (or "dacl" when the operation is not named) must be allowed, while other
+// entries are still validated structurally.
+inline int32_t check_acl(DerView ed, const char* op, bool passcode_set = false,
+                         bool passcode_unlocked = true) {
   if (!ed.data) return kReturnSuccess;
   // aks_params_set_data wraps external_data as an OCTET STRING containing the DER plist dict.
   DerView dict = ed;
@@ -327,7 +382,9 @@ inline int32_t check_acl(DerView ed, const char* op) {
   bool has_prp = false;
   bool has_prp_true = false;
   bool bad_prp = false;
-  bool has_unsupported_or_false = false;
+  bool structure_bad = false;
+  bool denied = false;
+  bool unknown_key = false;
   size_t op_entries = 0;
   DerView op_constraint{};
   DerView dacl_constraint{};
@@ -340,29 +397,37 @@ inline int32_t check_acl(DerView ed, const char* op) {
       else if (req) has_prp_true = true;
       return true;
     }
-    ++op_entries;
     if (!is_supported_acl_op(k)) {
-      has_unsupported_or_false = true;
+      unknown_key = true;
       return true;
     }
-    bool b = false;
-    if (!read_bool(v, b) || !b) has_unsupported_or_false = true;
-    if (op && str_eq(k, op)) op_constraint = v;
-    if (str_eq(k, "dacl")) dacl_constraint = v;
+    ++op_entries;
+    bool valid = true;
+    const bool allowed = acl_entry_allows(v, passcode_set, passcode_unlocked, valid);
+    if (!valid) structure_bad = true;
+    if (op) {
+      if (str_eq(k, op)) op_constraint = v;
+      if (str_eq(k, "dacl")) dacl_constraint = v;
+      return true;
+    }
+    if (!allowed) denied = true;  // 创建阶段：每个操作条目都须在当前状态下可用
     return true;
   });
 
   if (bad_prp) return kReturnPolicyInvalid;
-  if (has_prp_true || has_unsupported_or_false) return kReturnPolicyError;
-  // Empty acl ({}) is unconstrained; a non-empty acl with only metadata (e.g. prp: false)
-  // and no operation grants permits nothing.
+  if (has_prp_true || unknown_key) return kReturnPolicyError;
   if (op_entries == 0) return has_prp ? kReturnPolicyError : kReturnSuccess;
-  if (!op) return kReturnSuccess;
+  if (!op) {
+    if (structure_bad || denied) return kReturnPolicyError;
+    return kReturnSuccess;
+  }
+  if (structure_bad) return kReturnPolicyError;
 
   DerView chosen = op_constraint.data ? op_constraint : dacl_constraint;
-  bool allowed = false;
-  if (!chosen.data || !read_bool(chosen, allowed) || !allowed) return kReturnPolicyError;
-  return kReturnSuccess;
+  if (!chosen.data) return kReturnPolicyError;
+  bool valid = true;
+  const bool allowed = acl_entry_allows(chosen, passcode_set, passcode_unlocked, valid);
+  return (valid && allowed) ? kReturnSuccess : kReturnPolicyError;
 }
 
 // ---- ref-key blob and cipher envelope helpers ----------------------------------------------
@@ -427,7 +492,7 @@ inline int32_t build_ref_key_blob(int64_t key_class, int64_t key_type, DerView e
   if (key_type != kKeyTypeSym) return kReturnUnsupported;
   if (int32_t r = check_key_class(key_class, kReturnBadArgument, passcode_set, passcode_unlocked))
     return r;
-  if (int32_t r = check_acl(ed, nullptr)) return r;
+  if (int32_t r = check_acl(ed, nullptr, passcode_set, passcode_unlocked)) return r;
   if (!rng(key_id_out, kRefKeyIdSize)) return kReturnError;
 
   uint8_t id_buf[kRefKeyIdFieldSize];
@@ -542,7 +607,7 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
       return kReturnBadArgument;
     ParsedRefKey rk;
     if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set, passcode_unlocked)) return r;
-    if (int32_t r = check_acl(rk.ed, "oe")) return r;
+    if (int32_t r = check_acl(rk.ed, "oe", passcode_set, passcode_unlocked)) return r;
     seal_payload(root, rk.key_class, rk.key_id, plain, out);
     return kReturnSuccess;
   }
@@ -552,7 +617,7 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
     if (!dict_find(req, "rk", rk_der) || !dict_find(req, "d", data_der)) return kReturnBadArgument;
     ParsedRefKey rk;
     if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set, passcode_unlocked)) return r;
-    if (int32_t r = check_acl(rk.ed, "od")) return r;
+    if (int32_t r = check_acl(rk.ed, "od", passcode_set, passcode_unlocked)) return r;
     return unseal_payload(root, rk, data_der, out);
   }
 
@@ -566,7 +631,7 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
     if (!find_external_data(req, ed_der)) return kReturnBadArgument;
     // Reject unsupported key types before ACL/RNG checks so kReturnUnsupported wins consistently.
     if (key_type != kKeyTypeSym) return kReturnUnsupported;
-    if (int32_t r = check_acl(ed_der, "oe")) return r;
+    if (int32_t r = check_acl(ed_der, "oe", passcode_set, passcode_unlocked)) return r;
 
     uint8_t key_id[kRefKeyIdSize];
     std::vector<uint8_t> blob_der, cipher_der;
@@ -591,7 +656,7 @@ inline int32_t ref_key_method(const sep::RootKeys& root, int32_t /*keybag_handle
     if (!dict_find(req, "rk", rk_der)) return kReturnBadArgument;
     ParsedRefKey rk;
     if (int32_t r = parse_ref_key_blob(rk_der, rk, passcode_set, passcode_unlocked)) return r;
-    if (int32_t r = check_acl(rk.ed, "odel")) return r;
+    if (int32_t r = check_acl(rk.ed, "odel", passcode_set, passcode_unlocked)) return r;
     return kReturnSuccess;
   }
 

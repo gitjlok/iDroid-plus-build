@@ -1869,6 +1869,116 @@ static void test_protected_key_lock_gate() {
   munmap(mem, 64);
 }
 
+// ref-key 的密码约束 ACL（cup / cpo DeviceOwnerAuthentication）经 AppleKeyStore selector 43
+// 的端到端行为：无密码拒绝创建；设置密码并解锁后创建、加解密成功；锁屏后访问被策略拒绝，
+// 解锁恢复；删除密码后再次拒绝。
+static void test_acl_passcode_gate() {
+  constexpr int32_t kPolicyError = static_cast<int32_t>(0xe007c008);
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleKeyStore</string></dict>");
+  put32(type, 0);
+  const uint64_t iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const uint64_t node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  const uint64_t conn = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  expect("acl gate: open AppleKeyStore", conn != ~0ull, 1);
+  if (conn == ~0ull) return;
+
+  using namespace aks;
+  auto der_s = [](const char* s) { std::vector<uint8_t> v; write_utf8(v, s); return v; };
+  auto der_i = [](int64_t n) { std::vector<uint8_t> v; write_int(v, n); return v; };
+  auto der_o = [](const uint8_t* p, size_t n) { std::vector<uint8_t> v; write_octet(v, p, n); return v; };
+  auto der_d = [](std::vector<std::pair<const char*, std::vector<uint8_t>>> kvs) {
+    std::vector<std::vector<uint8_t>> es;
+    for (const auto& kv : kvs)
+      es.push_back(make_dict_entry(kv.first, kv.second.data(), kv.second.size()));
+    std::vector<uint8_t> out;
+    write_dict(out, std::move(es));
+    return out;
+  };
+  const std::vector<uint8_t> bool_true = {0x01, 0x01, 0xff};
+  const auto cup_acl = der_d({{"oe", der_d({{"cup", bool_true}})},
+                              {"od", der_d({{"cup", bool_true}})},
+                              {"odel", bool_true}});
+  const auto cpo_acl = der_d({{"oe", der_d({{"cpo", der_s("DeviceOwnerAuthentication")}})},
+                              {"od", der_d({{"cpo", der_s("DeviceOwnerAuthentication")}})},
+                              {"odel", bool_true}});
+  auto make_create = [&](const std::vector<uint8_t>& acl) {
+    const auto ed = der_d({{"acl", acl}});
+    return der_d({{"o", der_s("oc")}, {"bc", der_i(10)}, {"kt", der_i(0)}, {"ed", ed}});
+  };
+  const auto cup_create = make_create(cup_acl);
+  const auto cpo_create = make_create(cpo_acl);
+
+  void* mem = alloc_guest_ool(64);
+  if (!mem) {
+    expect("acl gate: guest password buffer", 0, 1);
+    return;
+  }
+  const uint64_t pwd_addr = reinterpret_cast<uint64_t>(mem);
+  memcpy(mem, "123456", 6);
+  auto change_secret = [&](uint64_t old_addr, uint64_t old_len, uint64_t new_addr,
+                           uint64_t new_len) -> int32_t {
+    return call_method(conn, 15, {1, 0, 0, old_addr, old_len, new_addr, new_len, 0, 0, 0, 0},
+                       nullptr, 0, 0).ret;
+  };
+
+  // 无密码：cup/cpo 约束的创建被策略拒绝（与 akpu 的 NotFound 不同）。
+  expect("acl gate: cup create refused without passcode",
+         call_method(conn, 43, {0}, cup_create.data(), cup_create.size(), 1024).ret, kPolicyError);
+  expect("acl gate: cpo create refused without passcode",
+         call_method(conn, 43, {0}, cpo_create.data(), cpo_create.size(), 1024).ret, kPolicyError);
+
+  // 设置密码并解锁：两种约束均可创建，加解密往返成功。
+  expect("acl gate: set passcode", change_secret(0, 0, pwd_addr, 6), 0);
+  const uint8_t secret[16] = {'a', 'c', 'l', '_', 'k', 'e', 'y', '_', '1', '6', 'b', 'y', 't', 'e', 's', '!'};
+  for (const auto& [label, create_in] : std::vector<std::pair<const char*, const std::vector<uint8_t>*>>{
+                                           {"cup", &cup_create}, {"cpo", &cpo_create}}) {
+    auto c_rep = call_method(conn, 43, {0}, create_in->data(), create_in->size(), 1024);
+    expect((std::string("acl gate: ") + label + " create while unlocked").c_str(), c_rep.ret, 0);
+    uint32_t blob_len = 0;
+    if (c_rep.payload.size() >= 4) memcpy(&blob_len, c_rep.payload.data(), 4);
+    std::vector<uint8_t> blob;
+    if (c_rep.ret == 0 && 4 + blob_len <= c_rep.payload.size())
+      blob.assign(c_rep.payload.begin() + 4, c_rep.payload.begin() + 4 + blob_len);
+    if (blob.empty()) continue;
+
+    const auto enc_in = der_d({{"o", der_s("oe")}, {"rk", blob}, {"d", der_o(secret, sizeof secret)}});
+    auto e_rep = call_method(conn, 43, {0}, enc_in.data(), enc_in.size(), 1024);
+    expect((std::string("acl gate: ") + label + " encrypt while unlocked").c_str(), e_rep.ret, 0);
+    uint32_t cipher_len = 0;
+    if (e_rep.payload.size() >= 4) memcpy(&cipher_len, e_rep.payload.data(), 4);
+    std::vector<uint8_t> cipher;
+    if (e_rep.ret == 0 && 4 + cipher_len <= e_rep.payload.size())
+      cipher.assign(e_rep.payload.begin() + 4, e_rep.payload.begin() + 4 + cipher_len);
+    const auto dec_in = der_d({{"o", der_s("od")}, {"rk", blob}, {"d", cipher}});
+    if (!cipher.empty()) {
+      auto d_rep = call_method(conn, 43, {0}, dec_in.data(), dec_in.size(), 1024);
+      expect((std::string("acl gate: ") + label + " decrypt while unlocked").c_str(), d_rep.ret, 0);
+    }
+
+    // 锁屏：访问被策略拒绝；解锁后解密恢复。
+    expect("acl gate: lock device", call_method(conn, 8, {0}, nullptr, 0, 0).ret, 0);
+    expect((std::string("acl gate: ") + label + " encrypt refused while locked").c_str(),
+           call_method(conn, 43, {0}, enc_in.data(), enc_in.size(), 1024).ret, kPolicyError);
+    if (!cipher.empty())
+      expect((std::string("acl gate: ") + label + " decrypt refused while locked").c_str(),
+             call_method(conn, 43, {0}, dec_in.data(), dec_in.size(), 1024).ret, kPolicyError);
+    expect("acl gate: unlock with passcode",
+           call_method(conn, 9, {1, pwd_addr, 6}, nullptr, 0, 0).ret, 0);
+    if (!cipher.empty())
+      expect((std::string("acl gate: ") + label + " decrypt restored after unlock").c_str(),
+             call_method(conn, 43, {0}, dec_in.data(), dec_in.size(), 1024).ret, 0);
+  }
+
+  // 删除密码后约束再次不可满足。
+  expect("acl gate: delete passcode", change_secret(pwd_addr, 6, 0, 0), 0);
+  expect("acl gate: cup create refused after passcode removed",
+         call_method(conn, 43, {0}, cup_create.data(), cup_create.size(), 1024).ret, kPolicyError);
+  expect("acl gate: cpo create refused after passcode removed",
+         call_method(conn, 43, {0}, cpo_create.data(), cpo_create.size(), 1024).ret, kPolicyError);
+  munmap(mem, 64);
+}
+
 static void test_surface_copyout() {
   std::string match;
   putCStr(match, "<dict><key>IOProviderClass</key><string>IOSurfaceRoot</string></dict>");
@@ -2150,6 +2260,7 @@ int main() {
   test_sep_mailbox_bridge();
   test_acm_vault_across_processes();
   test_protected_key_lock_gate();
+  test_acl_passcode_gate();
 
   // Battery interest registration must succeed when the battery link is enabled even
   // before the first reading arrives (late host connection after wait_for_report timeout).
