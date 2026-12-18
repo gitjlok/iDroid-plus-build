@@ -390,16 +390,44 @@ int main() {
     check(kb.verify(root, p1, sizeof p1, 213) == kOk && kb.locked(),
           "verify 正确密码只校验不改变锁定状态");
 
-    // 5 次失败进入 60 秒退避：期间正确密码也被拒，到期后恢复。
+    // 失败退避阶梯：5 次 1 分钟、7 次 5 分钟、9 次 15 分钟、10 次 1 小时；退避期内
+    // 正确密码被拒且不计入新失败，到期后失败计数保留、下一次失败继续升档，成功才清零。
     check(kb.unlock(root, p1, sizeof p1, 220) == kOk, "退避测试前解锁成功");
-    for (int i = 0; i < kMaxPasscodeAttempts; ++i)
-      kb.verify(root, wrong, sizeof wrong, 300 + i);
-    check(kb.failed_attempts() == kMaxPasscodeAttempts, "连续失败达到上限");
-    check(kb.backoff_seconds(301) > 0, "退避窗口内 backoff 非零");
-    check(kb.unlock(root, p1, sizeof p1, 304) == kAuthFailed, "退避期内正确密码被拒");
-    check(kb.unlock(root, p1, sizeof p1, 304 + kLockoutSeconds) == kOk && !kb.locked(),
+    uint64_t t = 300;
+    for (uint32_t i = 1; i <= 4; ++i) {
+      check(kb.verify(root, wrong, sizeof wrong, t++) == kAuthFailed &&
+                kb.failed_attempts() == i && kb.backoff_seconds(t) == 0,
+            "前 4 次失败不进入退避");
+    }
+    check(kb.verify(root, wrong, sizeof wrong, t++) == kAuthFailed &&
+              kb.failed_attempts() == 5 && kb.backoff_seconds(t - 1) == 60,
+          "第 5 次失败进入 60 秒退避");
+    check(kb.unlock(root, p1, sizeof p1, t + 10) == kAuthFailed && kb.failed_attempts() == 5,
+          "退避期内正确密码被拒且不计入新失败");
+    t += 60;  // 退避到期
+    check(kb.verify(root, wrong, sizeof wrong, t++) == kAuthFailed &&
+              kb.failed_attempts() == 6 && kb.backoff_seconds(t - 1) == 60,
+          "第 6 次失败保持 60 秒档");
+    t += 60;
+    check(kb.verify(root, wrong, sizeof wrong, t++) == kAuthFailed &&
+              kb.failed_attempts() == 7 && kb.backoff_seconds(t - 1) == 300,
+          "第 7 次失败升至 5 分钟");
+    t += 300;
+    check(kb.verify(root, wrong, sizeof wrong, t++) == kAuthFailed &&
+              kb.failed_attempts() == 8 && kb.backoff_seconds(t - 1) == 300,
+          "第 8 次失败保持 5 分钟档");
+    t += 300;
+    check(kb.verify(root, wrong, sizeof wrong, t++) == kAuthFailed &&
+              kb.failed_attempts() == 9 && kb.backoff_seconds(t - 1) == 900,
+          "第 9 次失败升至 15 分钟");
+    t += 900;
+    check(kb.verify(root, wrong, sizeof wrong, t++) == kAuthFailed &&
+              kb.failed_attempts() == kMaxPasscodeAttempts && kb.backoff_seconds(t - 1) == 3600,
+          "第 10 次失败升至 1 小时");
+    check(kb.unlock(root, p1, sizeof p1, t + 10) == kAuthFailed, "1 小时退避内正确密码被拒");
+    check(kb.unlock(root, p1, sizeof p1, t + 3600) == kOk && !kb.locked(),
           "退避到期后正确密码可解锁");
-    check(kb.failed_attempts() == 0 && kb.backoff_seconds(400) == 0,
+    check(kb.failed_attempts() == 0 && kb.backoff_seconds(t + 4000) == 0,
           "解锁成功后失败计数与退避清零");
 
     // 修改密码需要旧密码；旧密码失效；跨设备不可用。
@@ -521,12 +549,12 @@ int main() {
           "持久化测试：记录一次失败");
 
     uint8_t rec[Keybag::kPersistSize];
-    kb.persist(root, rec);
-    check(rec[0] == 'I' && rec[7] == '1', "持久化记录带 magic");
+    kb.persist(root, 12, rec);
+    check(memcmp(rec, "IDKBAG02", 8) == 0, "持久化记录带 v2 magic");
 
     // 模拟重启：新 Keybag 从记录恢复 → 有密码设备锁定且本次启动未解锁。
     Keybag restored;
-    check(restored.restore(root, rec, sizeof rec), "持久化记录可恢复");
+    check(restored.restore(root, rec, sizeof rec, 20), "持久化记录可恢复");
     check(restored.passcode_set() && restored.locked() && !restored.unlocked_since_boot(),
           "重启后有密码设备处于锁定、本次启动未解锁状态");
     check(restored.failed_attempts() == 1, "重启后保留失败计数");
@@ -540,16 +568,67 @@ int main() {
     check(restored.unlock(root, wrong, sizeof wrong, 21) == kAuthFailed,
           "重启后错误密码被拒");
 
+    // 退避剩余时间随记录落盘：5 次失败后在 60 秒退避中持久化，重启后仍须走完剩余退避。
+    {
+      Keybag lockout;
+      check(lockout.set_passcode(root, nullptr, 0, pwd, sizeof pwd, 100, salt) == kOk &&
+                lockout.unlock(root, pwd, sizeof pwd, 100) == kOk,
+            "退避持久化：设置并解锁");
+      for (int i = 0; i < 5; ++i)
+        check(lockout.verify(root, wrong, sizeof wrong, 101 + i) == kAuthFailed,
+              "退避持久化：累计 5 次失败");
+      check(lockout.backoff_seconds(106) == 59, "退避持久化：失败后剩余 59 秒");
+      uint8_t lrec[Keybag::kPersistSize];
+      lockout.persist(root, 106, lrec);
+      Keybag after;
+      check(after.restore(root, lrec, sizeof lrec, 1000) && after.failed_attempts() == 5,
+            "退避持久化：重启恢复计数");
+      check(after.backoff_seconds(1000) == 59, "退避持久化：重启后剩余退避保持 59 秒");
+      check(after.unlock(root, pwd, sizeof pwd, 1030) == kAuthFailed,
+            "退避持久化：重启后退避期内正确密码仍被拒");
+      check(after.unlock(root, pwd, sizeof pwd, 1059) == kOk && after.failed_attempts() == 0,
+            "退避持久化：剩余退避走完后可解锁");
+    }
+
+    // 旧版 96 字节记录（IDKBAG01，1024 轮校验器）仍可恢复与验证，不因升级丢失已有密码。
+    {
+      uint8_t v1[96] = {};
+      memcpy(v1, "IDKBAG01", 8);
+      v1[8] = 2;  // failed_attempts
+      v1[12] = 1;  // passcode_set
+      memcpy(v1 + 16, salt, kPasscodeSaltSize);
+      uint8_t ver[kKeySize];
+      passcode_derive(root, salt, pwd, sizeof pwd, ver, kLegacyPasscodeRounds);
+      memcpy(v1 + 32, ver, kKeySize);
+      uint8_t key[kKeySize], tag[kKeySize];
+      static constexpr char kLabel[] = "idroid-sep-keybag-store-v1";
+      hmac_sha256(root.uid.data(), kKeySize, reinterpret_cast<const uint8_t*>(kLabel),
+                  sizeof kLabel - 1, key);
+      hmac_sha256(key, kKeySize, v1, Keybag::kLegacyTagOffset, tag);
+      memcpy(v1 + Keybag::kLegacyTagOffset, tag, kKeySize);
+      Keybag legacy;
+      check(legacy.restore(root, v1, sizeof v1, 50) && legacy.passcode_set() &&
+                legacy.failed_attempts() == 2 && legacy.locked(),
+            "旧版 96 字节记录可恢复");
+      check(legacy.verify(root, pwd, sizeof pwd, 51) == kOk,
+            "旧版记录 1024 轮校验器密码仍可验证");
+      // 旧记录篡改依然被拒绝。
+      v1[40] ^= 0x01;
+      Keybag bad_legacy;
+      check(!bad_legacy.restore(root, v1, sizeof v1, 52) && !bad_legacy.passcode_set(),
+            "篡改的旧版记录被拒绝");
+    }
+
     // 删除密码后落盘 → 恢复为无密码设备。
     check(kb.set_passcode(root, pwd, sizeof pwd, nullptr, 0, 30) == kOk, "持久化测试：删除密码");
-    kb.persist(root, rec);
+    kb.persist(root, 30, rec);
     Keybag cleared;
-    check(cleared.restore(root, rec, sizeof rec) && !cleared.passcode_set() &&
+    check(cleared.restore(root, rec, sizeof rec, 31) && !cleared.passcode_set() &&
               !cleared.locked() && cleared.lock_state() == 6,
           "无密码记录恢复为开放设备");
 
     // 篡改校验器 / 换设备根 / 长度不符：拒绝且不污染当前状态。
-    kb.persist(root, rec);
+    kb.persist(root, 32, rec);
     uint8_t bad[Keybag::kPersistSize];
     memcpy(bad, rec, sizeof bad);
     bad[40] ^= 0x01;  // verifier 内一字节

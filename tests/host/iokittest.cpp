@@ -1367,11 +1367,11 @@ static void test_sep_state_across_processes() {
   expect("shared SEP: parent sees passcode state", state_bits(), 4u);
 
   // 密码校验器应落在 guest 数据卷的 /private/var/db/idroid/sep-keybag.bin：
-  // 记录 96 字节、magic 正确、flags 指示已设密码（重启后靠它恢复锁定状态）。
+  // 记录 104 字节、magic 正确、flags 指示已设密码（重启后靠它恢复锁定状态）。
   {
     const std::string store =
         std::string(path::root()) + "/private/var/db/idroid/sep-keybag.bin";
-    uint8_t rec[96] = {};
+    uint8_t rec[104] = {};
     size_t n = 0;
     if (FILE* f = fopen(store.c_str(), "rb")) {
       n = fread(rec, 1, sizeof rec, f);
@@ -1379,7 +1379,7 @@ static void test_sep_state_across_processes() {
     }
     expect("shared SEP: passcode record written to data volume", n, sizeof rec);
     expect("shared SEP: passcode record magic",
-           n == sizeof rec && memcmp(rec, "IDKBAG01", 8) == 0, 1);
+           n == sizeof rec && memcmp(rec, "IDKBAG02", 8) == 0, 1);
     expect("shared SEP: passcode record flag set", n == sizeof rec ? rec[12] : 0xff, 1);
   }
 
@@ -1398,7 +1398,7 @@ static void test_sep_state_across_processes() {
   {
     const std::string store =
         std::string(path::root()) + "/private/var/db/idroid/sep-keybag.bin";
-    uint8_t rec[96] = {};
+    uint8_t rec[104] = {};
     size_t n = 0;
     if (FILE* f = fopen(store.c_str(), "rb")) {
       n = fread(rec, 1, sizeof rec, f);

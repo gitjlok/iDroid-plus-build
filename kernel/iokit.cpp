@@ -561,6 +561,7 @@ struct SepShared {
   alignas(16) unsigned char keybag[sizeof(sep::Keybag)];
 };
 static SepShared* g_sep;
+static uint64_t sep_now_seconds();
 
 static void sep_ensure_init() {
   if (g_sep->ready.load(std::memory_order_acquire)) return;
@@ -568,7 +569,9 @@ static void sep_ensure_init() {
   if (g_sep->ready.load(std::memory_order_relaxed)) return;
   new (g_sep->enclave) sep::Enclave(sep_device_root());
   new (g_sep->keybag) sep::Keybag();
-  // 启动时恢复落盘的密码校验器：有密码设备进入“已锁定、本次启动未解锁”状态。
+  // 启动时恢复落盘的密码校验器：有密码设备进入“已锁定、本次启动未解锁”状态，
+  // 记录中未走完的失败退避也会在此重新计时（重启不能绕过密码超时）。
+  // 兼容旧版 96 字节记录（IDKBAG01）。
   std::string store;
   if (sep_keybag_store_path(store, false)) {
     if (FILE* f = fopen(store.c_str(), "rb")) {
@@ -576,8 +579,9 @@ static void sep_ensure_init() {
       const size_t n = fread(buf, 1, sizeof buf, f);
       const bool extra = fgetc(f) != EOF;
       fclose(f);
-      if (n == sizeof buf && !extra) {
-        reinterpret_cast<sep::Keybag*>(g_sep->keybag)->restore(sep_device_root(), buf, n);
+      if (!extra && (n == sep::Keybag::kPersistSize || n == sep::Keybag::kLegacyPersistSize)) {
+        reinterpret_cast<sep::Keybag*>(g_sep->keybag)->restore(sep_device_root(), buf, n,
+                                                               sep_now_seconds());
       }
     }
   }
@@ -605,7 +609,7 @@ static void sep_keybag_save_locked() {
   std::string store;
   if (!sep_keybag_store_path(store, true)) return;
   uint8_t buf[sep::Keybag::kPersistSize];
-  sep_keybag().persist(sep_device_root(), buf);
+  sep_keybag().persist(sep_device_root(), sep_now_seconds(), buf);
   const std::string tmp = store + ".tmp";
   const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
   if (fd < 0) return;
@@ -4386,7 +4390,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       } else if (cls == "AppleKeyStore" && selector == 9) {
         // aks_unlock_device(handle, passcode, passcode_len)：密码可由标量给出 guest 指针
         // （scalars[1], scalars[2]）或随 inband 传入。无密码设备仍无条件成功；有密码设备
-        // 校验 Keybag 中的 verifier，失败计入 5 次/60 秒退避。
+        // 校验 Keybag 中的 verifier，失败计入阶梯退避（5 次 1 分钟、7 次 5 分钟、9 次 15 分钟、10 次 1 小时）。
         std::vector<uint8_t> pwd;
         bool read_ok = true;
         if (scalars.size() >= 3 && scalars[1] && scalars[2]) {

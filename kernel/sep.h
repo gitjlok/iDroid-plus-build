@@ -34,14 +34,27 @@ constexpr size_t kKeySize = 32;
 constexpr size_t kNonceSize = 20;  // seputil --new-nonce 输出的 nonce 长度（20 字节）
 constexpr size_t kTagSize = 32;
 
-// 密码模型的语义常量（非硬件实现）：密码最长 64 字节、连续失败 5 次进入 60 秒退避。
+// 密码模型的语义常量（非硬件实现）：密码最长 64 字节；连续失败按真机 keybag 的阶梯退避
+// （5 次 1 分钟、7 次 5 分钟、9 次 15 分钟、10 次 1 小时），退避期内不计入新失败。
 // kAuthFailed 对应公开 AKS 错误表里的认证失败返回值，供 AppleKeyStore selector 9/15/42 复用。
 constexpr int32_t kAuthFailed = static_cast<int32_t>(0xe007c006);
 constexpr size_t kMaxPasscode = 64;
 constexpr size_t kPasscodeSaltSize = 16;
-constexpr uint32_t kPasscodeRounds = 1024;  // 软件校验器的迭代轮数（明确不是硬件强度）
-constexpr uint32_t kMaxPasscodeAttempts = 5;
-constexpr uint64_t kLockoutSeconds = 60;
+constexpr uint32_t kLegacyPasscodeRounds = 1024;  // 旧版（IDKBAG01）记录的迭代轮数
+constexpr uint32_t kPasscodeRounds = 4096;        // 软件校验器的迭代轮数（明确不是硬件强度）
+constexpr uint32_t kMaxPasscodeRounds = 1u << 20; // 持久化记录允许的最大轮数（防恶意记录拖死派生）
+constexpr uint32_t kMaxPasscodeAttempts = 10;     // 失败计数上限（退避阶梯到 10 次封顶）
+constexpr uint64_t kLockoutSeconds = 60;          // 首次退避（5 次失败）
+constexpr uint64_t kMaxStoredBackoff = 86400;     // 持久化记录允许的最大剩余退避秒数
+
+// 连续失败后的退避秒数：5 次 1 分钟、7 次 5 分钟、9 次 15 分钟、10 次 1 小时。
+inline uint64_t passcode_backoff_seconds(uint32_t failed) {
+  if (failed >= kMaxPasscodeAttempts) return 3600;
+  if (failed >= 9) return 900;
+  if (failed >= 7) return 300;
+  if (failed >= 5) return kLockoutSeconds;
+  return 0;
+}
 
 inline void Sha(const uint8_t* data, size_t len, uint8_t out[kKeySize]) {
   idroid::trap::codesign_parse::sha256(data, len, out);
@@ -62,16 +75,24 @@ inline void hmac_sha256(const uint8_t* key, size_t klen, const uint8_t* data, si
     ipad[i] = static_cast<uint8_t>(k[i] ^ 0x36);
     opad[i] = static_cast<uint8_t>(k[i] ^ 0x5c);
   }
-  std::vector<uint8_t> buf;
-  buf.reserve(64 + dlen + kKeySize);
-  buf.insert(buf.end(), ipad, ipad + 64);
-  if (dlen) buf.insert(buf.end(), data, data + dlen);
   uint8_t inner[kKeySize];
-  Sha(buf.data(), buf.size(), inner);
-  buf.resize(64);
-  memcpy(buf.data(), opad, 64);
-  buf.insert(buf.end(), inner, inner + kKeySize);
-  Sha(buf.data(), buf.size(), out);
+  // 输入在实践中最长是密码+盐（<= 80 字节）：小输入走栈缓冲，避免每轮迭代都分配。
+  uint8_t stackbuf[64 + 256];
+  if (dlen <= 256) {
+    memcpy(stackbuf, ipad, 64);
+    if (dlen) memcpy(stackbuf + 64, data, dlen);
+    Sha(stackbuf, 64 + dlen, inner);
+  } else {
+    std::vector<uint8_t> buf;
+    buf.reserve(64 + dlen);
+    buf.insert(buf.end(), ipad, ipad + 64);
+    buf.insert(buf.end(), data, data + dlen);
+    Sha(buf.data(), buf.size(), inner);
+  }
+  uint8_t outer[64 + kKeySize];
+  memcpy(outer, opad, 64);
+  memcpy(outer + 64, inner, kKeySize);
+  Sha(outer, sizeof outer, out);
 }
 
 // ---- 设备根密钥：UID（每机唯一）与 GID（同 SoC 共享）的软件等价物 ---------------------------
@@ -115,19 +136,22 @@ inline bool ct_equal(const uint8_t* a, const uint8_t* b, size_t n) {
 // ---- 密码校验器：由设备根 + 盐 + 密码派生的软件 verifier --------------------------------------
 // 真实 SEP 用 PBKDF2 与硬件密钥保护密码校验；这里只做迭代 HMAC-SHA256，作为语义层的
 // 「不保存明文、改密码后旧校验器失效、跨设备不可用」模型，明确不提供硬件级抗暴力能力。
+// rounds 随记录版本保存：旧版记录用 1024 轮，新版用 kPasscodeRounds。
 inline void passcode_derive(const RootKeys& root, const uint8_t salt[kPasscodeSaltSize],
-                            const uint8_t* pwd, size_t len, uint8_t out[kKeySize]) {
+                            const uint8_t* pwd, size_t len, uint8_t out[kKeySize],
+                            uint32_t rounds = kPasscodeRounds) {
   static constexpr char kKeyLabel[] = "idroid-sep-passcode-key-v1";
   uint8_t key[kKeySize];
   hmac_sha256(root.uid.data(), kKeySize, reinterpret_cast<const uint8_t*>(kKeyLabel),
               sizeof kKeyLabel - 1, key);
-  std::vector<uint8_t> msg;
-  msg.reserve(kPasscodeSaltSize + len);
-  msg.insert(msg.end(), salt, salt + kPasscodeSaltSize);
-  if (len) msg.insert(msg.end(), pwd, pwd + len);
+  uint8_t msg[kPasscodeSaltSize + kMaxPasscode];
+  memcpy(msg, salt, kPasscodeSaltSize);
+  if (len > kMaxPasscode) len = kMaxPasscode;
+  if (len) memcpy(msg + kPasscodeSaltSize, pwd, len);
   uint8_t h[kKeySize];
-  hmac_sha256(key, kKeySize, msg.data(), msg.size(), h);
-  for (uint32_t i = 1; i < kPasscodeRounds; ++i) {
+  hmac_sha256(key, kKeySize, msg, kPasscodeSaltSize + len, h);
+  if (rounds == 0) rounds = 1;
+  for (uint32_t i = 1; i < rounds; ++i) {
     uint8_t next[kKeySize];
     hmac_sha256(key, kKeySize, h, kKeySize, next);
     memcpy(h, next, kKeySize);
@@ -1261,6 +1285,7 @@ class Keybag {
       unlocked_since_boot_ = true;
       memset(salt_, 0, sizeof salt_);
       memset(verifier_, 0, sizeof verifier_);
+      rounds_ = kPasscodeRounds;
       failed_attempts_ = 0;
       lockout_until_ = 0;
       return kOk;
@@ -1272,10 +1297,11 @@ class Keybag {
       return kNoResources;
     }
     uint8_t verifier[kKeySize];
-    passcode_derive(root, salt, new_pwd, new_len, verifier);
+    passcode_derive(root, salt, new_pwd, new_len, verifier, kPasscodeRounds);
     const bool was_set = passcode_set_;
     memcpy(salt_, salt, sizeof salt_);
     memcpy(verifier_, verifier, sizeof verifier_);
+    rounds_ = kPasscodeRounds;
     passcode_set_ = true;
     if (!was_set) {
       // 从无密码设备首次设置：设备仍处于使用中，保持解锁并记为本次启动已解锁。
@@ -1304,14 +1330,19 @@ class Keybag {
     return kOk;
   }
 
-  // ---- 持久化（写入 guest 数据卷，重启后密码仍然生效） ------------------------------------
-  // 固定 96 字节记录：magic(8) + failed_attempts(4) + flags(1) + reserved(3) + salt(16)
-  // + verifier(32) + tag(32)。只用设备根派生的 HMAC 密钥认证，不保存明文密码；
-  // 换设备/改身份后 tag 校验失败，记录被拒（与真机换机后密码不可复用的语义一致）。
-  static constexpr size_t kPersistSize = 96;
-  void persist(const RootKeys& root, uint8_t out[kPersistSize]) const {
+  // ---- 持久化（写入 guest 数据卷，重启后密码与退避仍然生效） --------------------------------
+  // 104 字节记录（IDKBAG02）：magic(8) + failed_attempts(4) + flags(1) + reserved(3)
+  // + salt(16) + verifier(32) + lockout_remaining(4) + rounds(4) + tag(32)。
+  // 只用设备根派生的 HMAC 密钥认证，不保存明文密码；换设备/改身份后 tag 校验失败，
+  // 记录被拒（与真机换机后密码不可复用的语义一致）。为兼容已有设备上的旧数据卷，
+  // restore 仍接受 96 字节旧记录（IDKBAG01，1024 轮、无退避字段）。
+  static constexpr size_t kPersistSize = 104;
+  static constexpr size_t kLegacyPersistSize = 96;
+  static constexpr size_t kLegacyTagOffset = 64;
+
+  void persist(const RootKeys& root, uint64_t now, uint8_t out[kPersistSize]) const {
     memset(out, 0, kPersistSize);
-    memcpy(out, "IDKBAG01", 8);
+    memcpy(out, "IDKBAG02", 8);
     for (int i = 0; i < 4; ++i)
       out[8 + i] = static_cast<uint8_t>((failed_attempts_ >> (8 * i)) & 0xff);
     out[12] = passcode_set_ ? 1 : 0;
@@ -1319,26 +1350,59 @@ class Keybag {
       memcpy(out + 16, salt_, kPasscodeSaltSize);
       memcpy(out + 32, verifier_, kKeySize);
     }
+    // 剩余退避秒数随记录落盘：重启后仍须走完退避，不能靠重启绕过密码超时。
+    uint64_t remaining = lockout_until_ > now ? lockout_until_ - now : 0;
+    if (remaining > 0xffffffffu) remaining = 0xffffffffu;
+    if (remaining > kMaxStoredBackoff) remaining = kMaxStoredBackoff;
+    const uint32_t rem32 = static_cast<uint32_t>(remaining);
+    const uint32_t rounds = passcode_set_ ? rounds_ : kPasscodeRounds;
+    for (int i = 0; i < 4; ++i) {
+      out[64 + i] = static_cast<uint8_t>((rem32 >> (8 * i)) & 0xff);
+      out[68 + i] = static_cast<uint8_t>((rounds >> (8 * i)) & 0xff);
+    }
     uint8_t key[kKeySize];
     static constexpr char kLabel[] = "idroid-sep-keybag-store-v1";
     hmac_sha256(root.uid.data(), kKeySize, reinterpret_cast<const uint8_t*>(kLabel),
                 sizeof kLabel - 1, key);
-    hmac_sha256(key, kKeySize, out, 64, out + 64);
+    hmac_sha256(key, kKeySize, out, 72, out + 72);
   }
 
   // 返回 true 表示记录合法并已整体替换当前状态；失败时保持原状态不变。
-  bool restore(const RootKeys& root, const uint8_t* in, size_t len) {
-    if (!in || len != kPersistSize || memcmp(in, "IDKBAG01", 8) != 0) return false;
+  // now 为恢复时刻的单调秒数：记录中的剩余退避据此换算为新的退避截止时间。
+  bool restore(const RootKeys& root, const uint8_t* in, size_t len, uint64_t now = 0) {
+    if (!in) return false;
+    bool v2 = false;
+    if (len == kPersistSize && memcmp(in, "IDKBAG02", 8) == 0) {
+      v2 = true;
+    } else if (len == kLegacyPersistSize && memcmp(in, "IDKBAG01", 8) == 0) {
+      v2 = false;
+    } else {
+      return false;
+    }
+    const size_t tag_off = v2 ? 72 : kLegacyTagOffset;
     uint8_t key[kKeySize], tag[kKeySize];
     static constexpr char kLabel[] = "idroid-sep-keybag-store-v1";
     hmac_sha256(root.uid.data(), kKeySize, reinterpret_cast<const uint8_t*>(kLabel),
                 sizeof kLabel - 1, key);
-    hmac_sha256(key, kKeySize, in, 64, tag);
-    if (!ct_equal(tag, in + 64, kKeySize)) return false;
+    hmac_sha256(key, kKeySize, in, tag_off, tag);
+    if (!ct_equal(tag, in + tag_off, kKeySize)) return false;
     if (in[12] & ~static_cast<uint8_t>(1)) return false;
-    uint32_t failed = 0;
-    for (int i = 0; i < 4; ++i) failed |= static_cast<uint32_t>(in[8 + i]) << (8 * i);
+    if (in[13] || in[14] || in[15]) return false;
+    uint32_t failed = 0, remaining = 0, rounds = 0;
+    for (int i = 0; i < 4; ++i) {
+      failed |= static_cast<uint32_t>(in[8 + i]) << (8 * i);
+      if (v2) {
+        remaining |= static_cast<uint32_t>(in[64 + i]) << (8 * i);
+        rounds |= static_cast<uint32_t>(in[68 + i]) << (8 * i);
+      }
+    }
     if (failed > kMaxPasscodeAttempts) failed = kMaxPasscodeAttempts;
+    if (v2) {
+      if (rounds == 0 || rounds > kMaxPasscodeRounds) return false;
+      if (remaining > kMaxStoredBackoff) return false;
+    } else {
+      rounds = kLegacyPasscodeRounds;
+    }
     const bool has = (in[12] & 1) != 0;
     passcode_set_ = has;
     // 重启后的语义：有密码设备处于锁定、本次启动尚未解锁；无密码设备始终开放。
@@ -1350,8 +1414,9 @@ class Keybag {
       memcpy(salt_, in + 16, kPasscodeSaltSize);
       memcpy(verifier_, in + 32, kKeySize);
     }
+    rounds_ = has ? rounds : kPasscodeRounds;
     failed_attempts_ = failed;
-    lockout_until_ = 0;
+    lockout_until_ = (has && remaining) ? now + remaining : 0;
     return true;
   }
 
@@ -1368,11 +1433,11 @@ class Keybag {
     if (len > kMaxPasscode) return kBadArgument;
     if (lockout_until_ > now) return kAuthFailed;
     if (lockout_until_ && now >= lockout_until_) {
+      // 退避到期：只解除时间锁，失败计数保留，下一次失败继续沿阶梯升档。
       lockout_until_ = 0;
-      failed_attempts_ = 0;
     }
     uint8_t candidate[kKeySize];
-    passcode_derive(root, salt_, pwd, len, candidate);
+    passcode_derive(root, salt_, pwd, len, candidate, rounds_);
     if (!ct_equal(candidate, verifier_, kKeySize)) {
       record_failure(now);
       return kAuthFailed;
@@ -1389,7 +1454,8 @@ class Keybag {
   void record_failure(uint64_t now) {
     locked_ = true;  // 校验失败立即视为未解锁
     if (failed_attempts_ < kMaxPasscodeAttempts) ++failed_attempts_;
-    if (failed_attempts_ >= kMaxPasscodeAttempts) lockout_until_ = now + kLockoutSeconds;
+    const uint64_t backoff = passcode_backoff_seconds(failed_attempts_);
+    if (backoff) lockout_until_ = now + backoff;
   }
 
   bool passcode_set_ = false;
@@ -1397,6 +1463,7 @@ class Keybag {
   bool unlocked_since_boot_ = false;
   uint8_t salt_[kPasscodeSaltSize] = {};
   uint8_t verifier_[kKeySize] = {};
+  uint32_t rounds_ = kPasscodeRounds;
   uint32_t failed_attempts_ = 0;
   uint64_t lockout_until_ = 0;
 };
