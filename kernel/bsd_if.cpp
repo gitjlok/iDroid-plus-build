@@ -18,7 +18,9 @@
 #include <vector>
 
 #include "darwin.h"
+#include "device_id.h"
 #include "path.h"
+#include "network_route.h"
 #include "proc.h"
 #include "trap.h"
 #include "wifi.h"
@@ -97,27 +99,11 @@ uint32_t ipv4_source(uint32_t destination) {
 }
 
 NetIfInfo net_if_info() {
-  NetIfInfo info;
+  const auto route = network_route();
+  if (!route.addr || route.published) return {route.addr, route.mask, route.gateway, (route.flags & 1) != 0};
+  NetIfInfo info{route.addr};
   const uint32_t dest = htonl(0xc0000201);
-  info.addr = ipv4_source(dest);
-  if (!info.addr) return info;
 
-  // The Android app receives LinkProperties for its default network. Match the
-  // source, even during handover, before taking its prefix or next hop.
-  char file[path::kMax + 32];
-  snprintf(file, sizeof file, "%s/../network-v4", path::root());
-  if (FILE* f = fopen(file, "rb")) {
-    uint32_t entry[4];  // address, mask, gateway and default route presence in network order
-    while (fread(entry, sizeof entry, 1, f) == 1) {
-      if (entry[0] != info.addr) continue;
-      info.mask = entry[1];
-      info.gateway = entry[2];
-      info.has_default = entry[3] != 0;
-      fclose(f);
-      return info;
-    }
-    fclose(f);
-  }
   // A stacked CLAT link can supply IPv4 while LinkProperties lists only
   // the parent IPv6 link. Match the actual source on Linux in that case
   // and during handover. Never borrow a different interface's prefix.
@@ -162,13 +148,13 @@ struct In6Addr {
 };
 
 // The IPv6 addresses of the host interface behind en0.
-void en0_ipv6(std::vector<In6Addr>& found) {
-  found.clear();
+std::vector<In6Addr> en0_ipv6() {
+  std::vector<In6Addr> found;
   const uint32_t host = net_guest_ifindex_to_host(kEn0Index);
   char name[IF_NAMESIZE];
-  if (host <= 1 || !if_indextoname(host, name)) return;
+  if (host <= 1 || !if_indextoname(host, name)) return found;
   ifaddrs* list = nullptr;
-  if (getifaddrs(&list)) return;
+  if (getifaddrs(&list)) return found;
   for (auto* i = list; i; i = i->ifa_next) {
     if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET6 || !i->ifa_netmask || strcmp(i->ifa_name, name))
       continue;
@@ -178,6 +164,7 @@ void en0_ipv6(std::vector<In6Addr>& found) {
     found.push_back(a);
   }
   freeifaddrs(list);
+  return found;
 }
 
 // Darwin sockaddr_in6 (28 bytes).
@@ -217,14 +204,10 @@ void interface_stats(uint8_t* data, bool wide, bool loopback) {
 Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   const NetIfInfo info = net_if_info();
-  static constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
-  // 复用线程本地地址列表与输出缓冲，避免每次接口枚举都分配整块数据。
-  static thread_local std::vector<In6Addr> en0_v6;
-  if (af == 0 || af == 30) en0_ipv6(en0_v6);
-  else en0_v6.clear();
+  const uint8_t* en0_mac = device_id::mac_wifi();
+  const std::vector<In6Addr> en0_v6 = (af == 0 || af == 30) ? en0_ipv6() : std::vector<In6Addr>{};
 
-  static thread_local std::vector<uint8_t> out;
-  out.clear();
+  std::vector<uint8_t> out;
   out.reserve(512);
   auto append_if = [&](uint16_t index, const char* ifname, uint8_t iftype, int32_t flags,
                        uint32_t mtu, const uint8_t* mac, uint8_t mac_len, bool has_ipv4,
@@ -312,7 +295,7 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
 
   append_if(1, "lo0", 0x18 /* IFT_LOOP */, 0x8049, 16384, nullptr, 0, true,
             htonl(0x7f000001u), htonl(0xff000000u), false);
-  append_if(4, "en0", 0x06 /* IFT_ETHER */, en0_flags(info), 1500, kEn0Mac, 6,
+  append_if(4, "en0", 0x06 /* IFT_ETHER */, en0_flags(info), 1500, en0_mac, 6,
             info.addr != 0, info.addr, info.mask, info.mask != UINT32_MAX);
 
   return read_blob(out.data(), out.size(), oldp, oldlenp);
@@ -325,8 +308,7 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
 Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   const NetIfInfo info = net_if_info();
-  static thread_local std::vector<uint8_t> out;
-  out.clear();
+  std::vector<uint8_t> out;
   const int32_t flags = 0x1 | 0x40 | 0x800 | (info.gateway ? 0x2 : 0);  // UP, DONE, STATIC, [GATEWAY]
   const bool want_flags = (op != 2 && op != 10) || (flags & flags_arg) != 0;
   if (want_flags && info.addr && info.has_default && (af == 0 || af == 2)) {
@@ -393,15 +375,14 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
     memcpy(d + 8, &mtu, 4);
     if (idx == 1 || idx == 4) interface_stats(d, true, idx == 1);
   };
-  static thread_local std::vector<uint8_t> out;
   if (n == 6 && name[3] == 2 && name[5] == 1) {  // IFMIB_IFDATA, idx, IFDATA_GENERAL
     if (name[4] != 1 && name[4] != 4) return Sys::fail(d::ENOENT_);
-    out.clear();
+    std::vector<uint8_t> out;
     append_mib(out, name[4]);
     return read_blob(out.data(), out.size(), oldp, oldlenp);
   }
   if (n == 6 && name[3] == 3 && name[4] == 0 && name[5] == 1) {  // IFMIB_IFALLDATA, 0, IFDATA_GENERAL
-    out.clear();
+    std::vector<uint8_t> out;
     append_mib(out, 1);
     append_mib(out, 4);
     return read_blob(out.data(), out.size(), oldp, oldlenp);
@@ -427,8 +408,7 @@ Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
 // to Android, requests don't change it. Return an error if no reply could be queued.
 Sys net_route_write(int fd, uint64_t buf, size_t len) {
   if (len < 92 || len > UINT16_MAX) return Sys::fail(d::EINVAL_);
-  static thread_local std::vector<uint8_t> packet;
-  packet.resize(len);
+  std::vector<uint8_t> packet(len);
   if (!copy_in(packet.data(), buf, len)) return Sys::fail(d::EFAULT_);
   uint16_t size;
   memcpy(&size, packet.data(), 2);
@@ -462,6 +442,21 @@ Sys interface_list(uint64_t arg) {
 }
 
 bool net_loopback(const sockaddr_storage& addr);
+bool net_multipath(int fd);
+
+// An AF_MULTIPATH socket's dual-stack host socket names an IPv4 peer in IPv6: as IPv4 again.
+static void unmap_ipv4(sockaddr_storage& sa, socklen_t& len) {
+  if (sa.ss_family != AF_INET6) return;
+  sockaddr_in6 in6 = reinterpret_cast<const sockaddr_in6&>(sa);
+  if (!IN6_IS_ADDR_V4MAPPED(&in6.sin6_addr)) return;
+  sockaddr_in in{};
+  in.sin_family = AF_INET;
+  in.sin_port = in6.sin6_port;
+  memcpy(&in.sin_addr, &in6.sin6_addr.s6_addr[12], 4);
+  sa = {};
+  memcpy(&sa, &in, sizeof in);
+  len = sizeof in;
+}
 
 // SIOCGCONNINFO64 (XNU bsd/sys/socket_private.h, so_cinforeq64). Only
 // describe established Internet peers. Linux exposes a pending error through
@@ -487,6 +482,10 @@ Sys connection_info(int fd, uint64_t arg) {
   pollfd pending{fd, 0, 0};
   if (poll(&pending, 1, 0) < 0) return Sys::fail(d::err(errno));
   if (pending.revents & POLLERR) return Sys::fail(d::ENOTSUP_);
+  if (net_multipath(fd)) {
+    unmap_ipv4(src, slen);
+    unmap_ipv4(dst, dlen);
+  }
   req.flags = 0x2 | 0x80;  // CIF_CONNECTED | CIF_PREFERRED
   req.index = net_loopback(dst) ? 1 : 4;
   req.error = 0;
@@ -592,7 +591,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     case 0xc020698eu: return answer(uint64_t{0});  // SIOCGIFEFLAGS
     case 0xc020698au: return answer(lo || net_if_info().addr ? 100 : -2);  // SIOCGIFLINKQUALITYMETRIC
     case 0xc02069d9u: return answer(uint64_t{1});  // SIOCGIFGENERATIONID
-    case 0xc02069a0u: return answer(uint32_t{0});  // SIOCGIFEXPENSIVE
+    case 0xc02069a0u: return answer(uint32_t{!lo && network_route().expensive()});  // SIOCGIFEXPENSIVE
     case 0xc020699fu: {  // SIOCGIFTYPE: IFT, family, subfamily (WIFI=3 when Wi-Fi bridge enabled)
       uint32_t sub = (!lo && wifi::enabled()) ? 3u : 0u;
       uint32_t kind[] = {lo ? 24u : 6u, lo ? 1u : 2u, sub};
@@ -600,7 +599,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     }
     // The functional classification is the one Network.framework already gets
     // from NECP COPY_INTERFACE. It is independent of the Ethernet medium.
-    case 0xc02069adu: return answer(lo ? 1u : 3u);  // SIOCGIFFUNCTIONALTYPE
+    case 0xc02069adu: return answer(lo ? 1u : network_route().functional_type());  // SIOCGIFFUNCTIONALTYPE
     case 0xc02c6938u:  // SIOCGIFMEDIA
     case 0xc02c6948u: {  // SIOCGIFXMEDIA
       if (lo) { *out = Sys::fail(d::ENXIO_); return true; }
@@ -610,12 +609,13 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
         *out = Sys::fail(d::EFAULT_);
         return true;
       }
-      const int32_t media = wifi::enabled() ? 0x80 : 0x20;  // IFM_IEEE80211 / IFM_ETHER | IFM_AUTO
+      const auto route = network_route();
+      const int32_t media = route.media(wifi::enabled());
       if (count > 0 && list && !copy_out(list, &media, sizeof media)) {
         *out = Sys::fail(d::EFAULT_);
         return true;
       }
-      bool up = net_if_info().addr != 0 || (wifi::enabled() && wifi::associated());
+      bool up = route.addr != 0 || (wifi::enabled() && wifi::associated());
       int32_t result[] = {media, 0, up ? 3 : 1, up ? media : 0, 1};
       return answer(result);
     }

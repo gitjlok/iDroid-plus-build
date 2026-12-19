@@ -1,0 +1,117 @@
+From 792d043597cb6789005f1b44e20c427d293b24f7 Mon Sep 17 00:00:00 2001
+From: Dajiben <yesiliwulan@gmail.com>
+Date: Thu, 17 Dec 2026 21:14:23 +0500
+Subject: [PATCH] Convert implicit two-plane samples from the device's plane
+ samples
+
+On Mali-G610 / PanVK an OpImageFetch from the linear image a two-plane
+texture lies in over its surface's cache reads zero, while the sampled read
+of the same image is right. Photos' full-size 4:2:0 photo layer, sampled
+through the compositor's fixed_frag pipeline with a nearest sampler, then
+converted all-zero luma and chroma codes to green in Photos.
+
+An implicit-level sample of a texture held as its planes now converts the
+luma and chroma samples the device itself made by the sampler (native and
+the chroma plane's sample), rather than fetching texels. The nearest path
+takes each plane's nearest texel with the sampler's addressing rather than
+the exact 9/3/3/1 chroma filter.
+
+Upstream-Status: Pending
+Signed-off-by: Dajiben <yesiliwulan@gmail.com>
+---
+ .../metal2vulkan/src/lower/sampler/planes.rs  | 11 ++++--
+ .../metal2vulkan/src/lower/texture/planes.rs  | 36 +++++++++++--------
+ 2 files changed, 29 insertions(+), 18 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/lower/sampler/planes.rs b/crates/metal2vulkan/src/lower/sampler/planes.rs
+index e25e5d2..b717e07 100644
+--- a/crates/metal2vulkan/src/lower/sampler/planes.rs
++++ b/crates/metal2vulkan/src/lower/sampler/planes.rs
+@@ -62,18 +62,23 @@ pub(super) fn sampled(
+     let Some(held) = planes::held(cx, fb, bound(s))? else {
+         return Ok(native);
+     };
+-    let access = (parts, sample, gather, native);
+     let (coord, ops) = sample;
++    let access = (parts, sample, gather, native);
+     // A sample at the fragment's implicit level takes the derivatives of its coordinate, which
+     // need uniform control flow: both values are computed and one chosen, and an
+     // `RGB10A8_2P_XR10` texture's alpha plane is sampled beside them at the site's coordinate with
+     // its operands.
++    //
++    // The luma and chroma samples the device made by the sampler itself are converted here,
++    // rather than reading texels through `OpImageFetch`: on Mali-G610 / PanVK a fetch from the
++    // linear image a two-plane texture lies in over its surface's cache reads zero, while the
++    // sampled read of the same image is right. Nearest samples take each plane's device sample
++    // (the nearest texel with the sampler's own addressing); other samples already took them.
+     if gather.is_none() && ops.lod.is_none() && ops.grad.is_none() {
+         let chroma = planes::chroma_image(cx, fb, bound(s))?;
+         let si = fb.sampled_image(chroma, parts.sampler)?;
+         let plane = fb.sample(si, coord, None, false, &ops)?;
+-        let v = metal_value(cx, fb, &held, s, access)?;
+-        let v = planes::chosen(fb, &held, v, native)?;
++        let v = planes::device_sampled(fb, &held, (native, plane))?;
+         return planes::with_alpha(fb, &held, plane, v);
+     }
+     let alpha = held.clone();
+diff --git a/crates/metal2vulkan/src/lower/texture/planes.rs b/crates/metal2vulkan/src/lower/texture/planes.rs
+index 9b23747..ac71399 100644
+--- a/crates/metal2vulkan/src/lower/texture/planes.rs
++++ b/crates/metal2vulkan/src/lower/texture/planes.rs
+@@ -939,6 +939,24 @@ pub(crate) fn sampled_texel(
+     )
+ }
+ 
++/// The converted texel of the device's own samples of a two-plane texture's planes, `native`
++/// (the luma plane's sample) and `plane` (the chroma plane's), where `held`'s test holds, else
++/// `native`. The luma and chroma values are the sampler's (nearest or filtered) rather than
++/// fetched texels: on Mali-G610 / PanVK `OpImageFetch` from a linear image over a surface's cache
++/// returns zero while the sampled read of the same image is right.
++pub(crate) fn device_sampled(
++    fb: &mut FunctionBuilder<'_>,
++    held: &Held,
++    (native, plane): (SValue, SValue),
++) -> BResult<SValue> {
++    let y = fb.composite_extract(native, &[0])?;
++    let cb = fb.composite_extract(plane, &[0])?;
++    let cr = fb.composite_extract(plane, &[1])?;
++    let v = sampled_texel(fb, held, [y, cb, cr])?;
++    let test = splat(fb, held.test, 4)?;
++    fb.select(test, v, native)
++}
++
+ /// The converted texel (a `vec4` of `f32`) of a linear sample whose luma taps within the texture
+ /// weigh `w` in all and whose chroma taps within it weigh `wc` on the chroma plane's grid (`f32`s),
+ /// and whose other taps are the border colour `k` (an `f32`, 0 or 1, the value of each plane's
+@@ -1573,25 +1591,13 @@ pub(crate) fn branched<'a, 'c>(
+     }
+ }
+ 
+-/// `converted` (a `vec4`) where `held`'s test holds, else `native`: for a sample at the
+-/// fragment's implicit level, whose derivatives need both computed in uniform control flow.
+-pub(crate) fn chosen(
+-    fb: &mut FunctionBuilder<'_>,
+-    held: &Held,
+-    converted: SValue,
+-    native: SValue,
+-) -> BResult<SValue> {
+-    let test = splat(fb, held.test, 4)?;
+-    fb.select(test, converted, native)
+-}
+-
+ /// `v` (a `vec4` of `f32`) with its alpha the second plane's `plane` (the plane's `vec4`, its
+ /// byte's value in every lane) where `held`'s texture is `RGB10A8_2P_XR10`, else `v`: Metal reads
+ /// that format's alpha from its alpha plane, a byte over 255, and its red, green and blue from
+ /// its color plane, which `extended_unorm` decodes and whose alpha lane it leaves for this. For a
+-/// sample at the fragment's implicit level, whose alpha plane's sample is taken in uniform control
+-/// flow ([`chosen`]); an access that takes no implicit derivative reads the plane in a branch
+-/// ([`alpha_branched`]).
++/// sample at the fragment's implicit level, whose alpha plane's sample is taken beside the color
++/// planes' samples ([`device_sampled`]); an access that takes no implicit derivative reads the
++/// plane in a branch ([`alpha_branched`]).
+ pub(crate) fn with_alpha(
+     fb: &mut FunctionBuilder<'_>,
+     held: &Held,
+-- 
+2.43.0
+

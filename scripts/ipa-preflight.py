@@ -19,6 +19,7 @@ ARM64 = 0x0100000C
 ARM64E = 0x80000002  # cpu subtype, with capability bit set
 X86_64 = 0x01000007
 MH_MAGIC_64 = 0xFEEDFACF
+MH_EXECUTE = 2
 FAT_MAGIC = 0xCAFEBABE
 LC_ENCRYPTION_INFO = 0x21
 LC_ENCRYPTION_INFO_64 = 0x2C
@@ -126,7 +127,9 @@ def check_slice(stream, offset, size):
     if struct.unpack("<II", header) != (MH_MAGIC_64, ARM64):
         fail("the executable has no 64-bit ARM code", 4)
     header = read_at(stream, offset + 8, 24, end)
-    _, _, count, command_bytes = struct.unpack_from("<4I", header)
+    _, filetype, count, command_bytes = struct.unpack_from("<4I", header)
+    if filetype != MH_EXECUTE:
+        fail("invalid Mach-O file type for the app executable (expected MH_EXECUTE)")
     offset += 32
     if command_bytes > end - offset or count > command_bytes // 8:
         fail("invalid Mach-O load command table")

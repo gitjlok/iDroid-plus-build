@@ -1,4 +1,4 @@
-# iDroid+ 0.10 优化说明
+# iDroid+ 0.11 优化说明
 
 > **本项目是基于上游 [tiann/iDroid](https://github.com/tiann/iDroid) 的优化与轻量修改版本，并非上游官方版本。**
 > 本项目更适用于中国境内的国产手机，针对国产手机修改了包名以激发设备最大性能。
@@ -6,7 +6,7 @@
 
 ## 版本与适配说明
 
-- 当前发布版本为 **iDroid+ 0.10.3**（基于上游 iDroid 0.10 的维护更新，重点降低 iOS/iPadOS 突然卡顿），代码已同步上游 v0.10 及之后的 `main` 分支更新。
+- 当前发布版本为 **iDroid+ 0.11.0**（同步上游 iDroid v0.11.0 并合入 Mali-G610/PanVK GPU 修复），代码已同步上游 v0.11.0 及之后的 `main` 分支更新。
 - 已使用与原版一致的签名和包名构建并发布 `v0.10.3` APK：`iDroid-plus-0.10.3.apk`（versionCode 990，SHA-256：`265c34bdb93025a7cadd6e2034408c3c69c68a528cfaf14c41a76f197b53c1f1`）；此前 `v0.10.2` 为 `iDroid-plus-0.10.2.apk`（versionCode 989，新增系统原生灵动岛，SHA-256：`bc1f18647d7b09e08180ee2709c5b87cbe01ca6772bad69e0fa147d0e95bcf37`）；早期 `v0.10.1` 为 `iDroid-plus-0.10.1.apk`（SHA-256：`0adaf7b0967cdfc2b558dc6cfa695c543fdad6774c4cb65390a023c6ab40f477`）。
 - 本项目保留了 Android 应用包名 `com.antutu.ABenchMark`，以便在相同签名密钥下覆盖安装旧版本。
 - 针对国产手机环境调整包名，是为了匹配国产系统在性能调度、兼容性判断与资源分配方面的策略，从而尽量激发手机的最大性能。
@@ -15,6 +15,9 @@
 
 ## 已同步的上游更新
 
+- 合并上游 iDroid v0.11.0：原生灵动岛、Night Shift/True Tone、外接键盘/鼠标/游戏控制器、App cryptex、显示与内核性能改进，以及 0.11 的 GPU 宿主与 reims-vgpu/metal2vulkan 补丁。
+- 保留 iDroid+ 的软件 SEP/SEP 封包 AKS（不采用上游 0.11 的主密钥 AKS）、Apple 账户/iCloud 研究链路、Siri 唤醒、固定刷新率与国产手机优化。
+- 合入 Mali-G610/PanVK 修复：kbase 上不使用 DRM syncobj payload 拷贝；Photos 全尺寸 4:2:0 照片改用设备平面采样值，修复变绿。
 - 合并上游 iDroid v0.10 / `main` 分支自 v0.9 以来的 964 个提交，包含新的 GPU 宿主、视频编码流、macOS 桌面、权限助手、网络与 DNS、IPA 安装器及测试套件等。
 - 保留上游在内核、显示、相机、固件准备与主机工具方面的最新改动；仅在仍有额外收益的地方叠加本项目的优化。
 - 相机预览确认协议与上游新增的视频编码链路存在冲突，已采用上游更完整的相机与编码器实现。
@@ -62,7 +65,7 @@
 
 - 上游默认禁用 `bluetoothd` 与 `bluetoothuserd`，且没有模拟 Apple 蓝牙控制器、HCI 传输与固件下载协议；在缺少蓝牙芯片的虚拟环境中直接启用 `bluetoothd` 会反复启动失败并拖慢系统（`kernel/bsd_sysctl.cpp` 的 `kern.hv_vmm_present` 特判即用于让它保持空闲），因此本轮不启用 iOS 原生蓝牙守护进程。
 - 新增 iOS 模式下的物理键盘与蓝牙 HID 键盘事件转发：Android 收到来自实体/蓝牙键盘的按键后，经 `MacKeyMap` 转换为 USB HID 键盘用法页（0x07），通过 `PanelLink` 发送到内核的 HID 键盘服务，使连接到 Android 的蓝牙键盘可以在 iOS 文本输入中使用；虚拟键盘、对话框获得焦点、游戏手柄与非键盘来源事件会被过滤，修饰键重复按下不会重复发送。
-- 蓝牙耳机/音箱可通过 Android 的媒体音频路由播放 iDroid 的声音（`AudioLink` 使用 `AudioTrack` 的 `USAGE_MEDIA`），但 iOS 内没有蓝牙配对/AirPods 高级功能；蓝牙鼠标、触控板、游戏手柄与 iOS 原生 BLE 应用（CoreBluetooth）尚未桥接。
+- 蓝牙耳机/音箱可通过 Android 的媒体音频路由播放 iDroid 的声音（`AudioLink` 使用 `AudioTrack` 的 `USAGE_MEDIA`），但 iOS 内没有蓝牙配对/AirPods 高级功能。0.11 已合入上游的外接键盘、鼠标与游戏控制器桥接；iOS 原生 BLE 应用（CoreBluetooth）仍未模拟。
 
 ### 系统维护、重启与外观
 

@@ -19,7 +19,7 @@ O=build/apk
 # VERSION_CODE give them.
 if [ -z "$VERSION_NAME" ]; then
   VERSION_NAME="$(git describe --tags --match 'v[0-9]*' --dirty 2>/dev/null | sed 's/^v//')"
-  [ -n "$VERSION_NAME" ] || { VERSION_NAME=0.10; echo "build-apk.sh: no git tag: version $VERSION_NAME"; }
+  [ -n "$VERSION_NAME" ] || { VERSION_NAME=0.11; echo "build-apk.sh: no git tag: version $VERSION_NAME"; }
 fi
 if [ -z "$VERSION_CODE" ]; then
   VERSION_CODE="$(git rev-list --count HEAD 2>/dev/null)"
@@ -74,7 +74,7 @@ NDK="${ANDROID_NDK:-$SDK/ndk/29.0.14206865}"
 CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1)/bin/aarch64-linux-android29-clang"
 # These direct NDK links also need 16 KiB ELF alignment on toolchains that default to 4 KiB.
 PAGE_LDFLAGS=-Wl,-z,max-page-size=16384,-z,common-page-size=16384
-"$CC" "$PAGE_LDFLAGS" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c \
+"$CC" "$PAGE_LDFLAGS" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c app/jni/video.c \
   -landroid -lnativewindow -llog -ldl
 "$CC" "$PAGE_LDFLAGS" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
@@ -164,6 +164,16 @@ awk '
   $1 == "Alignment:" && load { ++loads; if ($2 < 16384) bad = 1 }
   END { check(); exit (failed || !file) }
 ' "$O/elf-headers.txt" >&2
+# The GPU host library statically links third-party components (jemalloc).
+if [ -f "$O/lib/arm64-v8a/libreims_vgpu.so" ]; then
+  if [ ! -s build/gpu/host/LICENSES.txt ]; then
+    echo "build-apk.sh: missing build/gpu/host/LICENSES.txt (rebuild with scripts/build-gpu.sh lib host)" >&2
+    exit 1
+  fi
+  mkdir -p "$O/assets"
+  cat build/gpu/host/LICENSES.txt >> "$O/assets/NOTICES.txt"
+  (cd "$O" && zip -q base.apk assets/NOTICES.txt)
+fi
 # Both the standalone shim and a full driver build carry license notices.
 if [ -f "$O/lib/arm64-v8a/libidroid_vulkan.so" ]; then
   mkdir -p "$O/assets"
@@ -191,6 +201,11 @@ if [ -f build/guest-audio/iDroidAudio.driver/iDroidAudio ]; then
 else
   echo "build-apk.sh: no build/guest-audio: iOS will have no sound device"
 fi
+if [ -f build/guest-gamepad/GamepadOutput.plugin/GamepadOutput ]; then
+  mkdir -p "$O/assets/gamepad"
+  cp -R build/guest-gamepad/GamepadOutput.plugin "$O/assets/gamepad/"
+  (cd "$O" && zip -q -r base.apk assets/gamepad)
+fi
 if [ -f build/guest-audio-mac/iDroidAudio.driver/Contents/MacOS/iDroidAudio ]; then
   mkdir -p "$O/assets/audio-mac"
   cp -R build/guest-audio-mac/iDroidAudio.driver "$O/assets/audio-mac/"
@@ -213,13 +228,18 @@ for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
+mkdir -p "$O/assets/daemons-mac"
 if [ -f build/guest-dns/idroid-dns-mac ]; then
-  mkdir -p "$O/assets/daemons-mac"
   cp build/guest-dns/idroid-dns-mac "$O/assets/daemons-mac/idroid-dns"
-  (cd "$O" && zip -q -r base.apk assets/daemons-mac)
 else
   echo "build-apk.sh: no build/guest-dns/idroid-dns-mac"
 fi
+if [ -f build/guest-installer/idroid-mac-input ]; then
+  cp build/guest-installer/idroid-mac-input "$O/assets/daemons-mac/"
+else
+  echo "build-apk.sh: no build/guest-installer/idroid-mac-input"
+fi
+(cd "$O" && zip -q -r base.apk assets/daemons-mac)
 if [ -d build/guest-installer/share ]; then
   mkdir -p "$O/assets/share"
   cp -R build/guest-installer/share/Payload "$O/assets/share/"
