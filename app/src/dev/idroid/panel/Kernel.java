@@ -272,7 +272,7 @@ final class Kernel {
         if (cpuDisplay) {
             // Drawn on the CPU there are no GPU options, --refresh included: at most ikernel's
             // default 60, whatever the screen allows, or Settings' refresh rate where lower.
-            int limited = Gpu.limitedRate(c, refresh);
+            int limited = Gpu.limitedRate(c);
             if (limited > 0) {
                 cmd.add("--refresh");
                 cmd.add(String.valueOf(limited));
@@ -917,7 +917,10 @@ final class Kernel {
         boolean sileo = expected == Device.PHONE
                 && prefs.getBoolean(SileoBootstrap.ENABLED + expected.model, false)
                 && SileoBootstrap.isInstalled(root);
-        GuestFiles.install(c, root, camera, sileo);
+        boolean islandFill = expected == Device.PHONE && "always".equals(BootStats.resolveDynamicIslandMode(
+                prefs.getString(DYNAMIC_ISLAND, "off"),
+                lines(new File(expected.home(c), "ikernel.args"))));
+        GuestFiles.install(c, root, camera, sileo, islandFill);
         if (expected.ios()) Locales.apply(c, root);
     }
 

@@ -167,13 +167,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final ColorTransform color = new ColorTransform();
     private long linkBaseline;
 
-    void observe(PanelLink source, BootStats boot, boolean fresh) {
+    private boolean firstSetup;         // guarded by lock
+    private boolean firstSetupFrame;    // guarded by lock
+
+    void observe(PanelLink source, BootStats boot, boolean fresh, boolean first) {
         boolean resetOrientation = false;
+        boolean hasLayerFrame = first && !fresh && DisplayLink.onScreen(this);
         synchronized (lock) {
             if (link != source) return;
             if (stats != boot) color.set(null);
             stats = boot;
             linkBaseline = linkFrames;
+            firstSetup = first;
+            firstSetupFrame = hasLayerFrame;
             if (boot != null && !fresh) {
                 boot.resume(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
                 if (orientationSyncedBoot == boot) orientationSynced = true;
@@ -205,7 +211,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         // The diagnostics window may be on a different display or running at a
         // different rate. Record the panel's rate alongside the frame sample.
         Display display = getDisplay();
-        int hz = display == null ? 0 : Math.round(display.getRefreshRate());
+        sampleFrames(display == null ? 0 : Math.round(display.getRefreshRate()));
+    }
+
+    void sampleFrames(int hz) {
         synchronized (lock) {
             if (stats != null && stats == Kernel.stats && !stats.ended())
                 stats.sample(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames() + linkFrames - linkBaseline,
@@ -1229,13 +1238,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** Clears the CPU fallback bitmap and its staging buffer once the GPU layer has completed on screen. */
     void onLayerShown() {
         if (!DisplayLink.onScreen(this)) return;
-        boolean hadFrame;
+        boolean hadFrame, showSetup;
         synchronized (lock) {
             if (link != null) link.releaseFrameBuffer();
             hadFrame = frame != null;
             frame = null;
+            showSetup = firstSetup && !firstSetupFrame;
+            firstSetupFrame |= firstSetup;
         }
-        if (hadFrame) draw();
+        if (hadFrame || showSetup) draw();
+        if (showSetup) keepMoving();
     }
 
     /** Keeps the picture moving while the animation tells its story or fades, or may soon start. */
@@ -1290,7 +1302,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** iOS is there with its Home Screen (or should be by now). Holds lock. */
     private boolean up(long now) {
         if (mac) return connected && (DisplayLink.frames() + linkFrames > 0 || now - connectedAt >= readyAtLatest);
-        return connected && (ready || now - connectedAt >= readyAtLatest);
+        return connected && (ready || firstSetupFrame || now - connectedAt >= readyAtLatest);
     }
 
     /** iosShown without moving anything on. Holds lock. */
@@ -1363,6 +1375,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 }
                 frame.copyPixelsFromBuffer(pixels);
                 ++linkFrames;
+                firstSetupFrame |= firstSetup;
             }
         }
         if (resized) {
@@ -1939,9 +1952,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** iOS is on the panel, to take a back gesture. */
     boolean showsIos() {
-        if (link == null || !panelOn || waking) return false;
+        return link != null && !waking && displayReady();
+    }
+
+    // Also checked by the microphone worker, which must not read UI-only touch state.
+    boolean displayReady() {
         synchronized (lock) {
-            return connected && splashStart == 0;
+            return panelOn && !failed && connected && splashStart == 0;
         }
     }
 

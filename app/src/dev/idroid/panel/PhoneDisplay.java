@@ -4,6 +4,7 @@ package dev.idroid.panel;
 /** The phone's logical size and the pixels drawn per point, fixed for one boot. */
 final class PhoneDisplay {
     static final String PREFS = "phone-display", WIDTH = "points", SCALE = "scale";
+    static final int DEFAULT_SCALE = 3;
     static final String PIXEL_PERFECT = "pixel-perfect";
     static final int AUTO = -1;
     // 360 pt at 3x is 1080 pixels wide: on the many 1080 x 2340 (19.5:9) phones, such as the
@@ -25,7 +26,7 @@ final class PhoneDisplay {
         this.shortSide = shortSide;
         this.longSide = longSide;
         this.quality = quality == AUTO || quality == 2 ? quality : 3;
-        scale = this.quality == AUTO ? (saving ? 2 : 3) : this.quality;
+        scale = this.quality == AUTO ? (saving ? 2 : DEFAULT_SCALE) : this.quality;
         if (requested == AUTO) {
             requestedWidth = AUTO;
             points = autoPoints(shortSide, longSide, scale);

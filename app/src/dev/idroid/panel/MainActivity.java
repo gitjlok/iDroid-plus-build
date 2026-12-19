@@ -95,7 +95,6 @@ public final class MainActivity extends Activity {
                     panel.syncRotation();
                 }
             }
-            panel.onDisplayChanged(d);
         }
     };
 
