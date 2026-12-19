@@ -2772,6 +2772,7 @@ Sys connect_socket(int fd, Address& dst) {
     threads::BlockingGuard bg(threads::fd_may_block(fd));
     result = host(connect(fd, dst.ptr(), dst.len));
   }
+  store_connect(fd, dst, result.err);
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
   else kevent::socket_ready(fd);
   return result;
