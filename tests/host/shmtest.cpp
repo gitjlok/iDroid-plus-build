@@ -35,6 +35,7 @@ void logf(const char* fmt, ...) {
 using namespace idroid;
 
 static int failures;
+static const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
 
 static void check(bool ok, const char* what) {
   printf("%s %s\n", ok ? "ok" : "FAIL", what);
@@ -48,7 +49,7 @@ static bool all_zero(const uint8_t* p, size_t n) {
 }
 
 static size_t count_resident_pages(void* addr, size_t len) {
-  std::vector<unsigned char> vec((len + 4095) / 4096, 0);
+  std::vector<unsigned char> vec((len + page_size - 1) / page_size, 0);
   if (mincore(addr, len, vec.data()) != 0) return static_cast<size_t>(-1);
   size_t resident = 0;
   for (unsigned char v : vec)
@@ -57,9 +58,9 @@ static size_t count_resident_pages(void* addr, size_t len) {
 }
 
 static void check_tail_non_resident(const void* p, size_t n, const char* what) {
-  if (sysconf(_SC_PAGESIZE) != 4096) return;
-  uintptr_t page1 = (reinterpret_cast<uintptr_t>(p) + 4095) & ~uintptr_t{4095};
-  uintptr_t end_aligned = (reinterpret_cast<uintptr_t>(p) + n + 4095) & ~uintptr_t{4095};
+  const uintptr_t mask = page_size - 1;
+  uintptr_t page1 = (reinterpret_cast<uintptr_t>(p) + mask) & ~mask;
+  uintptr_t end_aligned = (reinterpret_cast<uintptr_t>(p) + n + mask) & ~mask;
   size_t tail_len = static_cast<size_t>(end_aligned - page1);
   check(tail_len == n, "punched tail length covers final partial page");
   check(count_resident_pages(reinterpret_cast<void*>(page1), tail_len) == 0, what);
@@ -122,6 +123,19 @@ int main() {
   check_tail_non_resident(b4, kBig, "large alloc after alloc_raw preserves zero-hole residency");
   check(all_zero(b4, kBig), "large alloc after alloc_raw+free is zero across full 2 MiB");
   shm::free(b4);
+
+  // Linux rounds MADV_REMOVE up to the end of a host page. A 4 KiB tail on a
+  // 16 KiB host must be cleared without discarding what follows it.
+  uint8_t* block = static_cast<uint8_t*>(shm::alloc(4 * page_size));
+  memset(block, 0xA5, 4 * page_size);
+  uintptr_t start = (reinterpret_cast<uintptr_t>(block) + page_size) & ~(page_size - 1);
+  auto* first = reinterpret_cast<uint8_t*>(start);
+  const size_t len = page_size + page_size / 4;
+  shm::zero(first, len);
+  check(all_zero(first, len), "zero clears the full requested range");
+  check(first[-1] == 0xA5 && first[len] == 0xA5 && first[2 * page_size - 1] == 0xA5,
+        "zero preserves both sides of a partial-page range");
+  shm::free(block);
 
   if (failures) {
     fprintf(stderr, "shmtest: %d failed\n", failures);

@@ -7,6 +7,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -17,6 +18,29 @@
 
 namespace idroid::bsd_fd {
 namespace d = idroid::darwin;
+
+int preallocate(int fd, Fstore& request) {
+  const int access = fcntl(fd, F_GETFL);
+  if (access < 0) return d::err(errno);
+  if ((access & O_ACCMODE) == O_RDONLY) return d::EBADF_;
+  struct stat st{};
+  if (fstat(fd, &st) < 0) return d::err(errno);
+  if (!S_ISREG(st.st_mode)) return d::EBADF_;
+  if (d::is_macos_sealed_fd(fd)) return d::EROFS_;
+
+  // Darwin F_ALLOCATECONTIG, F_ALLOCATEALL and F_ALLOCATEPERSIST. Linux
+  // reserves the entire range, leaving physical placement to the filesystem.
+  constexpr uint32_t known = 0x02 | 0x04 | 0x08;
+  if ((request.flags & ~known) || request.length < 0) return d::EINVAL_;
+  // F_VOLPOSMODE requests a specific volume position, which fallocate cannot express.
+  if (request.posmode == 4) return request.offset > 0 ? d::ENOTSUP_ : d::EINVAL_;
+  if (request.posmode != 3 || request.offset != 0) return d::EINVAL_;  // F_PEOFPOSMODE
+  if (request.length > INT64_MAX - st.st_size) return d::err(EFBIG);
+  if (request.length && fallocate(fd, FALLOC_FL_KEEP_SIZE, st.st_size, request.length) < 0)
+    return d::err(errno);
+  request.bytesalloc = request.length;
+  return 0;
+}
 
 bool listed_at(const uint8_t* block, size_t used, size_t* at, Listed* out) {
   // Darwin's record: d_ino, d_seekoff, d_reclen, d_namlen, d_type, d_name, 8-aligned.

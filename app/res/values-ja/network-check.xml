@@ -11,6 +11,10 @@
     <string name="net_unknown">状態不明</string>
     <string name="net_offline">有効なネットワークなし</string>
     <string name="net_consent">ゲストのネットワークはまだテストされていません。%1$s 内でチェックを実行しますか？ インターフェースの確認、example.com の名前解決、および Cookie・認証情報・ファイルを含まない https://example.com/ への HTTPS HEAD リクエストを送信します。接続先サイトにはあなたのパブリック IP アドレスが見えます。</string>
+    <string name="net_store">App Store</string>
+    <string name="net_store_consent">「App Store」を選ぶと、Android から https://apps.apple.com/ にも HTTPS HEAD リクエストを送信します。Apple には公開 IP アドレスが表示されます。公開ページのみを確認し、サインインは行いません。</string>
+    <string name="net_store_report">Android · apps.apple.com\nHTTPS · %1$s</string>
+    <string name="net_store_dns">DNS 名前解決に失敗しました</string>
     <string name="net_run">診断を実行</string>
     <string name="net_not_running">ゲストは未テストです。選択中のシステムを起動してから再試行してください。</string>
     <string name="net_unavailable">ゲストから結果を取得できませんでした。ゲスト側で最新版の iDroid ヘルパーが動作しているか確認してください。</string>

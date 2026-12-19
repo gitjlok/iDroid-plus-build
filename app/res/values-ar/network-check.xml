@@ -11,6 +11,10 @@
     <string name="net_unknown">الحالة غير معروفة</string>
     <string name="net_offline">لا توجد شبكة نشطة</string>
     <string name="net_consent">لم تُختبر شبكة النظام الضيف بعد. تشغيل فحص داخل %1$s؟ سيفحص الواجهة، ويحلّ اسم example.com، ويرسل طلب HTTPS HEAD إلى https://example.com/ دون ملفات تعريف الارتباط أو بيانات اعتماد أو ملفات. يمكن للموقع رؤية عنوان IP العام الخاص بك.</string>
+    <string name="net_store">App Store</string>
+    <string name="net_store_consent">اختر «App Store» لإرسال طلب HTTPS HEAD إضافي من Android إلى https://apps.apple.com/. يمكن لشركة Apple رؤية عنوان IP العام الخاص بك. يقتصر الاختبار على الصفحة العامة ولا يسجل الدخول.</string>
+    <string name="net_store_report">Android · apps.apple.com\nHTTPS · %1$s</string>
+    <string name="net_store_dns">تعذر حل اسم النطاق عبر DNS</string>
     <string name="net_run">تشغيل الفحص</string>
     <string name="net_not_running">لم يُختبر النظام الضيف. شغّل النظام المحدد وحاول مرة أخرى.</string>
     <string name="net_unavailable">لا توجد نتيجة من النظام الضيف. تأكد من أن النظام الضيف يشغّل الإصدار الحالي من مساعد iDroid.</string>

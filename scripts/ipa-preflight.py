@@ -121,6 +121,7 @@ def read_at(stream, offset, size, end):
 
 def check_slice(stream, offset, size):
     end = offset + size
+    encrypted = False
     header = read_at(stream, offset, 8, end)
     if struct.unpack("<II", header) != (MH_MAGIC_64, ARM64):
         fail("the executable has no 64-bit ARM code", 4)
@@ -138,8 +139,9 @@ def check_slice(stream, offset, size):
             if length < (24 if cmd == LC_ENCRYPTION_INFO_64 else 20):
                 fail("truncated encryption command")
             if struct.unpack("<I", read_at(stream, offset + 16, 4, end))[0]:
-                fail("this app is encrypted. Use an unencrypted build from its developer.", 2)
+                encrypted = True
         offset += length
+    return encrypted
 
 
 def lc_string(data, start, offset, limit):
@@ -248,7 +250,7 @@ def describe(archive):
 
     This reports metadata only (bundle info, architectures, encryption status,
     platforms, dylib dependencies, signature). It never decrypts FairPlay content:
-    an encrypted executable is reported as such, not made installable.
+    the guest installer may decrypt an encrypted executable after this report.
     """
     app, members = payload(archive)
     root = "Payload/" + app + "/"
@@ -307,8 +309,7 @@ def check_executable(stream, size):
     # Match the thin and universal formats handled by idroid-installd.
     magic, count = struct.unpack(">II", read_at(stream, 0, 8, size))
     if magic != FAT_MAGIC:
-        check_slice(stream, 0, size)
-        return
+        return check_slice(stream, 0, size)
     if count > (size - 8) // 20 or count > 4096:
         fail("invalid universal binary architecture table")
     slices = []
@@ -321,11 +322,13 @@ def check_executable(stream, size):
     if not slices:
         fail("the executable has no 64-bit ARM code", 4)
     previous_end = 0
+    encrypted = False
     for start, length in sorted(slices):
         if start < previous_end:
             fail("overlapping arm64 slices")
-        check_slice(stream, start, length)
+        encrypted = check_slice(stream, start, length) or encrypted
         previous_end = start + length
+    return encrypted
 
 
 def payload(archive):
@@ -404,7 +407,7 @@ def preflight(archive, out=None):
     if not executable.file_size:
         fail("empty executable: " + exe, 3)
     with archive.open(executable) as stream:
-        check_executable(stream, executable.file_size)
+        encrypted = check_executable(stream, executable.file_size)
     bundle = info.get("CFBundleIdentifier")
     if not isinstance(bundle, str) or not bundle:
         fail("missing CFBundleIdentifier in Info.plist")
@@ -413,7 +416,8 @@ def preflight(archive, out=None):
     if out is not None:
         extract(archive, members, root, out)
         print(app)
-    print(f"preflight: {bundle} {version} [arm64] minos={minimum} cryptid=0", file=sys.stderr)
+    print(f"preflight: {bundle} {version} [arm64] minos={minimum} cryptid={int(encrypted)}",
+          file=sys.stderr)
 
 
 if __name__ == "__main__":

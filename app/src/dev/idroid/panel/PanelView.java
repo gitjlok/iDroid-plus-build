@@ -1949,9 +1949,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** iOS is on the panel, to take a back gesture. */
     boolean showsIos() {
-        if (link == null || !panelOn || waking) return false;
+        return link != null && !waking && displayReady();
+    }
+
+    // Also checked by the microphone worker, which must not read UI-only touch state.
+    boolean displayReady() {
         synchronized (lock) {
-            return connected && splashStart == 0;
+            return panelOn && !failed && connected && splashStart == 0;
         }
     }
 

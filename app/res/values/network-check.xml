@@ -11,6 +11,10 @@
     <string name="net_unknown">Status unknown</string>
     <string name="net_offline">No active network</string>
     <string name="net_consent">Guest network not tested yet. Run a check inside %1$s? It will check the interface, resolve example.com and send an HTTPS HEAD request to https://example.com/ without cookies, credentials or files. The site can see your public IP address.</string>
+    <string name="net_store">App Store</string>
+    <string name="net_store_consent">Choose “App Store” to also send an HTTPS HEAD request from Android to https://apps.apple.com/. Apple can see your public IP address. This checks the public page only. It does not sign in.</string>
+    <string name="net_store_report">Android · apps.apple.com\nHTTPS · %1$s</string>
+    <string name="net_store_dns">DNS lookup failed</string>
     <string name="net_run">Run check</string>
     <string name="net_not_running">Guest not tested. Start the selected system and try again.</string>
     <string name="net_unavailable">No guest result. Check that the guest is running the current version of the iDroid helper.</string>

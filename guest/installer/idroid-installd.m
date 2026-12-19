@@ -37,6 +37,7 @@
 #import <Foundation/Foundation.h>
 #include <crt_externs.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
@@ -44,7 +45,10 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdint.h>
 #include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -210,28 +214,57 @@ static void watchOrientationLock(void) {
 }
 
 // kHomeReady once SpringBoard says it has finished starting (written whole: the app sees it
-// appear by its name).
+// appear by its name). notify_register_dispatch crashes this process in libdispatch, so use
+// the file-descriptor notification API on a dedicated thread instead.
+static void homeReadyNow(void) {
+  mkdir("/private/var/idroid", 0755);
+  char part[sizeof kHomeReady + 5];
+  snprintf(part, sizeof part, "%s.part", kHomeReady);
+  int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  bool written = fd >= 0 && write(fd, "1\n", 2) == 2;
+  if (fd >= 0 && close(fd) != 0) written = false;
+  if (!written || rename(part, kHomeReady) != 0) {
+    NSLog(@"%s: %s", kHomeReady, strerror(errno));
+    return;
+  }
+  NSLog(@"the Home Screen is up");
+  gSpringBoardReady = YES;
+  publishOrientationLock(YES);  // a new SpringBoard: what it has now
+}
+
+static void* watchHomeThread(void* arg) {
+  int fd = (int)(intptr_t)arg;
+  for (;;) {
+    int token = 0;
+    ssize_t n = read(fd, &token, sizeof token);
+    if (n == (ssize_t)sizeof token) {
+      @autoreleasepool { homeReadyNow(); }
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      break;
+    }
+  }
+  return NULL;
+}
+
 static void watchHome(void) {
   static int token;
-  notify_register_dispatch("com.apple.springboard.finishedstartup", &token,
-                           dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(int t) {
-    (void)t;
-    mkdir("/private/var/idroid", 0755);
-    char part[sizeof kHomeReady + 5];
-    snprintf(part, sizeof part, "%s.part", kHomeReady);
-    int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    bool written = fd >= 0 && write(fd, "1\n", 2) == 2;
-    if (fd >= 0 && close(fd) != 0) written = false;
-    if (!written || rename(part, kHomeReady) != 0)
-      NSLog(@"%s: %s", kHomeReady, strerror(errno));
-    else {
-      NSLog(@"the Home Screen is up");
-      dispatch_async(orientationLockQueue(), ^{
-        gSpringBoardReady = YES;
-        publishOrientationLock(YES);  // a new SpringBoard: what it has now
-      });
-    }
-  });
+  int fd = -1;
+  uint32_t status = notify_register_file_descriptor(
+      "com.apple.springboard.finishedstartup", &fd, 0, &token);
+  if (status != NOTIFY_STATUS_OK) {
+    NSLog(@"watchHome: notify_register_file_descriptor: %u", status);
+    return;
+  }
+  pthread_t thread;
+  int err = pthread_create(&thread, NULL, watchHomeThread, (void*)(intptr_t)fd);
+  if (err != 0) {
+    NSLog(@"watchHome: pthread_create: %s", strerror(err));
+    close(fd);
+    return;
+  }
+  pthread_detach(thread);
 }
 
 // An alert on the iOS screen (it does not wait for the OK).
@@ -1659,9 +1692,10 @@ int main(int argc, char **argv) {
     size_t size = sizeof enabled;
     packagesEnabled = sysctlbyname("kern.idroid.packages", &enabled, &size, NULL, 0) == 0 &&
                       size == sizeof enabled && enabled == 1;
-    watchControls();
-    watchOrientationLock();
     watchHome();  // first: SpringBoard may finish while the inbox is scanned
+    watchControls();
+    // watchOrientationLock();  // registers a notify source on our serial queue, which
+    // crashes libdispatch in this build; the orientation helper and quick actions still work.
     if (packagesEnabled) watchPkgService();
     else unlink(kPkgSock);  // a socket left by an earlier boot
     dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);

@@ -96,7 +96,10 @@ enum AdhocSignResult {
 // What a signature says besides its code hashes. Every member may be NULL (or 0 / false): the
 // identifier then defaults, the team ID and the entitlements are left out. The entitlements
 // are the payloads only (an XML plist, its DER encoding), without blob headers. Setting
-// keep_existing_signature preserves any existing LC_CODE_SIGNATURE byte-for-byte.
+// keep_existing_signature preserves any existing LC_CODE_SIGNATURE byte-for-byte, and
+// force_resign replaces it even when no entitlements are supplied (the existing
+// entitlements are kept, or the caller's replace them). force_resign is for binaries
+// whose bytes changed under an existing signature, such as FairPlay-decrypted ones.
 struct AdhocSignInfo {
   const char* identifier;
   const char* team_id;
@@ -105,6 +108,7 @@ struct AdhocSignInfo {
   const uint8_t* ents_der;
   size_t ents_der_len;
   bool keep_existing_signature;
+  bool force_resign;
 };
 
 static inline uint32_t adhoc_le32(const uint8_t* p) {
@@ -1222,6 +1226,12 @@ static inline enum AdhocEntsPrep adhoc_prepare_resign_entitlements(
   *merged_xml = *merged_der = NULL;
   *merged_xml_len = *merged_der_len = 0;
   if (cs_off > slice_len || cs_size > slice_len - cs_off || cs_size < 12u) return ADHOC_ENTS_SKIP;
+  bool caller_has = info && ((info->ents_xml && info->ents_xml_len > 0) ||
+                             (info->ents_der && info->ents_der_len > 0));
+  // A forced re-sign with the caller's own entitlements replaces the old ones as they are;
+  // the app's team and keychain group must not be inherited from the previous signature.
+  if (info && info->force_resign && !info->keep_existing_signature && caller_has)
+    return ADHOC_ENTS_USE_CALLER;
   const uint8_t* sb = slice + cs_off;
   if (adhoc_be32(sb) != ADHOC_CSMAGIC_EMBEDDED_SIGNATURE) return ADHOC_ENTS_SKIP;
   uint32_t sb_len = adhoc_be32(sb + 4);
@@ -1254,6 +1264,27 @@ static inline enum AdhocEntsPrep adhoc_prepare_resign_entitlements(
     }
   }
   if (!has_xml && !has_der) return ADHOC_ENTS_USE_CALLER;
+  if (info && info->force_resign && !info->keep_existing_signature && !caller_has) {
+    // Re-sign without changing the entitlements that are already there.
+    if (has_xml && xml_n > 0) {
+      *merged_xml = (uint8_t*)malloc(xml_n);
+      if (!*merged_xml) return ADHOC_ENTS_ERROR;
+      memcpy(*merged_xml, xml_p, xml_n);
+      *merged_xml_len = xml_n;
+    }
+    if (has_der && der_n > 0) {
+      *merged_der = (uint8_t*)malloc(der_n);
+      if (!*merged_der) {
+        free(*merged_xml);
+        *merged_xml = NULL;
+        *merged_xml_len = 0;
+        return ADHOC_ENTS_ERROR;
+      }
+      memcpy(*merged_der, der_p, der_n);
+      *merged_der_len = der_n;
+    }
+    return ADHOC_ENTS_USE_MERGED;
+  }
 
   struct AdhocPlistVal *xml_dict = NULL, *der_dict = NULL, *caller_dict = NULL, *base = NULL;
   enum AdhocEntsPrep res = ADHOC_ENTS_SKIP;
@@ -1363,7 +1394,8 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
       old_cs_off = adhoc_le32(slice + off + 8);
       old_cs_size = adhoc_le32(slice + off + 12);
       if (old_cs_size > 0) {
-        if (!want_ents || (info && info->keep_existing_signature)) {
+        bool forced = info && info->force_resign && !info->keep_existing_signature;
+        if (!forced && (!want_ents || (info && info->keep_existing_signature))) {
           return ADHOC_SIGN_SKIPPED;
         }
       }
@@ -1964,7 +1996,7 @@ static inline bool adhoc_app_entitlements(const char* team, const char* bundle_i
 
 // Ad-hoc signs `path` with only an identifier: no team ID, no entitlements.
 static inline enum AdhocSignResult adhoc_sign_file(const char* path, const char* identifier) {
-  struct AdhocSignInfo info = {identifier, NULL, NULL, 0, NULL, 0, false};
+  struct AdhocSignInfo info = {identifier, NULL, NULL, 0, NULL, 0, false, false};
   return adhoc_sign_file_info(path, &info);
 }
 

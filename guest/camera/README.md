@@ -20,9 +20,24 @@ BT.601 and BT.709 and falls back to VideoToolbox for other matrices or if
 conversion fails. Check preview latency during and after recording, then
 inspect the saved frame timestamps separately.
 
+## Viewfinder checks
+
+On iOS 27, `cameracaptured` uses the guest Metal bundle for the preview.
+If the first frames appear and the viewfinder then goes black, check the
+crash log for an unrecognized selector on `RgfxRenderCommandEncoder`.
+The camera uses `setViewportTransformEnabled:`, `setAlphaTestReferenceValue:`
+and the one-argument `setPrimitiveRestartEnabled:`. After changing these
+patches, run `scripts/gpu-sources.sh reims-vgpu` and, on a Mac with Xcode,
+`scripts/build-gpu.sh bundle` before packaging the APK.
+
+With hardware rendering enabled, keep the rear preview open for a minute,
+switch to the front camera, take a photo and check the saved image. Return
+to the Home Screen and reopen Camera to check that the preview resumes.
+
 On a foreground device, close the guest Camera and run
-`python3 spikes/camera/test-stream.py --package dev.idroid.panel` to exercise
-the two Android streams and reopen the first available lens.
+`python3 spikes/camera/test-stream.py --package com.antutu.ABenchMark` to
+exercise the Android streams and reopen the first available lens. This
+socket test runs independently of the guest renderer.
 
 ## Hardware AVC recording
 
@@ -46,7 +61,7 @@ or invalid reply ends the session and reports the error for the remaining
 frames and the final drain. Pausing the activity keeps the session open.
 Closing the camera link disconnects all encoder sessions.
 
-Run `python3 spikes/camera/test-encoder.py --package dev.idroid.panel` with
+Run `python3 spikes/camera/test-encoder.py --package com.antutu.ABenchMark` with
 the app in front to test two hardware sessions, keyframes and chroma order
 without opening either lens. The first session pauses for longer than the
 socket handshake timeout before sending the final frame.

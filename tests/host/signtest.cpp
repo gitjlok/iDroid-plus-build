@@ -403,7 +403,7 @@ int main() {
     auto raw = make_macho(ADHOC_CPU_TYPE_ARM64, ADHOC_MH_EXECUTE, 0x8000, 0x124);
     check(write_file(p, raw.data(), raw.size()), "write entitled MH_EXECUTE");
     struct AdhocSignInfo info = {
-        "com.example.app", "IDROIDAPPS", xml, xml_len, der, der_len, false};
+        "com.example.app", "IDROIDAPPS", xml, xml_len, der, der_len, false, false};
     check(adhoc_sign_file_info(p.c_str(), &info) == ADHOC_SIGN_SIGNED, "sign MH_EXECUTE with entitlements");
     std::vector<uint8_t> b;
     check(read_file(p, &b), "read entitled MH_EXECUTE");
@@ -462,7 +462,7 @@ int main() {
     check(adhoc_app_entitlements("IDROIDAPPS", "com.example.app", &xml, &xml_len, &der, &der_len),
           "2c: build app entitlements");
     struct AdhocSignInfo app_info = {
-        "com.example.app", "IDROIDAPPS", xml, xml_len, der, der_len, false};
+        "com.example.app", "IDROIDAPPS", xml, xml_len, der, der_len, false, false};
 
     // 2c-1 & 2c-2: Ad-hoc signed with no entitlements -> re-signed in place, then idempotent.
     std::string p1 = std::string(dir) + "/SignedNoEnts";
@@ -486,6 +486,37 @@ int main() {
     check(read_file(p1, &b1_again) && b1_again == b1, "2c: idempotent re-sign left bytes untouched");
     unlink(p1.c_str());
 
+    // 2c-1b: force_resign refreshes a signature whose code bytes changed, as after FairPlay
+    //        decryption. Without caller entitlements the existing ones are kept; with them,
+    //        the caller's team and entitlements replace the old signature's.
+    std::string p_force = std::string(dir) + "/ForceResign";
+    check(write_file(p_force, raw1.data(), raw1.size()), "2c: write MH_EXECUTE for force_resign");
+    check(adhoc_sign_file_info(p_force.c_str(), &app_info) == ADHOC_SIGN_SIGNED,
+          "2c: pre-sign for force_resign");
+    std::vector<uint8_t> force_b;
+    check(read_file(p_force, &force_b) && force_b.size() > 4096, "2c: read force_resign binary");
+    force_b[4096] ^= 0xFF;
+    check(write_file(p_force, force_b.data(), force_b.size()), "2c: change code bytes");
+    struct AdhocSignInfo force_keep = {
+        "com.example.app", "IDROIDAPPS", nullptr, 0, nullptr, 0, false, true};
+    check(adhoc_sign_file_info(p_force.c_str(), &force_keep) == ADHOC_SIGN_SIGNED,
+          "2c: force_resign signs changed bytes without caller entitlements");
+    std::vector<uint8_t> force_after;
+    check(read_file(p_force, &force_after) &&
+              verify_entitled_slice(force_after.data(), force_after.size(), "com.example.app",
+                                    "IDROIDAPPS", xml, xml_len, der, der_len, 1),
+          "2c: force_resign kept existing entitlements and refreshed code hashes");
+    struct AdhocSignInfo force_replace = {
+        "com.example.app", "FORCETEAM1", xml, xml_len, der, der_len, false, true};
+    check(adhoc_sign_file_info(p_force.c_str(), &force_replace) == ADHOC_SIGN_SIGNED,
+          "2c: force_resign with caller entitlements re-signs an already signed binary");
+    std::vector<uint8_t> force_replaced;
+    check(read_file(p_force, &force_replaced) &&
+              verify_entitled_slice(force_replaced.data(), force_replaced.size(), "com.example.app",
+                                    "FORCETEAM1", xml, xml_len, der, der_len, 1),
+          "2c: force_resign replaced the team and entitlements");
+    unlink(p_force.c_str());
+
     // 2c-3: Existing non-keychain capabilities (app groups, booleans, ints, nested dicts—even if a
     //       nested dict uses key "application-identifier") are preserved and merged with keychain
     //       entitlements in both XML and DER.
@@ -503,7 +534,7 @@ int main() {
         "</dict></plist>\n";
     struct AdhocSignInfo other_info = {
         "com.example.app", nullptr, reinterpret_cast<const uint8_t*>(kOtherXml), strlen(kOtherXml),
-        nullptr, 0, false};
+        nullptr, 0, false, false};
     check(adhoc_sign_file_info(p2.c_str(), &other_info) == ADHOC_SIGN_SIGNED,
           "2c: pre-sign with non-keychain XML entitlements");
     check(adhoc_sign_file_info(p2.c_str(), &app_info) == ADHOC_SIGN_SIGNED,
@@ -556,7 +587,7 @@ int main() {
         "<plist version=\"1.0\"><dict><key>blob</key><data>AAAA</data></dict></plist>\n";
     struct AdhocSignInfo data_info = {
         "com.example.app", nullptr, reinterpret_cast<const uint8_t*>(kDataXml), strlen(kDataXml),
-        nullptr, 0, false};
+        nullptr, 0, false, false};
     check(adhoc_sign_file_info(p2_data.c_str(), &data_info) == ADHOC_SIGN_SIGNED,
           "2c: pre-sign with <data> entitlement");
     std::vector<uint8_t> data_before, data_after;
@@ -592,7 +623,7 @@ int main() {
           "2c: write MH_EXECUTE for XML/DER conflict");
     struct AdhocSignInfo conflict_pre = {
         "com.example.app", nullptr, reinterpret_cast<const uint8_t*>(kXmlGroupA),
-        strlen(kXmlGroupA), ab_der, ab_der_len, false};
+        strlen(kXmlGroupA), ab_der, ab_der_len, false, false};
     check(adhoc_sign_file_info(p_conflict.c_str(), &conflict_pre) == ADHOC_SIGN_SIGNED,
           "2c: pre-sign with conflicting XML and DER application-groups");
     std::vector<uint8_t> conflict_before, conflict_after;
@@ -617,13 +648,13 @@ int main() {
         "</dict></plist>\n";
     struct AdhocSignInfo folder_pre = {
         "dev.idroid.install.folder", nullptr, reinterpret_cast<const uint8_t*>(kFolderXml),
-        strlen(kFolderXml), nullptr, 0, false};
+        strlen(kFolderXml), nullptr, 0, false, false};
     check(adhoc_sign_file_info(p_assist.c_str(), &folder_pre) == ADHOC_SIGN_SIGNED,
           "2c: pre-sign Assistant extension");
     std::vector<uint8_t> assist_before, assist_after;
     check(read_file(p_assist, &assist_before), "2c: read Assistant binary");
     struct AdhocSignInfo assist_keep = {
-        "dev.idroid.install.folder", "IDROIDAPPS", xml, xml_len, der, der_len, true};
+        "dev.idroid.install.folder", "IDROIDAPPS", xml, xml_len, der, der_len, true, false};
     check(adhoc_sign_file_info(p_assist.c_str(), &assist_keep) == ADHOC_SIGN_SKIPPED,
           "2c: skip bundled Assistant when keep_existing_signature is set");
     check(read_file(p_assist, &assist_after) && assist_after == assist_before,
@@ -639,7 +670,7 @@ int main() {
                               "<key>get-task-allow</key><true/></dict></plist>\n";
     struct AdhocSignInfo big_info = {
         "com.example.app", "TEAMBIG", reinterpret_cast<const uint8_t*>(big_xml_str.data()),
-        big_xml_str.size(), nullptr, 0, false};
+        big_xml_str.size(), nullptr, 0, false, false};
     check(write_file(p3, raw1.data(), raw1.size()), "2c: write MH_EXECUTE for large sig");
     check(adhoc_sign_file_info(p3.c_str(), &big_info) == ADHOC_SIGN_SIGNED,
           "2c: pre-sign with oversized non-keychain signature");
@@ -683,7 +714,7 @@ int main() {
     std::string p4 = std::string(dir) + "/HasXmlKeychain";
     check(write_file(p4, raw1.data(), raw1.size()), "2c: write MH_EXECUTE for existing XML ents");
     struct AdhocSignInfo xml_only_info = {"com.example.app", "ORIGTEAM1", orig_xml, orig_xml_len,
-                                          nullptr, 0, false};
+                                          nullptr, 0, false, false};
     check(adhoc_sign_file_info(p4.c_str(), &xml_only_info) == ADHOC_SIGN_SIGNED,
           "2c: sign with XML-only application-identifier entitlement");
     std::vector<uint8_t> xml_before, xml_after;
@@ -702,7 +733,7 @@ int main() {
         "<string>ORIGTEAM1.com.example.app</string></dict></plist>\n";
     struct AdhocSignInfo ws_info = {
         "com.example.app", "ORIGTEAM1", reinterpret_cast<const uint8_t*>(kWsXml), strlen(kWsXml),
-        nullptr, 0, false};
+        nullptr, 0, false, false};
     check(adhoc_sign_file_info(p4_ws.c_str(), &ws_info) == ADHOC_SIGN_SIGNED,
           "2c: sign with <key >application-identifier</key>");
     std::vector<uint8_t> ws_before, ws_after;
@@ -723,7 +754,7 @@ int main() {
         "</dict></plist>\n";
     struct AdhocSignInfo cmt_info = {
         "com.example.app", nullptr, reinterpret_cast<const uint8_t*>(kCommentXml),
-        strlen(kCommentXml), nullptr, 0, false};
+        strlen(kCommentXml), nullptr, 0, false, false};
     check(adhoc_sign_file_info(p4_cmt.c_str(), &cmt_info) == ADHOC_SIGN_SIGNED,
           "2c: sign with commented-out application-identifier");
     check(adhoc_sign_file_info(p4_cmt.c_str(), &app_info) == ADHOC_SIGN_SIGNED,
@@ -741,7 +772,7 @@ int main() {
     std::string p4_der = std::string(dir) + "/DerOnlyKeychain";
     check(write_file(p4_der, raw1.data(), raw1.size()), "2c: write MH_EXECUTE for DER-only test");
     struct AdhocSignInfo der_only_info = {"com.example.app", "ORIGTEAM1", nullptr, 0, orig_der,
-                                          orig_der_len, false};
+                                          orig_der_len, false, false};
     check(adhoc_sign_file_info(p4_der.c_str(), &der_only_info) == ADHOC_SIGN_SIGNED,
           "2c: sign with DER-only keychain entitlements");
     std::vector<uint8_t> der_before, der_after;
@@ -766,7 +797,7 @@ int main() {
     check(write_file(p4_der_merge, raw1.data(), raw1.size()),
           "2c: write MH_EXECUTE for DER-only merge");
     struct AdhocSignInfo der_non_kc_info = {"com.example.app", nullptr, nullptr, 0,
-                                            only_other_der, only_other_der_len, false};
+                                            only_other_der, only_other_der_len, false, false};
     check(adhoc_sign_file_info(p4_der_merge.c_str(), &der_non_kc_info) == ADHOC_SIGN_SIGNED,
           "2c: pre-sign with DER-only non-keychain entitlements");
     check(adhoc_sign_file_info(p4_der_merge.c_str(), &app_info) == ADHOC_SIGN_SIGNED,

@@ -63,4 +63,5 @@ add_executable(ikernel
   kernel/kevent.cpp
 )
 target_include_directories(ikernel PRIVATE kernel)
-target_link_options(ikernel PRIVATE -static)
+# Android checks ELF load segments even for the static executable we ship as libikernel.so.
+target_link_options(ikernel PRIVATE -static -Wl,-z,max-page-size=16384,-z,common-page-size=16384)

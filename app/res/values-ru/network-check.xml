@@ -12,6 +12,10 @@
     <string name="net_unknown">Статус неизвестен</string>
     <string name="net_offline">Нет активной сети</string>
     <string name="net_consent">Гостевая сеть ещё не проверена. Запустить проверку в %1$s? Она проверит интерфейс, выполнит DNS-разрешение example.com и отправит HTTPS HEAD-запрос к https://example.com/ без cookie, учётных данных или файлов. Сайт увидит ваш публичный IP-адрес.</string>
+    <string name="net_store">App Store</string>
+    <string name="net_store_consent">Кнопка «App Store» дополнительно отправит запрос HTTPS HEAD из Android на https://apps.apple.com/. Apple увидит ваш публичный IP-адрес. Проверяется только открытая страница, без входа в учётную запись.</string>
+    <string name="net_store_report">Android · apps.apple.com\nHTTPS · %1$s</string>
+    <string name="net_store_dns">Ошибка DNS</string>
     <string name="net_run">Запустить проверку</string>
     <string name="net_not_running">Гостевая система не проверена. Запустите выбранную систему и попробуйте снова.</string>
     <string name="net_unavailable">Нет результата гостевой системы. Проверьте, что гостевая система запущена с текущей версией Помощника iDroid.</string>

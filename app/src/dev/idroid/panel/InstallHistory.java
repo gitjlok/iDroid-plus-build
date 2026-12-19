@@ -166,6 +166,10 @@ final class InstallHistory {
         if (s.equals("It has no 64-bit ARM code.")) return R.string.ipa_no_arm64;
         if (s.equals("It is encrypted by the App Store. Only decrypted IPA files can be installed."))
             return R.string.ipa_store_encrypted;
+        // Receipts from previous builds can contain obsolete instructions.
+        if (s.startsWith("This app is encrypted by the App Store.") ||
+                s.startsWith("The FairPlay credential") || s.startsWith("FairPlay decryption failed"))
+            return R.string.ipa_store_encrypted;
         return 0;
     }
 

@@ -21,16 +21,23 @@ import java.io.IOException;
 
 final class MicLink {
     private static final String KEY = "guestMicrophone";
+    static final String SIRI_WAKE = "siriVoiceWake";
     static final int REQUEST = 396;
     private static final String PCM = "mic-pcm.fifo";
     private static final String DEMAND = "mic-demand.fifo";
     private final MainActivity panel;
+    private final PanelView screen;
     private volatile Thread worker;
+    private volatile boolean sending;
     private final Object gate = new Object();
     private FileDescriptor wakeWriter;  // guarded by gate
 
     static boolean optedIn(Context c) {
         return c.getSharedPreferences("panel", 0).getBoolean(KEY, false);
+    }
+
+    static boolean siriEnabled(Context c) {
+        return c.getSharedPreferences("panel", 0).getBoolean(SIRI_WAKE, false);
     }
 
     static boolean enabled(Context c) {
@@ -43,10 +50,16 @@ final class MicLink {
             a.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQUEST);
             return;
         }
-        a.getSharedPreferences("panel", 0).edit().putBoolean(KEY, on).apply();
+        android.content.SharedPreferences.Editor edit =
+                a.getSharedPreferences("panel", 0).edit().putBoolean(KEY, on);
+        if (!on) edit.remove(SIRI_WAKE);
+        edit.apply();
     }
 
-    MicLink(MainActivity panel) { this.panel = panel; }
+    MicLink(MainActivity panel, PanelView screen) {
+        this.panel = panel;
+        this.screen = screen;
+    }
 
     // 只有冷启动能增加输入设备。重连时只检查现有通道，不给运行中的系统补建。
     static void prepare(Context c, File home) {
@@ -153,7 +166,8 @@ final class MicLink {
         }
     }
 
-    // 只有前台窗口读请求，录音设备随客体的输入周期启停。
+    // Only the focused window may own the recorder. A new worker waits for the
+    // previous one to finish releasing it, including after rapid focus changes.
     private synchronized void serve() {
         Thread current = Thread.currentThread();
         try {
@@ -177,9 +191,29 @@ final class MicLink {
         }
     }
 
+    private SiriWake openWake() {
+        try {
+            File dir = new File(panel.getNoBackupFilesDir(), "siri-wake");
+            if (BundleAssets.install(new File(panel.getPackageCodePath()), "assets/siri/", dir, false) != 5)
+                throw new IOException("Missing wake model");
+            return new SiriWake(dir);
+        } catch (IOException | RuntimeException | LinkageError e) {
+            Log.w("MicLink", "Cannot start local voice wake", e);
+            Thread owner = Thread.currentThread();
+            panel.runOnUiThread(() -> {
+                if (worker == owner) android.widget.Toast.makeText(panel,
+                        R.string.siri_wake_error, android.widget.Toast.LENGTH_LONG).show();
+            });
+            return null;
+        }
+    }
+
     private void serveDemand() throws Exception {
         FileDescriptor demand = null, pcm = null;
         AudioRecord recorder = null;
+        SiriWake siri = null;
+        boolean requested = siriEnabled(panel), listen = false;
+        Thread owner = Thread.currentThread();
         FileDescriptor[] wake;
         synchronized (gate) {
             if (worker != Thread.currentThread()) return;
@@ -196,31 +230,53 @@ final class MicLink {
             byte[] data = new byte[lead * 2];
             int fade = 0;
             long last = 0, nextCheck = 0;
-            while (worker == Thread.currentThread()) {
-                if (last == 0) {
-                    // 空闲时只等待请求或失焦。
-                    Os.poll(wait, -1);
-                    if (worker != Thread.currentThread() || wait[1].revents != 0) return;
-                    if ((wait[0].revents & OsConstants.POLLIN) == 0) throw new IOException("Mic poll failed");
-                }
+            while (worker == owner) {
                 long now = SystemClock.elapsedRealtime();
-                if (read(demand, requests) > 0) last = now;
-                if (last == 0 || now - last > 200) {
-                    last = 0;
+                if (now >= nextCheck && (requested || recorder != null)) {
+                    if (!enabled(panel)) return;
+                    requested = siriEnabled(panel);
+                    listen = requested && screen.displayReady();
+                    nextCheck = now + 100;
+                }
+                if (last == 0 && !listen) {
                     if (recorder != null) {
                         recorder.release();
                         recorder = null;
-                        Os.close(pcm);
-                        pcm = null;
+                        if (siri != null) siri.reset();
                     }
+                    // Without explicit wake consent, block until iOS requests input
+                    // or focus is lost. While the screen is dark, do not record.
+                    int ready = Os.poll(wait, requested ? 250 : -1);
+                    if (worker != owner || wait[1].revents != 0) return;
+                    if (ready == 0) continue;
+                    if ((wait[0].revents & OsConstants.POLLIN) == 0) throw new IOException("Mic poll failed");
+                    now = SystemClock.elapsedRealtime();
+                }
+                if (read(demand, requests) > 0) last = now;
+                if (last != 0 && now - last > 200) {
+                    last = 0;
+                    sending = false;
+                    close(pcm);
+                    pcm = null;
                     continue;
                 }
-                if (recorder == null) {
-                    if (!enabled(panel)) return;
+                if (last == 0 && listen && siri == null) {
+                    siri = openWake();
+                    if (siri == null) requested = listen = false;
+                    // Recheck focus, permissions and pending demand after loading.
+                    nextCheck = 0;
+                    continue;
+                }
+                if (last != 0 && pcm == null) {
+                    sending = true;
+                    if (siri != null) siri.reset();
                     pcm = pipe(PCM);
                     // 上一段录音结束时宿主可能已多送了几帧，不能带入下一段。
                     read(pcm, requests);
                     fade = 0;
+                }
+                if (recorder == null) {
+                    if (!enabled(panel)) return;
                     int min = AudioRecord.getMinBufferSize(48000, AudioFormat.CHANNEL_IN_MONO,
                             AudioFormat.ENCODING_PCM_16BIT);
                     recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 48000,
@@ -233,16 +289,20 @@ final class MicLink {
                 }
                 // 设备暂时没有数据时也要响应失焦和客体停止录音，不能阻塞在 read。
                 int n = recorder.read(samples, 0, samples.length, AudioRecord.READ_NON_BLOCKING);
-                if (worker != Thread.currentThread()) return;
-                // 失焦由 focus 立即处理。录音期间定期复核系统授权，避免逐帧查询。
-                now = SystemClock.elapsedRealtime();
-                if (now >= nextCheck) {
-                    if (!enabled(panel)) return;
-                    nextCheck = now + 100;
-                }
+                if (worker != owner) return;
                 if (n < 0) throw new IOException("AudioRecord read failed: " + n);
                 if (n == 0) {
                     Thread.sleep(5);
+                    continue;
+                }
+                // Never send the wake stream to iOS. On guest demand the same
+                // AudioRecord switches to PCM delivery and recognition is suspended.
+                if (pcm == null) {
+                    if (siri != null && siri.accept(samples, n, now)) {
+                        panel.runOnUiThread(() -> {
+                            if (worker == owner && !sending) panel.wakeSiri(this);
+                        });
+                    }
                     continue;
                 }
                 // 首批有效数据与 10 ms 静音一起写入，避免设备预热时提前耗尽缓冲。
@@ -276,6 +336,8 @@ final class MicLink {
             close(pcm);
             close(demand);
             if (recorder != null) recorder.release();
+            sending = false;
+            if (siri != null) siri.close();
         }
     }
 }

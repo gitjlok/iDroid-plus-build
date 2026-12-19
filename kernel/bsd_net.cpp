@@ -44,6 +44,7 @@
 #include "memobj.h"
 #include "path.h"
 #include "shm.h"
+#include "store_net.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -123,7 +124,27 @@ struct IcmpState {
   sockaddr_in peeked_err_peer{};
 };
 
+// Low byte is a per-process flow number. Keep a separate allowance for
+// datagrams so retrying QUIC cannot hide a subsequent TCP connection.
+constexpr unsigned kTcpFlows = 64, kUdpFlows = 16, kFlowMask = 255;
+constexpr unsigned kEstablished = 1 << 8, kReceived = 1 << 9, kFailed = 1 << 10, kSent = 1 << 11;
+std::atomic<unsigned> g_store_tcp{0}, g_store_udp{0};
+
+// Fast negative check on the read/write path. A bit only means this number
+// once referred to a tracked socket. Always check the current description.
+std::atomic<uint64_t> g_store_candidates[kInertBits / 64];
+void store_candidate(int fd) {
+  g_store_candidates[fd >> 6].fetch_or(1ull << (fd & 63), std::memory_order_relaxed);
+}
+
+bool store_possible(int fd) {
+  return fd >= 0 && fd < kInertBits &&
+         (g_store_candidates[fd >> 6].load(std::memory_order_relaxed) & (1ull << (fd & 63)));
+}
+
 struct SocketMeta {
+  // Shared across dup. A fresh socket starts unobserved even if the fd was reused.
+  std::atomic<unsigned> store{0};
   std::atomic<uint8_t> recv_cmsg_mask{0};
   std::atomic<uint8_t> reuse_mask{0};
   std::atomic<bool> is_icmp_v4{false};
@@ -170,10 +191,11 @@ std::shared_ptr<SocketMeta> meta_install_fresh(int fd, bool create) {
   return nullptr;
 }
 
-void meta_close(int fd) {
-  if (!g_has_meta.load(std::memory_order_acquire) || fd < 0) return;
+std::shared_ptr<SocketMeta> meta_close(int fd) {
+  if (!g_has_meta.load(std::memory_order_acquire) || fd < 0) return {};
   std::lock_guard<std::mutex> hold(g_meta_lock);
-  if (static_cast<size_t>(fd) < g_fd_meta.size()) g_fd_meta[fd].reset();
+  if (static_cast<size_t>(fd) >= g_fd_meta.size()) return {};
+  return std::move(g_fd_meta[fd]);
 }
 
 void meta_duplicate(int from, int to) {
@@ -185,6 +207,7 @@ void meta_duplicate(int from, int to) {
     g_fd_meta[from] = std::make_shared<SocketMeta>();
   }
   g_fd_meta[to] = g_fd_meta[from];
+  if (g_fd_meta[to]->store.load(std::memory_order_relaxed)) store_candidate(to);
   g_has_meta.store(true, std::memory_order_release);
 }
 
@@ -2503,30 +2526,89 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
   return bad;
 }
 
-// These Store clients use Network.framework independently of WebKit.
-bool store_client(std::string_view path) {
-  return path.ends_with("/AppStore.app/AppStore") || path.ends_with("/appstored") ||
-         path.ends_with("/itunesstored") || path.ends_with("/amsaccountsd") ||
-         path.ends_with("/jetpackassetd");
+// A successful connect only establishes TCP. The first inbound bytes
+// could be a TLS alert. Neither event says anything about login success.
+void store_event(const char* stage, unsigned id, int error) {
+  if (!store_net::observed(g_exe_path)) return;
+  int saved = errno;
+  logf("store-net %s pid=%d flow=%u %s darwin_error=%d mono_ms=%llu",
+       strrchr(g_exe_path, '/') + 1, proc::self_pid(), id, stage, error,
+       static_cast<unsigned long long>(commpage::absolute_time() / (commpage::kFrequency / 1000)));
+  errno = saved;
 }
 
-// Bound the per-process diagnostics and omit destinations and request data.
-void store_event(const char* stage, int fd, int error) {
-  static std::atomic<unsigned> events{0};
-  if (events.load(std::memory_order_relaxed) >= 32 || !store_client(g_exe_path)) return;
-  if (events.fetch_add(1, std::memory_order_relaxed) < 32)
-    logf("store-net %s %s fd=%d darwin_error=%d", strrchr(g_exe_path, '/') + 1, stage, fd, error);
+bool port_443(const Address& dst) {
+  if (dst.storage.ss_family == AF_INET)
+    return reinterpret_cast<const sockaddr_in&>(dst.storage).sin_port == htons(443);
+  return dst.storage.ss_family == AF_INET6 &&
+         reinterpret_cast<const sockaddr_in6&>(dst.storage).sin6_port == htons(443);
+}
+
+void store_connect(int fd, const Address& dst, int error) {
+  if (error == d::EALREADY_ || error == d::err(EISCONN)) return;
+  if (!port_443(dst)) {
+    // UDP can change its peer on the same descriptor.
+    if (!error && store_possible(fd))
+      if (auto m = socket_meta(fd, false)) m->store.store(0, std::memory_order_relaxed);
+    return;
+  }
+  if (!store_net::observed(g_exe_path)) return;
+  int type = 0;
+  socklen_t size = sizeof type;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) != 0 ||
+      (type != SOCK_DGRAM && type != SOCK_STREAM)) return;
+  auto m = socket_meta(fd, false);
+  if (!m) return;
+  const bool udp = type == SOCK_DGRAM;
+  const unsigned count = (udp ? g_store_udp : g_store_tcp).fetch_add(1, std::memory_order_relaxed);
+  const unsigned limit = udp ? kUdpFlows : kTcpFlows;
+  if (count >= limit) {
+    m->store.store(0, std::memory_order_relaxed);
+    if (count == limit) store_event(udp ? "udp-limit" : "tcp-limit", 0, 0);
+    return;
+  }
+  unsigned id = count + 1 + (udp ? kTcpFlows : 0);
+  bool pending = error == d::EINPROGRESS_;
+  {
+    // Account for aliases made before connect as well as later duplicates.
+    std::lock_guard<std::mutex> hold(g_meta_lock);
+    m->store.store(id | (!error ? kEstablished : pending ? 0 : kFailed), std::memory_order_relaxed);
+    store_candidate(fd);
+    if (m.use_count() > 2)
+      for (size_t i = 0; i < g_fd_meta.size(); ++i)
+        if (g_fd_meta[i] == m) store_candidate(i);
+  }
+  store_event(udp ? "udp-443" : !error ? "tcp-connected" : pending ? "tcp-pending" : "tcp-error", id, error);
+}
+
+void store_result(int fd, unsigned flag, const char* stage, int error) {
+  if (!store_possible(fd)) return;
+  auto m = socket_meta(fd, false);
+  if (!m) return;
+  unsigned state = m->store.load(std::memory_order_relaxed);
+  const unsigned id = state & kFlowMask;
+  if (!id) return;
+  bool udp = id > kTcpFlows;
+  if (udp && flag == kEstablished) return;  // a UDP peer does not establish reachability
+  if (flag == kSent && !udp) flag = kEstablished;
+  unsigned mark = flag == kReceived ? kReceived | kEstablished : flag;
+  while ((state & kFlowMask) == id && !(state & flag)) {
+    if (m->store.compare_exchange_weak(state, state | mark, std::memory_order_relaxed)) {
+      if (udp) stage = flag == kSent ? "udp-sent" : flag == kReceived ? "udp-received" : "udp-error";
+      store_event(stage, id, error);
+      break;
+    }
+  }
 }
 
 Sys connect_socket(int fd, Address& dst) {
   if (!lo_routed(dst) && global_ipv6_unreachable(fd, dst.ptr())) {
     kevent::socket_ready(fd);
+    store_connect(fd, dst, d::err(ENETUNREACH));
     return Sys::fail(d::err(ENETUNREACH));
   }
   Sys result = host(connect(fd, dst.ptr(), dst.len));
-  if (dst.storage.ss_family == AF_INET &&
-      reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443))
-    store_event("connect-443", fd, result.err);
+  store_connect(fd, dst, result.err);
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
   else kevent::socket_ready(fd);
   return result;
@@ -2558,7 +2640,15 @@ Sys socket_error(int fd, const uint64_t* a) {
   socklen_t size = sizeof value;
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
   const int translated = value ? d::err(value) : 0;
-  store_event("SO_ERROR", fd, translated);
+  // Only the guest consumes SO_ERROR. A zero result alone can still
+  // mean a connect is pending, so require a peer before reporting it.
+  if (translated) store_result(fd, kFailed, "socket-error", translated);
+  else if (store_possible(fd)) {
+    sockaddr_storage peer{};
+    socklen_t len = sizeof peer;
+    if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len))
+      store_result(fd, kEstablished, "tcp-connected", 0);
+  }
   return option_result(a, translated, n);
 }
 
@@ -3968,10 +4058,28 @@ ssize_t icmp_format_errqueue_packet(int fd, uint8_t ee_type, uint8_t ee_code, ui
 uint32_t net_guest_ifindex_to_host(uint32_t gif) { return guest_ifindex_to_host(gif); }
 uint32_t net_host_ifindex_to_guest(uint32_t hif) { return host_ifindex_to_guest(hif); }
 
+// Called with a completed syscall result, never a user buffer. In particular,
+// EAGAIN on a nonblocking socket is neither a timeout nor a failed login.
+void net_transfer_result(int fd, bool write, Sys result) {
+  if (!store_possible(fd)) return;
+  if (result.err) {
+    if (result.err != d::EINTR_ && result.err != d::EAGAIN_ &&
+        result.err != d::EINPROGRESS_ && result.err != d::EALREADY_)
+      store_result(fd, kFailed, write ? "write-error" : "read-error", result.err);
+  } else if (result.v0) {
+    if (write) store_result(fd, kSent, "tcp-connected", 0);
+    else store_result(fd, kReceived, "tcp-received", 0);
+  }
+}
+
 void net_fd_closed(int fd) {
   set_inert_ctl(fd, false);
   ctl_close(fd);
-  meta_close(fd);
+  auto m = meta_close(fd);
+  if (m && m.use_count() == 1) {
+    unsigned state = m->store.load(std::memory_order_relaxed);
+    if (state && state <= kTcpFlows) store_event("closed-unconfirmed", state, 0);
+  }
   wifi::on_fd_closed(fd);
   if (!g_has_necp) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
@@ -4295,18 +4403,14 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
-      // WebKit retries QUIC migration without NECP flow registrations.
-      // Try the same TCP fallback for the Store's own HTTPS sessions.
-      if (!e && dst.storage.ss_family == AF_INET &&
-          reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443) &&
-          (std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking") ||
-           store_client(g_exe_path))) {
+      // WebKit retries QUIC path migration indefinitely without NECP flow
+      // registrations. Other clients must be able to try their own UDP path.
+      if (!e && dst.storage.ss_family == AF_INET && port_443(dst) &&
+          std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking")) {
         int type;
         socklen_t length = sizeof type;
-        if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM) {
+        if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)
           e = d::err(ENETUNREACH);
-          store_event("quic-fallback", fd, e);
-        }
       }
       if (!e && ep.src) {
         e = src.read(ep.src, ep.src_len, true);
@@ -4393,6 +4497,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       if (r >= 0 && dst) addr.write(gp<void>(dst), gp<uint32_t>(len));
       *out = host(r);
+      if (!out->err && n == B_getpeername) store_result(fd, kEstablished, "tcp-connected", 0);
       return true;
     }
     case B_sendto: case B_sendto_nocancel: {
@@ -4476,6 +4581,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         }
       }
       if (done) *out = Sys::ok(done);
+      if (!receive || !(flags & MSG_PEEK)) net_transfer_result(fd, !receive, *out);
       return true;
     }
     case B_listen:

@@ -18,7 +18,7 @@ import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
@@ -28,7 +28,6 @@ final class AndroidDns {
     private static final ThreadLocal<byte[]> NAME = ThreadLocal.withInitial(() -> new byte[254]);
     private static final ThreadLocal<byte[]> REPLY =
             ThreadLocal.withInitial(() -> new byte[1 + 4 * MAX_ADDRESSES]);
-    private static volatile Network activeNetwork;
     private static boolean running;
 
     static synchronized void start(Context context) {
@@ -38,14 +37,6 @@ final class AndroidDns {
         try {
             LocalServerSocket listener = new LocalServerSocket("idroid.dns." + Process.myUid());
             running = true;
-            try {
-                manager.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
-                    @Override public void onAvailable(Network network) { activeNetwork = network; }
-                    @Override public void onLost(Network network) {
-                        if (activeNetwork == network) activeNetwork = null;
-                    }
-                });
-            } catch (RuntimeException ignored) { }
             new Thread(() -> serve(listener, manager), "guest-dns").start();
         } catch (IOException e) {
             Log.w("iDroid", "Cannot open Android DNS bridge", e);
@@ -53,14 +44,21 @@ final class AndroidDns {
     }
 
     private static void serve(LocalServerSocket listener, ConnectivityManager manager) {
-        ThreadPoolExecutor workers = new ThreadPoolExecutor(0, 8, 30, TimeUnit.SECONDS,
-                new SynchronousQueue<>(), task -> new Thread(task, "guest-dns-query"));
+        // Storefronts can resolve several hosts in parallel. A synchronous
+        // handoff dropped the ninth lookup even for a short burst.
+        ThreadPoolExecutor workers = new ThreadPoolExecutor(8, 8, 30, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(16), task -> new Thread(task, "guest-dns-query"));
+        workers.allowCoreThreadTimeOut(true);
         try (LocalServerSocket server = listener) {
             while (true) {
                 LocalSocket client = server.accept();
                 try {
                     if (client.getPeerCredentials().getUid() == Process.myUid()) {
-                        workers.execute(() -> resolve(client, manager));
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                        workers.execute(() -> {
+                            if (System.nanoTime() < deadline) resolve(client, manager);
+                            else close(client);
+                        });
                         continue;
                     }
                 } catch (IOException | RejectedExecutionException ignored) { }
@@ -89,11 +87,10 @@ final class AndroidDns {
             }
             byte[] reply = REPLY.get();
             reply[0] = 0;
-            Network network = activeNetwork;
-            if (network == null) {
-                network = manager.getActiveNetwork();
-                activeNetwork = network;
-            }
+            // Resolve on Android's actual default network at dispatch time.
+            // A cached Network may have been lost during cellular/VPN handover
+            // or when callback registration failed. Keep Private DNS policy.
+            Network network = manager.getActiveNetwork();
             if (network != null) {
                 try {
                     InetAddress[] answers = network.getAllByName(

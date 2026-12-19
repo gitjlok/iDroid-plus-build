@@ -324,6 +324,38 @@ int main() {
     rmdir(short_dir);
   }
 
+  // A speech model compiler reserves its output before writing the graph.
+  int graph = openat(fd, "model", O_RDWR | O_CREAT | O_TRUNC, 0600);
+  check(graph >= 0, "create model cache file");
+  if (graph >= 0) {
+    bsd_fd::Fstore request{6, 3, 0, 16384, -1};
+    struct stat st{};
+    check(bsd_fd::preallocate(graph, request) == 0 && request.bytesalloc == 16384 &&
+          fstat(graph, &st) == 0 && st.st_size == 0, "F_PREALLOCATE reserves space without extending EOF");
+    const char header[] = "model";
+    char copy[sizeof header]{};
+    check(write(graph, header, sizeof header) == sizeof header &&
+          bsd_fd::preallocate(graph, request) == 0 && lseek(graph, 0, SEEK_CUR) == sizeof header &&
+          pread(graph, copy, sizeof copy, 0) == sizeof copy && !memcmp(header, copy, sizeof copy) &&
+          fstat(graph, &st) == 0 && st.st_size == sizeof header,
+          "F_PREALLOCATE preserves existing data and the current offset");
+    request = {0, 3, 0, 0, -1};
+    check(bsd_fd::preallocate(graph, request) == 0 && request.bytesalloc == 0, "empty reservation");
+    for (bsd_fd::Fstore invalid : {bsd_fd::Fstore{1, 3, 0, 10, 0}, {0, 3, 0, -1, 0},
+                                  {0, 0, 0, 10, 0}, {0, 3, 1, 10, 0}, {0, 4, 0, 10, 0}})
+      check(bsd_fd::preallocate(graph, invalid) == darwin::EINVAL_, "invalid F_PREALLOCATE request");
+    request.length = INT64_MAX;
+    check(bsd_fd::preallocate(graph, request) == darwin::err(EFBIG), "reservation past maximum EOF");
+    request.length = 4096;
+    int ro = openat(fd, "model", O_RDONLY);
+    check(ro >= 0 && bsd_fd::preallocate(ro, request) == darwin::EBADF_, "read-only reservation denied");
+    check(bsd_fd::preallocate(fd, request) == darwin::EBADF_, "directory reservation denied");
+    check(bsd_fd::preallocate(-1, request) == darwin::EBADF_, "bad reservation descriptor");
+    if (ro >= 0) close(ro);
+    close(graph);
+    unlinkat(fd, "model", 0);
+  }
+
   // Clean up.
   close(fd);
   for (const char* name : names) {

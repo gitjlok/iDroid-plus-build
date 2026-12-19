@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "entry_maps.h"
+#include "host_page.h"
 #include "ipc.h"
 #include "isa_compat.h"
 #include "lock.h"
@@ -58,7 +59,6 @@ constexpr int kRemoteMaps = 512;
 constexpr uint64_t kRemoteLo = 0x410000000ull;  // inside unused [kDefaultRangeEnd, kHeapRangeLo) gap
 constexpr uint64_t kRemoteHi = 0x4f0000000ull;
 constexpr uint64_t kCowMinSize = 64 * 1024;  // minimum size for zero-copy CoW snapshots
-constexpr uint64_t kHostPage = 4096;
 
 struct RemoteMap {
   // 0 = free, 1 = pending (holds +1 ref on entry_id), 2 = busy (realizing/cancelling/trimming),
@@ -586,7 +586,7 @@ int read_guest_bytes(void* dst, uint64_t src, uint64_t len, Fault fault) {
       continue;
     }
     if (int kr = fault(src + off, got < 0 ? errno : EFAULT); kr) return kr;
-    const uint64_t skip = std::min(len - off, kHostPage - ((src + off) & (kHostPage - 1)));
+    const uint64_t skip = std::min(len - off, host_page::size - ((src + off) & (host_page::size - 1)));
     memset(static_cast<uint8_t*>(dst) + off, 0, skip);
     off += skip;
   }
@@ -794,8 +794,8 @@ int write_guest_bytes(uint64_t dst, const void* from, uint64_t size) {
 // page cannot be written: the mappings then tell which, and why.
 bool writable_now(uint64_t addr, uint64_t len) {
   constexpr int kMadvPopulateWrite = 23;
-  const uint64_t lo = addr & ~(kHostPage - 1);
-  const uint64_t hi = (addr + len + kHostPage - 1) & ~(kHostPage - 1);
+  const uint64_t lo = host_page::round_down(addr);
+  const uint64_t hi = host_page::round_up(addr + len);
   const int saved_errno = errno;
   const bool ok = madvise(reinterpret_cast<void*>(lo), hi - lo, kMadvPopulateWrite) == 0;
   errno = saved_errno;
@@ -860,7 +860,7 @@ int zero_mappings(uint64_t lo, uint64_t hi) {
     while (!kr && at < end) {
       const uint64_t n = std::min(vm::round_down(at) + vm::kPage, end) - at;
       // All of the guest page or none of it: what it maps may end inside.
-      for (uint64_t o = 0; !kr && o < n; o += kHostPage)
+      for (uint64_t o = 0; !kr && o < n; o += host_page::size)
         if (!can_store(at + o)) kr = kKernInvalidAddress;
       if (!kr) kr = write_guest_bytes(at, zeroes, n);
       at += n;
@@ -873,7 +873,7 @@ int zero_mappings(uint64_t lo, uint64_t hi) {
 
 // Reuse already faulted-in pages for repeated image copies. One buffer per process,
 // with independent mappings for larger or concurrent copies so no caller waits.
-alignas(kHostPage) uint8_t g_copy_stage[512 << 10];
+alignas(vm::kPage) uint8_t g_copy_stage[512 << 10];
 std::atomic_flag g_copy_busy = ATOMIC_FLAG_INIT;
 
 // Copies through a staging buffer: the whole source is read before any destination byte is
@@ -895,7 +895,7 @@ int copy_bytes(uint64_t src, uint64_t size, uint64_t dst, bool dst_checked) {
     bytes = static_cast<uint8_t*>(m);
   }
   int kr = stage_source(bytes, src, size);
-  const bool one_page = !((dst ^ (dst + size - 1)) & ~(kHostPage - 1));
+  const bool one_page = host_page::round_down(dst) == host_page::round_down(dst + size - 1);
   if (!kr) prepare_write(dst, size);
   if (!kr && !dst_checked && !one_page && !writable_now(dst, size)) {
     CopyTarget target;

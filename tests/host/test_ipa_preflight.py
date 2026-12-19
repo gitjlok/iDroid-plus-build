@@ -281,11 +281,11 @@ class Staging(Installer):
                         out = self.root / f"extract-{reverse}-{parents}-{cryptid}"
                         out.mkdir()
                         result = self.preflight("--extract", out)
-                        self.assertEqual(result.returncode, 2 if cryptid else 0, result.stderr)
-                        if cryptid:
-                            self.assertFalse((out / "Payload").exists())
-                        else:
-                            self.assertEqual((out / root / "Demo").read_bytes(), thin())
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(os.readlink(out / root / "Demo"), target)
+                        # The guest resolves links before ".."; some hosts (proot) do not.
+                        resolved = "Dir/Real" if parents == 1 else "Real"
+                        self.assertEqual((out / root / resolved).read_bytes(), thin(cryptid))
 
     def test_trailing_slash_directory_link_before_dotdot(self):
         root = "Payload/Demo.app/"
@@ -306,12 +306,13 @@ class Staging(Installer):
                     out = self.root / f"trailing-{reverse}-{cryptid}"
                     out.mkdir()
                     result = self.preflight("--extract", out)
-                    code = 3 if cryptid is None else 2 if cryptid else 0
+                    code = 3 if cryptid is None else 0
                     self.assertEqual(result.returncode, code, result.stderr)
                     if code:
                         self.assertFalse((out / "Payload").exists())
                     else:
-                        self.assertEqual((out / root / "Demo").read_bytes(), thin())
+                        self.assertEqual(os.readlink(out / root / "Demo"), "Resources/../Demo.bin")
+                        self.assertEqual((out / root / "Versions/Demo.bin").read_bytes(), thin(cryptid))
 
     def test_indirect_external_link_is_not_staged(self):
         root = "Payload/Demo.app/"
@@ -327,14 +328,15 @@ class Staging(Installer):
                     self.assertTrue(payload.getmember(root + "Alias").issym())
 
     def test_invalid_executable_is_not_extracted(self):
-        self.write_ipa(executable=thin(1))
+        self.write_ipa(executable=b"not a Mach-O")
         result = self.preflight("--extract", self.root)
-        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.returncode, 4, result.stderr)
         self.assertFalse((self.root / "Payload").exists())
 
 
 class Preflight(unittest.TestCase):
-    def check(self, executable, code, fmt=plistlib.FMT_BINARY, name="Demo", paths=("Demo",), prefix=""):
+    def check(self, executable, code, fmt=plistlib.FMT_BINARY, name="Demo", paths=("Demo",),
+              prefix="", cryptid=0):
         with tempfile.TemporaryDirectory() as tmp:
             adb = Path(tmp) / "adb"
             adb.write_text('#!/bin/sh\necho called >&2\nexit 77\n')
@@ -354,7 +356,8 @@ class Preflight(unittest.TestCase):
             self.assertEqual(result.returncode, code, result.stderr)
             self.assertNotIn("Traceback", result.stderr)
             if code == 77:
-                self.assertIn("preflight: dev.demo 2 [arm64] minos=15 cryptid=0", result.stderr)
+                self.assertIn(f"preflight: dev.demo 2 [arm64] minos=15 cryptid={cryptid}",
+                              result.stderr)
                 self.assertIn("called", result.stderr)
             else:
                 self.assertNotIn("called", result.stderr)
@@ -364,9 +367,9 @@ class Preflight(unittest.TestCase):
         self.check(fat((ARM, bytes(28)), (ARM64, thin())), 77, plistlib.FMT_XML)
 
     def test_encrypted(self):
-        self.check(thin(1), 2)
-        self.check(thin(1, 0x21), 2)
-        self.check(fat((ARM64, thin()), (ARM64, thin(1))), 2)
+        self.check(thin(1), 77, cryptid=1)
+        self.check(thin(1, 0x21), 77, cryptid=1)
+        self.check(fat((ARM64, thin()), (ARM64, thin(1))), 77, cryptid=1)
 
     def test_member_paths(self):
         self.check(thin(), 77, prefix="././")

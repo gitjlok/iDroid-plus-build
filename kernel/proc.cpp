@@ -43,6 +43,7 @@
 #include "path.h"
 #include "shm.h"
 #include "signals.h"
+#include "store_net.h"
 #include "threads.h"
 #include "vm.h"
 
@@ -727,6 +728,69 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
         }
       }
     }
+
+    // App Store login and installation hooks, shipped as two small dylibs in /usr/libexec.
+    // The app writes this marker only when it has installed every part of that path.
+    if (host_exists("/private/var/idroid/sapd/anisette_url.txt") && self().pid != 1) {
+      static const char* const store_procs[] = {
+          "AppStore", "appstored", "amsaccountsd", "amsengagementd", "storekitd",
+          "itunesstored", "jetpackassetd", "accountsd", "appleaccountd", "akd",
+          "mobileactivationd", "Preferences", "passd", "itunescloudd",
+          "amsondevicestoraged", "adprivacyd", "promotedcontentd", "absd",
+          "installd", "installcoordinationd", "cdpd", "cloudd", "bird",
+          "cloudphotod", "dataaccessd", "calaccessd", "com.apple.sbd",
+          "ProtectedCloudKeySyncing", "apsd", "ind", "familycircled",
+      };
+      static const char* const fp_procs[] = {
+          "installd", "installcoordinationd", "com.apple.MobileInstallationHelperService",
+          "MobileInstallationHelperService", "mobile_installation_helper",
+      };
+      const char* custom_base = strrchr(path_buf, '/');
+      custom_base = custom_base ? custom_base + 1 : path_buf;
+      bool want_store = false;
+      bool want_fp = false;
+      for (const char* name : store_procs)
+        if (strcmp(custom_base, name) == 0) {
+          want_store = true;
+          break;
+        }
+      for (const char* name : fp_procs)
+        if (strcmp(custom_base, name) == 0) {
+          want_fp = true;
+          break;
+        }
+      auto add_custom_lib = [&](const char* lib) -> bool {
+        if (insert_idx >= 0) {
+          if (strstr(envp[insert_idx] + 22, lib) != nullptr) return true;
+          size_t need = strlen(envp[insert_idx]) + 1 + strlen(lib) + 1;
+          char* updated = static_cast<char*>(malloc(need));
+          if (!updated) return false;
+          snprintf(updated, need, "%s:%s", envp[insert_idx], lib);
+          free(envp[insert_idx]);
+          envp[insert_idx] = updated;
+          return true;
+        }
+        char** new_envp = static_cast<char**>(realloc(envp, static_cast<size_t>(nenv + 2) * sizeof(char*)));
+        if (!new_envp) return false;
+        envp = new_envp;
+        size_t need = 22 + strlen(lib) + 1;
+        char* entry = static_cast<char*>(malloc(need));
+        if (!entry) return false;
+        snprintf(entry, need, "DYLD_INSERT_LIBRARIES=%s", lib);
+        envp[nenv++] = entry;
+        envp[nenv] = nullptr;
+        insert_idx = nenv - 1;
+        return true;
+      };
+      if (want_store && host_exists("/usr/libexec/idroid-storehooks.dylib")) {
+        if (add_custom_lib("/usr/libexec/idroid-storehooks.dylib"))
+          logf("ikernel: injecting App Store hooks into %s", custom_base);
+      }
+      if (want_fp && host_exists("/usr/libexec/idroid-fphooks.dylib")) {
+        if (add_custom_lib("/usr/libexec/idroid-fphooks.dylib"))
+          logf("ikernel: injecting install hooks into %s", custom_base);
+      }
+    }
   }
   {
     // The host thread name shows the guest program in ps/top (15 characters).
@@ -773,6 +837,9 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
       }
     }
   }
+  if (store_net::observed(resolved) || store_net::installer(resolved))
+    logf("store-net %s pid=%d started mono_ms=%llu", strrchr(resolved, '/') + 1, self().pid,
+         static_cast<unsigned long long>(commpage::absolute_time() / (commpage::kFrequency / 1000)));
   // The Sandbox policy puts a program into a sandbox as it is entered when its signature
   // names a profile, or when it is an app (those run in containers; see may_fork). "temporary-sandbox"
   // is the profile of daemons that have none of their own yet: it restricts nothing, and

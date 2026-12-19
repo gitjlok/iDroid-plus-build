@@ -17,7 +17,9 @@ if [ "${1:-android}" = android ]; then
   NDK="${ANDROID_NDK:-$SDK/ndk/29.0.14206865}"
   CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1)/bin/aarch64-linux-android29-clang"
   rm -f build/android/fwprep
-  (cd tools/fwprep && CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC="$CC" ./with-apfs.sh build -trimpath -ldflags="-s -w" \
+  # The cgo link produces libfwprep.so for the APK. Keep the host build independent.
+  (cd tools/fwprep && CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC="$CC" ./with-apfs.sh build -trimpath \
+    -ldflags="-s -w -extldflags=-Wl,-z,max-page-size=16384,-z,common-page-size=16384" \
     -o "$ROOT/build/android/fwprep" . 2>&1 | quiet)
   [ -f build/android/fwprep ] || { echo "build-fwprep.sh: the Android build failed" >&2; exit 1; }
 fi

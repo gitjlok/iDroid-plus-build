@@ -5,25 +5,35 @@ package dev.idroid.panel;
 /** Android keeps the power key. Both volume buttons together take an iOS screenshot. */
 abstract class VolumeKeys implements Runnable {
     static final int CHORD_MS = 150;
+    static final int SIRI_HOLD_MS = 1100;
     // HID Usage Tables, Consumer page.
     static final int POWER = 0x30, VOLUME_UP = 0xE9, VOLUME_DOWN = 0xEA;
 
-    abstract void delay(boolean start);
+    abstract void delay(int millis);  // zero cancels the pending action
     abstract void key(int usage, boolean down);
     abstract void pair(int first, boolean firstDown, int second, boolean secondDown);
 
-    private enum State { IDLE, PENDING, VOLUME, SCREENSHOT, DRAIN }
+    private enum State { IDLE, PENDING, VOLUME, SCREENSHOT, DRAIN, SIRI }
     private State state = State.IDLE;
     private boolean upHeld, downHeld;
+
+    // The simulated side button must never overlap a screenshot or a volume key.
+    void wakeSiri() {
+        if (state != State.IDLE) return;
+        state = State.SIRI;
+        key(POWER, true);
+        delay(SIRI_HOLD_MS);
+    }
 
     void handle(boolean up, boolean down, boolean canceled, boolean defer) {
         if ((up ? upHeld : downHeld) == down) return;
         if (up) upHeld = down; else downHeld = down;
+        if (state == State.SIRI) return;
         if (state == State.DRAIN) {
             if (!upHeld && !downHeld) state = State.IDLE;
             return;
         }
-        if (state == State.PENDING) delay(false);
+        if (state == State.PENDING) delay(0);
         if (!down) {
             if (state == State.PENDING && !canceled) {
                 int usage = up ? VOLUME_UP : VOLUME_DOWN;
@@ -45,11 +55,16 @@ abstract class VolumeKeys implements Runnable {
         } else {
             // A lone volume press would put the volume indicator in the screenshot (#2481).
             state = State.PENDING;
-            if (defer) delay(true); else run();
+            if (defer) delay(CHORD_MS); else run();
         }
     }
 
     @Override public void run() {
+        if (state == State.SIRI) {
+            key(POWER, false);
+            state = upHeld || downHeld ? State.DRAIN : State.IDLE;
+            return;
+        }
         if (state != State.PENDING) return;
         state = State.VOLUME;
         key(upHeld ? VOLUME_UP : VOLUME_DOWN, true);
@@ -61,7 +76,8 @@ abstract class VolumeKeys implements Runnable {
     }
 
     void cancel() {
-        if (state == State.PENDING) delay(false);
+        if (state == State.PENDING || state == State.SIRI) delay(0);
+        if (state == State.SIRI) key(POWER, false);
         release(upHeld);
         upHeld = downHeld = false;
         state = State.IDLE;

@@ -1,4 +1,4 @@
-# iDroid+ 0.10（国产手机优化版）
+# iDroid+ 0.10.4（国产手机优化版）
 
 > **说明：本项目是基于上游 [tiann/iDroid](https://github.com/tiann/iDroid) 的优化与轻量修改版本，并非上游官方版本。**
 > 本项目更适用于中国境内的国产手机使用环境，针对国产手机修改了应用包名，以激发设备的最大性能。
@@ -24,6 +24,9 @@ iDroid+ 在 Android 手机上以普通应用的方式原生运行未修改的 iO
 - iOS / iPadOS 的 Apple 账户、iCloud、查找网络、App Store 的账户与商店服务已按需启动，并补充恢复了 iCloud 备份、iCloud 媒体云、iCloud 邮件、DeviceCheck，以及 iMessage/FaceTime 的账户与通信服务，无需开机自启，不影响启动速度。
 - “设置 → 设备 → 序列号”已加入登录前提示：登录 Apple ID 或 iCloud 前建议生成随机序列号并重启，避免多台设备共用默认序列号。
 - 受硬件条件限制，目前没有基带与短信能力，Apple ID 双重认证请使用已信任的 Apple 设备确认；安全隔区为软件语义模拟，可模拟设备密码的设置/修改/删除、锁定/解锁校验、失败退避与 keybag 状态，但没有硬件密钥与 FairPlay，App Store 下载的加密应用仍不能安装或运行；iMessage/FaceTime 虽已按需启用相关服务，但仍需真机验证。
+- 在上述硬件限制下，另有一条实验性的离线 FairPlay 解密/重签路径：安装 App Store 加密 IPA 时，可以在 IPA 的 `SC_Info/` 中放入自己 Apple ID 的 FairPlay 凭据，尝试由设备上的安装守护进程离线解密并重新签名；项目不提供获取凭据的工具，凭据也不会离开本机。该路径目前只有合成数据测试，尚未在真机和真实凭据上验证。详见 [docs/fairplay.md](docs/fairplay.md)。
+- 还移植了本地 Anisette、App Store 下载改写/安装钩子和内核注入，用于尝试让 App Store 账号登录和免费 App 下载流程工作。仍需自行取得匹配账号的 FairPlay 凭据；该路径针对参考项目的 iOS 26.6.2 编写，**尚未在 iDroid 的 iOS 27.2.1 真机上验证**。详见 [docs/fairplay_appstore.md](docs/fairplay_appstore.md)。
+- 0.10.4 继续推进 Apple 账户/iCloud 登录链路研究：补充软 ADI/Anisette、macOS Absinthe 手动签名工具（NAC/NQ）、Absinthe 数据刷新与登录签名校验等实验性代码，并提供 Mac 端签名辅助工具。当前仍处于研究验证阶段，实际登录结果受账号风控、设备身份与 Apple 服务端策略影响，不保证所有账号可用。
 - 该功能属于实验性尝试，实际可用性取决于账号风控、双重认证方式与机型环境，请在遵守 Apple 服务条款的前提下使用自己的账号。
 
 ## 系统维护与版本
@@ -58,8 +61,9 @@ iDroid+ 在 Android 手机上以普通应用的方式原生运行未修改的 iO
 
 ## 版本与更新说明
 
-- 当前版本：**iDroid+ 0.10.3**（基于上游 iDroid 0.10 的维护更新，重点降低 iOS/iPadOS 突然卡顿）。
-- 最新 APK 下载：[iDroid-plus-0.10.3.apk](https://github.com/hmascs/iDroid-plus/releases/download/v0.10.3/iDroid-plus-0.10.3.apk)（SHA-256 校验文件见同一 Release）。
+- 当前版本：**iDroid+ 0.10.4**（修复相机取景器黑屏，继续推进 Apple 账户/iCloud 登录链路研究）。
+- 最新 APK 下载：[iDroid-plus-0.10.4.apk](https://github.com/hmascs/iDroid-plus/releases/download/v0.10.4/iDroid-plus-0.10.4.apk)（SHA-256 校验文件见同一 Release）。
+- 0.10.4 更新亮点：修复 iOS 27 相机取景器黑屏——为 `cameracaptured` 使用的 `RgfxRenderCommandEncoder` 补齐 `setAlphaTestReferenceValue:` 与单参数 `setPrimitiveRestartEnabled:`，避免 `NSInvalidArgumentException` 崩溃循环；同时更新 Apple 账户/iCloud 登录链路研究代码，加入 macOS Absinthe 手动签名工具、Absinthe 数据刷新与登录签名校验，并提供相关研究文档。
 - 0.10.3 更新亮点：持续优化流畅度、降低突然卡顿——内核 IPC 活跃端口位图消除通知溢出全端口表扫描；面板链路改用单调时钟等待；GPU 宿主控制环回复与帧提示缓冲复用；更多后台同步与分析服务降为低优先级按需运行；视频时间戳、电量广播、环回 socket 等高频路径消除临时分配。
 - 0.10.2 更新亮点：新增由 iOS 原生渲染与交互的灵动岛，不再叠加 Android 面板仿灵动岛外观；移除“顶部遮挡”设置；优化 Sileo 托管运行时启动刷新；修复重新连接后系统重启事件接收。
 - 由于作者投入时间有限，本仓库**同步上游更新不及时属于正常现象**，请不要将其视为上游最新版本的实时镜像。

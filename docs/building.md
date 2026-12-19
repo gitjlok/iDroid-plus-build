@@ -43,6 +43,19 @@ scripts/build-apk.sh        # the Android app           -> build/apk/idroid.apk
 has been built of the other components; if a piece is missing, it prints what the APK will
 lack.
 
+The experimental App Store login/download path is optional. On a Mac with Xcode, build it
+before `scripts/build-apk.sh`; without these files the app leaves the path off:
+
+```sh
+scripts/build-anisette-deps.sh  # apple-auth + MbedTLS for arm64e (network)
+scripts/build-anisette.sh       # local loopback Anisette daemon
+scripts/build-storehooks.sh     # Store + install injection dylibs
+scripts/build-fpdec.sh          # FairPlay CLI + ldid-compatible signer
+```
+
+Its credential extraction is not provided; see
+[fairplay_appstore.md](fairplay_appstore.md) for the workflow and the policy caveat.
+
 To build the APK **with GPU hardware rendering**, fetch and build the GPU stack before
 `scripts/build-apk.sh` (details in [gpu/README.md](../gpu/README.md)):
 

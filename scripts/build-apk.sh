@@ -40,6 +40,9 @@ APKSIGNER="$(tool "$BT/apksigner")"
 # The zip of the APK's entries; without it nothing can be added to base.apk.
 command -v zip >/dev/null || { echo "build-apk.sh: no zip: it packs the APK (install zip, or zip.exe on Windows)"; exit 1; }
 rm -rf "$O" && mkdir -p "$O/classes" "$O/hidden-classes" "$O/dex" "$O/gen"
+# The Android JNI library and the Java API have to be the same release. The
+# model runs entirely on-device and needs no download or service at runtime.
+python3 scripts/prepare-siri.py "$O"
 "$BT/aapt2" compile --dir app/res -o "$O/res.zip"
 "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
   --rename-manifest-package com.antutu.ABenchMark \
@@ -48,6 +51,7 @@ if [ -d app/hidden-api ]; then
   javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/hidden-classes" $(find app/hidden-api -name '*.java')
 fi
 RUNTIME_JARS="$(ls app/libs/runtime/*.jar 2>/dev/null || true)"
+RUNTIME_JARS="$RUNTIME_JARS $O/sherpa-onnx.jar"
 JAVAC_CP="$JAR:$O/hidden-classes"
 for rj in $RUNTIME_JARS; do JAVAC_CP="$JAVAC_CP:$rj"; done
 javac --release 8 -Xlint:-options -cp "$JAVAC_CP" -d "$O/classes" $(find app/src "$O/gen" -name '*.java')
@@ -68,10 +72,13 @@ cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
 # runs as the app's (tools/display-relay.c), a program named as a library so that it is unpacked.
 NDK="${ANDROID_NDK:-$SDK/ndk/29.0.14206865}"
 CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1)/bin/aarch64-linux-android29-clang"
-"$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c \
+# These direct NDK links also need 16 KiB ELF alignment on toolchains that default to 4 KiB.
+PAGE_LDFLAGS=-Wl,-z,max-page-size=16384,-z,common-page-size=16384
+"$CC" "$PAGE_LDFLAGS" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c \
   -landroid -lnativewindow -llog -ldl
-"$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
+"$CC" "$PAGE_LDFLAGS" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
+(cd "$O" && zip -q base.apk lib/arm64-v8a/libsherpa-onnx-jni.so assets/siri/*)
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's
 # host, its library and the library's compile helper, programs named as libraries like
 # ikernel, without their debug information; and iOS's side, the Metal bundle, as assets
@@ -142,6 +149,21 @@ if command -v go >/dev/null; then
 else
   echo "build-apk.sh: no Go: the app cannot prepare a downloaded firmware"
 fi
+# Check every ELF, including prebuilt GPU components and executables packaged as libraries.
+# zipalign alone skips compressed entries, which Android extracts before loading.
+"$(dirname "$CC")/llvm-readobj" --program-headers "$O"/lib/arm64-v8a/*.so > "$O/elf-headers.txt"
+awk '
+  function check() {
+    if (file && (!loads || bad)) {
+      print "build-apk.sh: rebuild " file " with 16 KiB PT_LOAD alignment"
+      failed = 1
+    }
+  }
+  $1 == "File:" { check(); file = $2; loads = bad = 0 }
+  $1 == "Type:" { load = ($2 == "PT_LOAD") }
+  $1 == "Alignment:" && load { ++loads; if ($2 < 16384) bad = 1 }
+  END { check(); exit (failed || !file) }
+' "$O/elf-headers.txt" >&2
 # Both the standalone shim and a full driver build carry license notices.
 if [ -f "$O/lib/arm64-v8a/libidroid_vulkan.so" ]; then
   mkdir -p "$O/assets"
@@ -180,7 +202,10 @@ fi
 mkdir -p "$O/assets/daemons"
 for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid-pkgclient \
               build/guest-installer/idroid-map-snapshot.dylib build/guest-installer/idroid-sensors.dylib \
-              build/guest-dns/idroid-dns build/guest-location/idroid-location; do
+              build/guest-dns/idroid-dns build/guest-location/idroid-location \
+              build/guest-anisette/idroid-anisetted \
+              build/guest-storehooks/idroid-storehooks.dylib build/guest-storehooks/idroid-fphooks.dylib \
+              build/guest-fpdec/idroid-fpdec build/guest-fpdec/idroid-ldid; do
   if [ -f "$daemon" ]; then
     cp "$daemon" "$O/assets/daemons/"
   else
@@ -203,11 +228,19 @@ fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 (cd "$O" && zip -q base.apk assets/LICENSE)
-"$BT/zipalign" -f 4 "$O/base.apk" "$O/aligned.apk"
+# Keep the notices for just the components carried by this build.
+{
+  if [ -f "$O/assets/NOTICES.txt" ]; then cat "$O/assets/NOTICES.txt"; fi
+  cat "$O/siri-notices.txt"
+} > "$O/assets/NOTICES.txt.new"
+mv "$O/assets/NOTICES.txt.new" "$O/assets/NOTICES.txt"
+(cd "$O" && zip -q base.apk assets/NOTICES.txt)
+"$BT/zipalign" -P 16 -f 4 "$O/base.apk" "$O/aligned.apk"
 # One signing key for every build, so a new build installs over the last one.
 KS=build/debug.keystore
 [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
   -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
 "$APKSIGNER" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
+"$BT/zipalign" -c -P 16 4 "$O/idroid.apk"
 ls -l "$O/idroid.apk"
 echo "build-apk.sh: version $VERSION_NAME ($VERSION_CODE)"

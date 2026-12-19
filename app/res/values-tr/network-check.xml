@@ -11,6 +11,10 @@
     <string name="net_unknown">Durum bilinmiyor</string>
     <string name="net_offline">Etkin ağ yok</string>
     <string name="net_consent">Konuk ağ henüz test edilmedi. %1$s içinde bir denetim çalıştırılsın mı? Arayüz denetlenir, example.com çözümlenir ve https://example.com/ adresine çerez, kimlik bilgisi veya dosya olmadan bir HTTPS HEAD isteği gönderilir. Site genel IP adresinizi görebilir.</string>
+    <string name="net_store">App Store</string>
+    <string name="net_store_consent">“App Store” seçeneği ayrıca Android üzerinden https://apps.apple.com/ adresine bir HTTPS HEAD isteği gönderir. Apple herkese açık IP adresinizi görebilir. Yalnızca herkese açık sayfa denetlenir. Hesapta oturum açılmaz.</string>
+    <string name="net_store_report">Android · apps.apple.com\nHTTPS · %1$s</string>
+    <string name="net_store_dns">DNS sorgusu başarısız</string>
     <string name="net_run">Denetimi çalıştır</string>
     <string name="net_not_running">Konuk test edilmedi. Seçili sistemi başlatıp yeniden deneyin.</string>
     <string name="net_unavailable">Konuk sonucu yok. Konuğun iDroid yardımcısının güncel sürümünü çalıştırdığını kontrol edin.</string>

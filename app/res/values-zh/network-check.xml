@@ -11,6 +11,10 @@
     <string name="net_unknown">网络状态未知</string>
     <string name="net_offline">无可用网络</string>
     <string name="net_consent">客体网络尚未测试。要在 %1$s 内运行诊断吗？将检查网络接口、解析 example.com，并向 https://example.com/ 发送 HTTPS HEAD 请求。请求不携带 Cookie、凭据或文件，网站可看到你的公网 IP 地址。</string>
+    <string name="net_store">App Store</string>
+    <string name="net_store_consent">点“App Store”还会从安卓向 https://apps.apple.com/ 发送 HTTPS HEAD 请求。Apple 可看到你的公网 IP 地址。此项只检查公开网页，不会登录账号。</string>
+    <string name="net_store_report">安卓 · apps.apple.com\nHTTPS · %1$s</string>
+    <string name="net_store_dns">DNS 解析失败</string>
     <string name="net_run">开始诊断</string>
     <string name="net_not_running">客体网络未测试，请启动所选系统后重试。</string>
     <string name="net_unavailable">未收到客体诊断结果，请确认系统已启动并正在运行新版 iDroid 辅助服务。</string>

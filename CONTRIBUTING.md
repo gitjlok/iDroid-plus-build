@@ -25,6 +25,10 @@ projects' work, under those projects' licenses:
 | --- | --- |
 | `gpu/patches/`, `gpu/bundle/compat/` | changes to reims-vgpu and metal2vulkan, and what their build uses: `GPL-2.0-or-later OR LGPL-3.0-or-later`, as theirs |
 | `tools/fwprep/aea/` | MIT, its authors' ([its LICENSE](tools/fwprep/aea/LICENSE)) |
+| `guest/fpdec/redwood_fpdec.c`, `guest/fpdec/redwood_fpdec.h`, `guest/fpdec/LICENSE` | MPL-2.0, the nx789j-hakios-ios26 authors' ([its LICENSE](guest/fpdec/LICENSE)) |
+| `guest/anisette/redwood_anisetted.mm`, `guest/anisette/LICENSE`, `guest/storehooks/inject_store26.m`, `guest/storehooks/inject_fp26.c`, `guest/storehooks/redwood_anisette_util.h`, `guest/storehooks/LICENSE`, `patches/apple-auth-store-v1-md.patch` | MPL-2.0, the nx789j-hakios-ios26 authors' ([their LICENSE](guest/anisette/LICENSE)) |
+| `guest/anisette/LICENSE.apple-auth`, `guest/anisette/THIRD_PARTY_NOTICES.apple-auth.md`, `guest/anisette/LICENSE.mbedtls` | apple-auth's MIT and MbedTLS's Apache-2.0 license texts, as theirs |
+| `tests/host/fairplay_synth.py` | MPL-2.0, adapted from the nx789j-hakios-ios26 FairPlay tests |
 
 ## Sign-off (Developer Certificate of Origin)
 

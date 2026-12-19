@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"syscall"
 
 	"github.com/blacktop/go-plist"
@@ -18,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v36\n"
+const launchdPruneVersion = "p1-2-v47\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -153,8 +154,7 @@ var launchdDisabledLabels = []string{
 	// Thread.
 	"com.apple.ThreadCommissionerService",
 
-	// MicroLocation / AppIntents. Siri's speech stack (corespeechd, sirittsd) and app intents
-	// (siriappintentsd) stay available: see launchdReenabledLabels.
+	// AI / MicroLocation.
 	"com.apple.ospredictiond",
 	"com.apple.milod",
 
@@ -171,9 +171,8 @@ var launchdDisabledLabels = []string{
 
 	// iCloud / Push / Apple ID / Store / TV / GameCenter / Wallet / Finance.
 	// iCloud 备份、媒体云、iCloud 邮件与 DeviceCheck 放在 accountServiceLabels 中按需启动。
-	"com.apple.ind",
 	"com.apple.ndoagent",
-	"com.apple.amsengagementd",
+	"com.apple.appleidsetupd",
 	"com.apple.watchlistd",
 	"com.apple.sportsd",
 	"com.apple.atc",
@@ -181,9 +180,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.videosubscriptionsd",
 	"com.apple.gamed",
 	"com.apple.gamepolicyd",
-	"com.apple.passd",
 	"com.apple.seserviced",
-	"com.apple.frauddefensed",
 
 	// Routine / Maps Push / Health / BLE Beaconing / Crowdsourcing.
 	"com.apple.routined",
@@ -197,8 +194,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.UsageTrackingAgent",
 	"com.apple.FamilyControlsAgent",
 	"com.apple.ManagedSettingsAgent",
-	"com.apple.familycircled",
-	"com.apple.askpermissiond",
 	"com.apple.deviceconfigurationd",
 	"com.apple.DeviceConfigurationAgent",
 	"com.apple.appmanagedfeaturesd",
@@ -212,17 +207,12 @@ var launchdDisabledLabels = []string{
 	"com.apple.wifip2pd",
 	"com.apple.MobileInternetSharing",
 	"com.apple.analyticsd",
-	"com.apple.privacyaccountingd",
 	"com.apple.batteryintelligenced",
 	"com.apple.powerexperienced",
 	"com.apple.remoted",
 	"com.apple.centaurid",
-	"com.apple.networkserviceproxy",
-	"com.apple.symptomsd",
-	"com.apple.symptomsd-diag",
-	"com.apple.symptomsd-darwin",
-	"com.apple.symptomsd.distributed",
-	"com.apple.symptomsd.helper",
+	// Keep the privacy-proxy daemon available: PAT issuance (NSPPrivateAccessTokenFetcher)
+	// talks to it over IPC. The iOS 27 App Store API-token service challenges for PAT.
 	"com.apple.pfd",
 	"com.apple.mediaanalysisd",
 
@@ -242,10 +232,24 @@ var launchdDisabledLabels = []string{
 
 // iOS 和 iPadOS 按需启动账户与 iCloud 配套服务，手表仍沿用原有的禁用策略。
 var accountServiceLabels = []string{
+	// Settings and Media Services also ask for these local XPC services after
+	// sign-in. Keep the firmware's MachServices without enabling startup events.
+	"com.apple.ind",
+	"com.apple.familycircled",
+	"com.apple.amsengagementd",
+	"com.apple.passd",
+	// Purchases must be able to request the firmware's own family approval
+	// and fraud checks. Keep these services on demand on iPhone and iPad.
+	"com.apple.askpermissiond",
+	"com.apple.frauddefensed",
 	"com.apple.cloudd",
+	"com.apple.bird",
+	"com.apple.cloudphotod",
+	"com.apple.SecureBackupDaemon",
+	"com.apple.SecureBackupDaemon.concurrent",
+	"com.apple.ckdiscretionaryd",
 	"com.apple.apsd",
 	"com.apple.appleaccountd",
-	"com.apple.appleidsetupd",
 	"com.apple.akd",
 	"com.apple.cdpd",
 	"com.apple.followupd",
@@ -301,6 +305,9 @@ var launchdBackgroundLabels = map[string]bool{
 //	com.apple.assistantd: Siri's daemon. Without it the Spotlight app is told again and again
 //	that dictation's availability changed, and asks again each time: a processor kept busy
 //	for as long as iOS runs.
+//	com.apple.corespeechd, com.apple.sirittsd, com.apple.siriappintentsd: Siri speech stack.
+//	CoreSpeech is the "Hey Siri" listener and keeps its whole firmware job definition;
+//	sirittsd and siriappintentsd stay on demand on phones.
 //	com.apple.chronod: WidgetKit's timelines. Without it no widget has an entry to draw, and
 //	the Home Screen's and Today View's widgets stay blank (the GPU is not the cause: SwiftUI's
 //	RenderBox draws them on the CPU, RB_DISABLE_GPU=1). It keeps its eager RunAtLoad: see
@@ -356,14 +363,6 @@ var launchdBackgroundLabels = map[string]bool{
 //	com.apple.dmd: ScreenTimeAgent opens a DMFConnection (CATXPCTransport) to com.apple.dmd
 //	and reconnects without a pause when that connection is invalidated: with dmd missing,
 //	ScreenTimeAgent and launchd together kept one processor busy for as long as iOS ran.
-//	com.apple.corespeechd, com.apple.sirittsd, com.apple.siriappintentsd: Siri's speech stack. CoreSpeech is the daemon
-//	behind the "Hey Siri" voice trigger (it talks to the audio input and the assistant),
-//	sirittsd synthesizes Siri's spoken replies, and siriappintentsd resolves Siri's app
-//	intents. With corespeechd disabled Siri can only be invoked by hand and never wakes on
-//	the wake word. sirittsd and siriappintentsd stay strictly on demand; corespeechd keeps
-//	its complete firmware launchd definition (launchdWholeJobLabels: RunAtLoad, KeepAlive and
-//	LaunchEvents) so the wake-word listener is armed from boot, restarted if it exits, and
-//	woken by launchd for voice-trigger events.
 //	com.apple.homed: Home needs the HomeKit service to finish loading its first screen.
 //	com.apple.rapportd: homed connects to com.apple.CompanionLink, which rapportd serves;
 //	with rapportd disabled, homed hammers that lookup in a retry storm and leaks Mach
@@ -416,6 +415,15 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.financed",
 	"com.apple.ScreenTimeAgent",
 	"com.apple.dmd",
+	// PAT/privacy-proxy stack (iDroid disabled it in earlier roots, and simply removing
+	// the labels from launchdDisabledLabels left the old disabled.plist keys behind).
+	"com.apple.networkserviceproxy",
+	"com.apple.symptomsd",
+	"com.apple.symptomsd-diag",
+	"com.apple.symptomsd-darwin",
+	"com.apple.symptomsd.distributed",
+	"com.apple.symptomsd.helper",
+	"com.apple.privacyaccountingd",
 }, accountServiceLabels...)
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -455,12 +463,9 @@ var launchdStartupLabels = map[string]bool{
 	"com.apple.mobiletimerd": true,
 }
 
-// Daemons whose firmware launchd definition is kept verbatim: not just RunAtLoad, but also
-// KeepAlive and LaunchEvents. CoreSpeech is a resident listener, and launchd restarts it when
-// it exits; its LaunchEvents are how launchd wakes it for voice-trigger events after a
-// restart. Stripping those keys leaves corespeechd running once at boot and, if it exits or
-// is launched by an audio event, without the trigger path that starts it again (the wake
-// listener would never re-arm). The other Siri daemons stay on demand as before.
+// Daemons whose firmware launchd definition is kept verbatim (RunAtLoad, KeepAlive
+// and LaunchEvents). CoreSpeech is the resident "Hey Siri" listener; without its
+// firmware KeepAlive/LaunchEvents it would run once and never re-arm correctly.
 var launchdWholeJobLabels = map[string]bool{
 	"com.apple.corespeechd": true,
 }
@@ -652,6 +657,8 @@ var watchOwnLabels = map[string]bool{
 // and here the guest reads the host's counter, whose rate is the host's. locationd: a watch's
 // registry has no motion sensors to serve (registry.go), and it was never run there.
 var watchDisabledLabels = []string{
+	"com.apple.corespeechd",
+	"com.apple.sirittsd",
 	"com.apple.accessoryd",
 	"com.apple.biomed",
 	"com.apple.searchd",
@@ -696,6 +703,41 @@ func disabledLabels(watch bool) []string {
 	return append(out, accountServiceLabels...)
 }
 
+// Keep only the URLSession event registrations declared by the firmware.
+// Removing them with the periodic timers breaks delivery of completed
+// background transfers when an account or store client has been suspended.
+const urlSessionEvent = "com.apple.nsurlsessiond-events"
+
+// Upstream patch_icloud_tier1_daemon_plist: keep the Tier-1 CloudKit daemons
+// strictly on demand and remove their APS/IDS wakeup MachServices so cloudd,
+// bird and friends cannot form a background push-wakeup storm.
+func isICloudTier1Label(label string) bool {
+	switch label {
+	case "com.apple.cloudd", "com.apple.bird", "com.apple.cloudphotod",
+		"com.apple.SecureBackupDaemon", "com.apple.ckdiscretionaryd":
+		return true
+	}
+	return false
+}
+
+func isICloudPushWakeService(name string) bool {
+	low := strings.ToLower(name)
+	return strings.Contains(low, ".aps.") || strings.HasSuffix(low, ".aps") ||
+		strings.HasSuffix(low, ".push") || strings.Contains(low, "pushnotification") ||
+		strings.Contains(low, "usernotifications")
+}
+
+func keepTransferEvents(label string) bool {
+	switch label {
+	case "com.apple.accountsd", "com.apple.appleaccountd", "com.apple.appleidsetupd",
+		"com.apple.akd", "com.apple.amsaccountsd", "com.apple.amsengagementd",
+		"com.apple.appstored", "com.apple.itunesstored", "com.apple.storekitd", "com.apple.jetpackassetd",
+		"com.apple.installcoordinationd", "com.apple.mobile.installd":
+		return true
+	}
+	return false
+}
+
 func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocFor(doc, false) }
 
 func pruneLaunchdDocFor(doc map[string]any, watch bool) {
@@ -727,12 +769,140 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 			delete(job, "KeepAlive")
 			// On iOS, weatherd relies on the firmware's XPC activity and background
 			// URL session events to wake before Weather opens.
-			if watch || label != "com.apple.weatherd" {
+			if !watch && label == "com.apple.siriactionsd" {
+				// Reference Siri/Control Center fix (NX789J trial-115): keep
+				// distnoted wakeups so App Shortcuts refresh, but remove the four
+				// daily CloudKit/metrics xpc.activity timers and let launchd reap
+				// the daemon quickly. Without this the on-demand job is present
+				// but its Shortcut-intent service never gets the change event.
+				job["ExitTimeOut"] = 3
+				job["RunAtLoad"] = false
+				job["EnablePressuredExit"] = true
+				if events, ok := job["LaunchEvents"].(map[string]any); ok {
+					delete(events, "com.apple.xpc.activity")
+				}
+			} else if !watch && keepTransferEvents(label) && label != "com.apple.akd" {
+				events, _ := job["LaunchEvents"].(map[string]any)
+				if transfers, ok := events[urlSessionEvent].(map[string]any); ok && len(transfers) > 0 {
+					job["LaunchEvents"] = map[string]any{urlSessionEvent: transfers}
+				} else {
+					delete(job, "LaunchEvents")
+				}
+			} else if watch || label != "com.apple.weatherd" {
 				delete(job, "LaunchEvents")
 			}
 			if !watch && launchdBackgroundLabels[label] {
 				job["ProcessType"] = "Background"
 				job["LowPriorityIO"] = true
+			}
+			if !watch && isICloudTier1Label(label) {
+				for _, key := range []string{
+					"KeepAlive", "LaunchEvents", "PublishesEvents", "BackgroundTasks",
+					"AppIntents", "StartInterval", "StartCalendarInterval",
+				} {
+					delete(job, key)
+				}
+				if ms, ok := job["MachServices"].(map[string]any); ok {
+					kept := map[string]any{}
+					for key, value := range ms {
+						if !isICloudPushWakeService(key) {
+							kept[key] = value
+						}
+					}
+					if len(kept) > 0 {
+						job["MachServices"] = kept
+					}
+				}
+				job["Disabled"] = false
+				job["RunAtLoad"] = false
+				job["EnablePressuredExit"] = true
+				job["ThrottleInterval"] = 60
+			}
+			if !watch && label == "com.apple.passd" {
+				// Upstream sanitize_passd_plist: App Store's AMSPaymentSheetTask
+				// needs only these four local payment services. cloud-store,
+				// APS, alloy and nf-events are not used on iDroid and their
+				// failed activations produce launchd warning storms.
+				allowed := []string{
+					"com.apple.passd.in-app-payment",
+					"com.apple.passd.payment",
+					"com.apple.passd.library",
+					"com.apple.passd.assertions",
+				}
+				if ms, ok := job["MachServices"].(map[string]any); ok {
+					kept := map[string]any{}
+					for _, svc := range allowed {
+						if _, ok := ms[svc]; ok {
+							kept[svc] = true
+						}
+					}
+					if len(kept) > 0 {
+						job["MachServices"] = kept
+					}
+				}
+				for _, key := range []string{"Disabled", "LaunchEvents", "PublishesEvents", "BackgroundTasks"} {
+					delete(job, key)
+				}
+				job["RunAtLoad"] = false
+				job["KeepAlive"] = false
+				job["EnablePressuredExit"] = true
+				job["EnableTransactions"] = true
+				job["ThrottleInterval"] = 60
+				job["ExitTimeOut"] = 5
+				job["StandardOutPath"] = "/dev/null"
+				job["StandardErrorPath"] = "/dev/null"
+				if _, ok := job["UserName"].(string); !ok {
+					job["UserName"] = "mobile"
+				}
+			}
+			if !watch && label == "com.apple.homed" {
+				// Upstream patch_homed_plist strips HomeKit's APS/IDS push
+				// wakeups and forces strict on-demand execution. HomeKit is
+				// not usable on iDroid, but its leftover push services can
+				// still wake cloudd/apsd during Apple ID sign-in.
+				for _, key := range []string{
+					"KeepAlive", "LaunchEvents", "PublishesEvents", "BackgroundTasks",
+				} {
+					delete(job, key)
+				}
+				if ms, ok := job["MachServices"].(map[string]any); ok {
+					kept := map[string]any{}
+					for key, value := range ms {
+						low := strings.ToLower(key)
+						if strings.Contains(low, ".aps.") || strings.HasSuffix(low, ".aps") ||
+							strings.HasSuffix(low, "-idswake") || strings.Contains(low, ".alloy.") {
+							continue
+						}
+						kept[key] = value
+					}
+					if len(kept) > 0 {
+						job["MachServices"] = kept
+					}
+				}
+				job["RunAtLoad"] = false
+				job["EnablePressuredExit"] = true
+				job["EnableTransactions"] = true
+				job["ThrottleInterval"] = 60
+				job["ExitTimeOut"] = 5
+			}
+			// Upstream patch_akd_plist: AuthKit must be strictly on demand. Any
+			// LaunchEvents/KeepAlive left on akd wakes it on screen lock,
+			// dark standby, and URLSession events; the 2FA/login path is driven
+			// entirely by com.apple.ak.auth.xpc and com.apple.ak.anisette.xpc.
+			if !watch && label == "com.apple.akd" {
+				delete(job, "KeepAlive")
+				delete(job, "PublishesEvents")
+				delete(job, "LaunchEvents")
+				job["RunAtLoad"] = false
+				job["EnablePressuredExit"] = true
+				job["EnableTransactions"] = true
+				job["ThrottleInterval"] = 10
+				job["ExitTimeOut"] = 5
+				job["StandardOutPath"] = "/dev/null"
+				job["StandardErrorPath"] = "/dev/null"
+				if _, ok := job["UserName"].(string); !ok {
+					job["UserName"] = "mobile"
+				}
 			}
 		}
 	}
@@ -747,6 +917,7 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
+const anisetteJobKey = "/System/Library/LaunchDaemons/dev.idroid.anisetted.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
 func installerJob() map[string]any {
@@ -771,18 +942,45 @@ func locationJob() map[string]any {
 	}
 }
 
-// Bump whenever installerJob, locationJob, or the DNS job definition changes.
-const ownJobsStampVersion = "own-v1"
+// anisetteJob is the local loopback Apple authentication server used by the
+// bundled App Store login and installation path.
+func anisetteJob() map[string]any {
+	return map[string]any{
+		"Label":               "dev.idroid.anisetted",
+		"ProgramArguments":    []any{"/usr/libexec/idroid-anisetted"},
+		"UserName":            "root",
+		"RunAtLoad":           true,
+		"KeepAlive":           true,
+		"EnablePressuredExit": false,
+		"ExitTimeOut":         3,
+		"ThrottleInterval":    1,
+		"ProcessType":         "Adaptive",
+		"JetsamProperties": map[string]any{
+			"ActiveSoftMemoryLimit":   48,
+			"InactiveHardMemoryLimit": 32,
+			"JetsamMemoryLimit":       48,
+			"JetsamPriority":          100,
+		},
+		"StandardOutPath":   "/private/var/tmp/idroid-anisetted.log",
+		"StandardErrorPath": "/private/var/tmp/idroid-anisetted.log",
+	}
+}
+
+// Expire the v2 stamp even if an older helper and its marker remain in Data.
+const ownJobsStampVersion = "own-v5"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
 	_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
 	_, locErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
+	_, aniErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-anisetted"))
+	_, markerErr := os.Stat(filepath.Join(root, "private/var/idroid/sapd/anisette_url.txt"))
 	var ino uint64
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 		ino = sys.Ino
 	}
-	return fmt.Sprintf("%s dns=%t loc=%t size=%d mtime=%d ino=%d\n",
-		ownJobsStampVersion, dnsErr == nil, locErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
+	return fmt.Sprintf("%s dns=%t loc=%t ani=%t marker=%t size=%d mtime=%d ino=%d\n",
+		ownJobsStampVersion, dnsErr == nil, locErr == nil, aniErr == nil, markerErr == nil,
+		st.Size(), st.ModTime().UnixNano(), ino)
 }
 
 // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
@@ -791,6 +989,9 @@ func ownJobsStamp(root string, st os.FileInfo) string {
 func ensureOwnJobs(root string) error {
 	if isWatch(root) {
 		return nil // iDroid's daemons are built for the phone's system
+	}
+	if err := tuneAppleIDJetsam(root); err != nil {
+		return fmt.Errorf("tune Apple ID Jetsam limits: %w", err)
 	}
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
@@ -877,6 +1078,17 @@ func ownJobs(root string, lds map[string]any) bool {
 		delete(lds, locationJobKey)
 		changed = true
 	}
+	// Local Anisette for bundled App Store authentication.
+	_, aniErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-anisetted"))
+	_, markerErr := os.Stat(filepath.Join(root, "private/var/idroid/sapd/anisette_url.txt"))
+	if aniErr == nil && markerErr == nil {
+		job := anisetteJob()
+		changed = changed || !reflect.DeepEqual(lds[anisetteJobKey], job)
+		lds[anisetteJobKey] = job
+	} else if lds[anisetteJobKey] != nil {
+		delete(lds, anisetteJobKey)
+		changed = true
+	}
 	return changed
 }
 
@@ -884,9 +1096,13 @@ func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
+	storeStatus := fl.Bool("store-status", false, "report account and Store job configuration without changing the root")
 	fl.Parse(args)
-	if *root == "" || fl.NArg() != 0 {
+	if *root == "" || fl.NArg() != 0 || (*packages && *storeStatus) {
 		usage()
+	}
+	if *storeStatus {
+		return reportStoreJobs(*root, os.Stdout)
 	}
 	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
 	// so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, the DNS bridge

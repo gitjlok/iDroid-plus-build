@@ -256,7 +256,16 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   or opening an `.ipa` with iDroid ("Install in iOS") unpacks the `.app` into an inbox in
   the root; the guest daemon `dev.idroid.installd` (`guest/installer/idroid-installd.m`)
   creates its containers, moves it in, and triggers an app database rebuild so it appears on
-  the last Home Screen page. Only unencrypted apps run (App Store downloads are encrypted).
+  the last Home Screen page. An unencrypted app runs as is. For an App Store–encrypted
+  app, `idroid-installd` looks for a user-supplied FairPlay credential in `SC_Info/`,
+  keeps a root-only copy under `/private/var/mobile/Library/iDroidFairPlay`, decrypts the
+  Mach-O files offline with `guest/fpdec`, and re-signs them because their bytes changed.
+  Without a matching credential the app is refused. Also bundled is an experimental
+  App Store path ported from the same reference project: a loopback Anisette job,
+  kernel-injected Store/install dylibs, and a FairPlay CLI plus signing helper.
+  Credential extraction is not implemented, and the path has not been validated on
+  iOS 27.2.1 with a real Apple ID. See [fairplay.md](fairplay.md) and
+  [fairplay_appstore.md](fairplay_appstore.md).
 
 ## Guest networking
 
@@ -374,7 +383,10 @@ and malformed names. A standalone guest does not run the system daemons.
 | `tools/` | `panel.py` (panel and audio link client), `display-relay.c`, `gen_logo.py`, `gen_mig_names.py`, `gen_trap_names.py` |
 | `guest/audio/` | speaker and actuator driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
 | `guest/dns/` | IPv4 DNS bridge (`idroid-dns`) for libc and `Network.framework` (`scripts/build-dns.sh`) |
+| `guest/anisette/` | optional local Anisette daemon and its Apple-auth/MbedTLS notices (`scripts/build-anisette.sh`) |
 | `guest/installer/` | IPA installer daemon inside iOS (`scripts/build-installer.sh`) |
+| `guest/fpdec/` | offline FairPlay decryptor library/CLI (MPL-2.0) |
+| `guest/storehooks/` | optional App Store and install-injection dylibs (`scripts/build-storehooks.sh`) |
 | `guest/camera/` | Camera2 capture provider for the D27 guest (`scripts/build-camera.sh`) |
 | `guest/clipboard/` | on-demand plain-text clipboard helper between Android and iOS |
 | `guest/location/` | location daemon: the host's fixes to `locationd` as a simulated location (`scripts/build-location.sh`) |

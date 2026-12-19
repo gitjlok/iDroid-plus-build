@@ -44,6 +44,7 @@
 #include "commpage.h"
 #include "cpu_topo.h"
 #include "fileport.h"
+#include "host_page.h"
 #include "lock.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -60,6 +61,7 @@
 #include "path.h"
 #include "shm.h"
 #include "signals.h"
+#include "store_net.h"
 #include "threads.h"
 #include "ipc.h"
 #include "isa_compat.h"
@@ -1210,6 +1212,16 @@ Sys do_fcntl(const uint64_t* a) {
       gp<char>(arg)[len] = '\0';
       return Sys::ok();
     }
+    case 42: {  // F_PREALLOCATE (Darwin sys/fcntl.h), used by the speech model compiler
+      Hold guard(fd_slot(fd));
+      bsd_fd::Fstore request{};
+      if (!copy_in(&request, arg, sizeof request)) return Sys::fail(d::EFAULT_);
+      if (is_log_file(fd)) return Sys::fail(d::EPERM_);
+      struct stat image{};
+      if (fd_is_disk(fd, &image)) return Sys::fail(d::EINVAL_);
+      if (int e = bsd_fd::preallocate(fd, request)) return Sys::fail(e);
+      return copy_out(arg, &request, sizeof request) ? Sys::ok() : Sys::fail(d::EFAULT_);
+    }
     case 99: {  // F_PUNCHHOLE, fpunchhole_t from Darwin sys/fcntl.h
       struct Range { uint32_t flags, reserved; int64_t offset, length; } range;
       Hold guard(fd_slot(fd));
@@ -2102,6 +2114,7 @@ static bool is_loopback_darwin_addr(uint64_t addr, uint64_t len) {
 // estimated from byte lengths using a 1460-byte MSS; loopback transfers are charged
 // to lo0 rather than en0.
 static Sys transfer(int fd, bool write, Sys result, uint64_t darwin_peer = 0, uint64_t darwin_peer_len = 0) {
+  net_transfer_result(fd, write, result);
   if (result.err || !result.v0 || !identity::mac()) return result;
   struct stat st{};
   if (fstat(fd, &st)) return result;
@@ -2181,7 +2194,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (len && !vm::range_in_guest(args[0], len)) return Sys::fail(d::EFAULT_);
         return net_ctl_write(fd, buf, len);
       }
-      if (!guarded && log_on(Log::kTrap) && len < 1024) {
+      if (!guarded && log_on(Log::kTrap) && len < 1024 && !store_net::observed(g_exe_path)) {
         char t[200];
         size_t m = len < sizeof t - 1 ? len : sizeof t - 1;
         memcpy(t, buf, m);
@@ -2195,7 +2208,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       long r = pipe_write(fd, [&] { return write(fd, buf, len); },
                           [len](size_t written) { return written < len; });
-      if (!guarded && r < 0 && errno == EBADF && (fd == 1 || fd == 2)) {
+      if (!guarded && r < 0 && errno == EBADF && (fd == 1 || fd == 2) && !store_net::observed(g_exe_path)) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
         logf("[pid %d fd %d] %.*s", proc::self_pid(), fd,
              static_cast<int>(len > 900 ? 900 : len), static_cast<char*>(buf));
@@ -2255,7 +2268,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // EMSGSIZE for too many. Keep writev's count check before either.
       if (count <= 0 || count > 1024)
         return dgram ? Sys::fail(d::EINVAL_) : host(writev(fd, v, count));
-      if (!guarded && log_on(Log::kTrap) && (fd == 1 || fd == 2)) {
+      if (!guarded && log_on(Log::kTrap) && (fd == 1 || fd == 2) && !store_net::observed(g_exe_path)) {
         for (int k = 0; k < count && k < 8; ++k) {
           char t[600];
           size_t m = v[k].iov_len < sizeof t - 1 ? v[k].iov_len : sizeof t - 1;
@@ -2713,7 +2726,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // are dropped when memory is short, and a write before that keeps them. It takes
       // private anonymous memory only, which is the only kind this is safe for.
       if ((a[2] == 5 || a[2] == 7) && a[1] && vm::range_in_guest(a[0], a[1])) {
-        uint64_t plo = (a[0] + 4095) & ~4095ull, phi = (a[0] + a[1]) & ~4095ull;
+        uint64_t plo = host_page::round_up(a[0]), phi = host_page::round_down(a[0] + a[1]);
         if (plo < phi) madvise(reinterpret_cast<void*>(plo), phi - plo, 8 /*MADV_FREE*/);
       }
       return Sys::ok();

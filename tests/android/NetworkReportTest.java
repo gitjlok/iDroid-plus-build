@@ -29,6 +29,15 @@ public final class NetworkReportTest {
             check(result, true, result);
         for (String invalid : new String[]{"+-+", "+T+", "++X", "123"})
             check(invalid, true, null);
+        if (!"en0=ok DNS=failed HTTPS=ok".equals(NetworkReport.summary("+D+"))
+                || !"en0=ok DNS=ok HTTPS=TLS-error".equals(NetworkReport.summary("++S"))
+                || !"en0=ok DNS=timeout HTTPS=skipped".equals(NetworkReport.summary("+"))
+                || !"not running".equals(NetworkReport.summary("N"))
+                || !"busy".equals(NetworkReport.summary("B"))
+                || !"unavailable".equals(NetworkReport.summary(null))
+                || !"?".equals(NetworkReport.safeCodes("PRIVATE"))
+                || !"unavailable".equals(NetworkReport.summary("+++\nPRIVATE")))
+            throw new AssertionError("summary");
         System.out.println("Guest network reports passed");
     }
 }

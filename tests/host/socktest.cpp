@@ -43,6 +43,7 @@ static std::string test_root = "/";
 static uint32_t route_addr;  // the IPv4 source address, 0 when there is no route
 static int route_source = -1;
 static uint64_t mock_time = 1000;
+static std::string store_log;
 
 namespace idroid {
 char g_exe_path[1024] = "/data/local/tmp/idroid/socktest";
@@ -50,9 +51,16 @@ uint32_t g_log_mask = 0;
 void logf(const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
-  vfprintf(stderr, fmt, ap);
+  if (strncmp(fmt, "store-net ", 10) == 0) {
+    char line[512];
+    vsnprintf(line, sizeof line, fmt, ap);
+    store_log += line;
+    store_log += '\n';
+  } else {
+    vfprintf(stderr, fmt, ap);
+    fputc(10, stderr);
+  }
   va_end(ap);
-  fputc(10, stderr);
 }
 [[noreturn]] void fatal(const char* fmt, ...) {
   va_list ap;
@@ -213,6 +221,122 @@ static void darwin_in(size_t off, uint16_t port, uint32_t addr) {
 static bool readable(int fd, int ms = 0) {
   pollfd p{fd, POLLIN, 0};
   return poll(&p, 1, ms) == 1 && (p.revents & POLLIN);
+}
+
+// Test only. 127.0.0.1:443 is a private guest UDP port, so use a second
+// loopback address and map just this fixture to an unprivileged local port.
+static sockaddr_in store_target{};
+extern "C" int __real_connect(int, const sockaddr*, socklen_t);
+extern "C" int __wrap_connect(int fd, const sockaddr* addr, socklen_t len) {
+  if (store_target.sin_port && addr && len == sizeof(sockaddr_in) && addr->sa_family == AF_INET) {
+    auto* in = reinterpret_cast<const sockaddr_in*>(addr);
+    if (in->sin_addr.s_addr == htonl(INADDR_LOOPBACK + 1) && in->sin_port == htons(443))
+      return __real_connect(fd, reinterpret_cast<sockaddr*>(&store_target), sizeof store_target);
+  }
+  return __real_connect(fd, addr, len);
+}
+
+static void store_network() {
+  auto target = [](int kind) {
+    int fd = socket(AF_INET, kind | SOCK_NONBLOCK, 0);
+    store_target.sin_family = AF_INET;
+    store_target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    store_target.sin_port = 0;
+    socklen_t size = sizeof store_target;
+    if (fd < 0 || bind(fd, reinterpret_cast<sockaddr*>(&store_target), size) ||
+        getsockname(fd, reinterpret_cast<sockaddr*>(&store_target), &size)) {
+      if (fd >= 0) close(fd);
+      return -1;
+    }
+    return fd;
+  };
+  auto release = [](int fd) { trap::net_fd_closed(fd); close(fd); };
+  auto has = [](const char* s) { return store_log.find(s) != std::string::npos; };
+  auto once = [](const char* s) {
+    return store_log.find(s) != std::string::npos && store_log.rfind(s) == store_log.find(s);
+  };
+  struct Endpoints { uint32_t srcif; uint64_t src; uint32_t src_len; uint64_t dst; uint32_t dst_len; };
+  *P<Endpoints>(kPeer) = {4, 0, 0, G(kAddr), 16};
+  darwin_in(kAddr, htons(443), htonl(INADDR_LOOPBACK + 1));
+  auto connectx = [](uint64_t s) { return call(B_connectx, {s, G(kPeer), 0, 0, 0, 0, G(kLen), G(kLen + 8)}); };
+  auto so_error = [](uint64_t s) {
+    *P<int>(kLen) = sizeof(int);
+    return call(B_getsockopt, {s, 0xffff, 0x1007, G(kData), G(kLen)}).err ? -1 : *P<int>(kData);
+  };
+  int server = target(SOCK_DGRAM);
+  if (server < 0) { check("Store UDP fixture", false); return; }
+  auto udp = call(B_socket, {2, SOCK_DGRAM, 0}).v0;
+  strcpy(g_exe_path, "/usr/libexec/com.apple.WebKit.Networking");
+  check("WebKit retains UDP fallback", connectx(udp).err == darwin::err(ENETUNREACH) && store_log.empty());
+  strcpy(g_exe_path, "/Applications/AppStore.app/AppStore");
+  check("App Store reaches UDP via connectx", !connectx(udp).err && !*P<size_t>(kLen) &&
+        *P<uint32_t>(kLen + 8) == 1 && has("udp-443 darwin_error=0"));
+  // Exercise the batched path used by Network.framework, including a retry.
+  struct Batch { uint64_t name, length, iov, count, control, flags, bytes; };
+  *P<Batch>(4096) = {0, 0, G(4200), 1, 0, 0, 0};
+  *P<iovec>(4200) = {gmem + kData, 7};
+  memcpy(gmem + kData, "PRIVATE", 7);
+  auto sent = call(B_sendmsg_x, {udp, G(4096), 1, 0x80});
+  sockaddr_in client{};
+  socklen_t size = sizeof client;
+  char buf[16];
+  bool received = readable(server, 2000) &&
+      recvfrom(server, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&client), &size) == 7;
+  check("Store sends UDP datagram", sent.v0 == 1 && received && has("udp-sent"));
+  if (received) sendto(server, buf, 7, 0, reinterpret_cast<sockaddr*>(&client), size);
+  check("Store receives UDP datagram", readable(udp, 2000) &&
+        call(B_recvmsg_x, {udp, G(4096), 1, 0x80}).v0 == 1 && has("udp-received"));
+  check("UDP peer is not TCP success", !so_error(udp) && !has("tcp-connected"));
+  for (int i = 0; i < 18; ++i) connectx(udp);
+  check("Store UDP event limit", once("udp-limit"));
+  release(udp);
+  close(server);
+
+  server = target(SOCK_STREAM);
+  if (server < 0) { check("Store TCP fixture", false); return; }
+  auto start = [&] {
+    auto fd = call(B_socket, {2, SOCK_STREAM, 0}).v0;
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    auto result = connectx(fd);
+    pollfd wait{static_cast<int>(fd), POLLOUT, 0};
+    check("Store TCP connect in progress", result.err == darwin::EINPROGRESS_ && poll(&wait, 1, 2000) == 1);
+    return fd;
+  };
+  auto rejected = start();
+  check("Store refused once, SO_ERROR stays consumable", so_error(rejected) == darwin::ECONNREFUSED_ &&
+        !so_error(rejected) && once("socket-error darwin_error=61") && !has("tcp-connected"));
+  release(rejected);
+  listen(server, 4);
+  auto fd = start();
+  int accepted = accept(server, nullptr, nullptr);
+  int alias = dup(fd);
+  trap::necp_duplicated(fd, alias);
+  release(fd);
+  check("Store connection shared with dup", alias >= 0 && accepted >= 0 && !so_error(alias) &&
+        !so_error(alias) && once("tcp-connected") && !has("closed-unconfirmed"));
+  auto read_once = [&] {
+    auto r = call(B_recvfrom, {static_cast<uint64_t>(alias), G(kData), 1, 0x80, 0, 0});
+    trap::net_transfer_result(alias, false, r);
+    return r;
+  };
+  check("Store transient errors are not failures", read_once().err == darwin::EAGAIN_ && !has("read-error"));
+  check("Store TCP first read once", send(accepted, "OK", 2, MSG_NOSIGNAL) == 2 &&
+        readable(alias, 2000) && read_once().v0 == 1 && read_once().v0 == 1 && once("tcp-received"));
+  release(alias);
+  close(accepted);
+  auto pending = start();
+  release(pending);
+  check("Store close without a guest result stays unconfirmed", once("closed-unconfirmed"));
+  auto fresh = call(B_socket, {2, SOCK_STREAM, 0}).v0;
+  size_t before = store_log.size();
+  trap::net_transfer_result(fresh, false, trap::Sys::ok(1));
+  check("Store descriptor reuse has no stale state", pending == fresh && store_log.size() == before);
+  check("Store status omits endpoints and payload", has("AppStore pid=10") && !has("127.") &&
+        !has("PRIVATE") && !has("dst=") && !has("src=") && !has("fd="));
+  release(fresh);
+  close(server);
+  store_target = {};
+  strcpy(g_exe_path, "/data/local/tmp/idroid/socktest");
 }
 
 // Stop the old owner between the stale probe and unlink. Give the replacement
@@ -606,6 +730,7 @@ int main() {
         !trap::dns_scope_id("2147483648") && !trap::dns_scope_id("4294967297"));
   necp_monitor();
   pending_error();
+  store_network();
   ipv4_control_prefix();
   rights_control_truncation();
 

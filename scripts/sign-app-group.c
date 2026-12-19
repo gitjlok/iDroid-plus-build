@@ -8,7 +8,7 @@ int main(int argc, char** argv) {
   const char* path = argv[1];
   const char* identifier = argv[2];
   const char* group = argv[3];
-  struct AdhocSignInfo info = {identifier, "IDROIDAPPS", NULL, 0, NULL, 0, true};
+  struct AdhocSignInfo info = {identifier, "IDROIDAPPS", NULL, 0, NULL, 0, true, false};
   uint8_t *xml = NULL, *der = NULL;
   if (!adhoc_app_entitlements_with_group(info.team_id, identifier, group, &xml, &info.ents_xml_len,
                                           &der, &info.ents_der_len))

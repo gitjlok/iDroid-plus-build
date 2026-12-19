@@ -11,6 +11,10 @@
     <string name="net_unknown">Status tidak diketahui</string>
     <string name="net_offline">Tidak ada jaringan aktif</string>
     <string name="net_consent">Jaringan sistem tamu belum diuji. Jalankan pemeriksaan di dalam %1$s? Ini akan memeriksa antarmuka, menguji resolusi DNS example.com, dan mengirim permintaan HTTPS HEAD ke https://example.com/ tanpa cookie, kredensial, atau file. Situs tersebut dapat melihat alamat IP publik Anda.</string>
+    <string name="net_store">App Store</string>
+    <string name="net_store_consent">Pilih “App Store” untuk juga mengirim permintaan HTTPS HEAD dari Android ke https://apps.apple.com/. Apple dapat melihat alamat IP publik Anda. Hanya halaman publik yang diperiksa tanpa masuk ke akun.</string>
+    <string name="net_store_report">Android · apps.apple.com\nHTTPS · %1$s</string>
+    <string name="net_store_dns">Pencarian DNS gagal</string>
     <string name="net_run">Jalankan pemeriksaan</string>
     <string name="net_not_running">Sistem tamu belum diuji. Mulai sistem yang dipilih lalu coba lagi.</string>
     <string name="net_unavailable">Tidak ada hasil dari sistem tamu. Pastikan sistem tamu menjalankan versi helper iDroid yang sesuai.</string>

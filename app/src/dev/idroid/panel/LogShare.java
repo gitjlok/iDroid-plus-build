@@ -6,6 +6,9 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -29,10 +32,25 @@ import java.util.zip.ZipOutputStream;
 final class LogShare {
     private static final long LOG_TAIL = 16L << 20, LOGCAT_TAIL = 4L << 20, CRASH_TAIL = 1L << 20;
     private static final int CRASH_REPORTS = 30;
-    private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log"};
+    private static final String[] LOGS = {"gpu-host.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log"};
     private static final String[] SETTINGS = {"ikernel.args", "ikernel.run", "gpu-host.args"};
+    // App Store login / installation diagnostics. Never include the Anisette
+    // state directory, credentials, or account databases.
+    private static final String[] GUEST_LOGS = {
+        "private/var/tmp/idroid-anisetted.log",
+        "private/var/tmp/store_console.log",
+        "private/var/tmp/idroid-appstore.log",
+        "private/var/tmp/idroid-account.log",
+        "private/var/tmp/akd_gsa_diag.log",
+        "private/var/tmp/akd_gsa_body.plist",
+        "private/var/mobile/Library/Caches/com.apple.appstored/idroid-store.log",
+        "private/var/mobile/Library/Caches/com.apple.AppStore/idroid-appstore.log",
+        "private/var/log/idroid-fpdec.log",
+    };
     private static final String[] CRASH_DIRS = {
         "root/private/var/mobile/Library/Logs/CrashReporter", "root/private/var/root/Library/Logs/CrashReporter",
+        "root/private/var/log/DiagnosticReports", "root/private/var/db/DiagnosticReports",
+        "root/Library/Logs/CrashReporter",
     };
 
     private LogShare() {}
@@ -40,16 +58,29 @@ final class LogShare {
     /** Writes the archive (on a thread of the caller's: it reads megabytes) and returns it. */
     static File collect(Context c) throws IOException {
         return archive(LogProvider.dir(c), out -> {
-            File home = Kernel.home(c);
+            Device device = Device.current(c);
+            File home = device.home(c);
             BootStats boot = Kernel.stats;
             text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c)
                     + "- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
                     + (boot == null ? "" : "\n- Boot timings: " + boot.timings())
                     + "\n\n" + listing(home));
+            String checks = device.ios() ? NetworkCheck.lastReport(c, device) : "";
+            text(out, "network-probe.txt", networkProbe(c) + checks);
+            String latest = tail(out, "ikernel.log", new File(home, "ikernel.log"), LOG_TAIL);
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
-            tail(out, PREVIOUS, new File(home, PREVIOUS), PREVIOUS_BYTES);
+            String previous = tail(out, PREVIOUS, new File(home, PREVIOUS), PREVIOUS_BYTES);
             logcat(out);
+            if (device.ios()) {
+                File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+                text(out, "guest-store-status.txt", checks + "\n" + StoreFiles.report(fwprep, new File(home, "root"))
+                        + "\nPort 443 traffic by process. A reply does not prove TLS, login or purchase.\n"
+                        + "TCP pending (Darwin 36) is a normal nonblocking start.\n"
+                        + "\nLatest kernel log (up to 16 MiB)\n" + latest
+                        + "\nPrevious boot (last 64 KiB)\n" + previous);
+                guestLogs(out, new File(home, "root"));
+            }
             for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
         });
     }
@@ -84,7 +115,8 @@ final class LogShare {
             }
             if (first < buf.length) {
                 text.append("\n--- ").append(file.getName()).append(" ---\n")
-                        .append(new String(buf, first, buf.length - first, java.nio.charset.StandardCharsets.UTF_8));
+                        .append(new String(StoreLog.clean(buf, first, buf.length - first),
+                                java.nio.charset.StandardCharsets.UTF_8));
             }
         } catch (IOException ignored) {
             // A missing or truncated log does not prevent sharing the other one.
@@ -171,9 +203,70 @@ final class LogShare {
         out.closeEntry();
     }
 
+    /** The App Store path's guest logs and a small presence report for its setup. */
+    private static void guestLogs(ZipOutputStream out, File root) throws IOException {
+        for (String name : GUEST_LOGS)
+            tail(out, "guest/" + name, new File(root, name), 2L << 20);
+        String[] paths = {
+            "usr/libexec/idroid-anisetted",
+            "usr/libexec/idroid-storehooks.dylib",
+            "usr/libexec/idroid-fphooks.dylib",
+            "usr/libexec/idroid-fpdec",
+            "usr/libexec/idroid-ldid",
+            "private/var/idroid/sapd/anisette_url.txt",
+            "private/var/idroid/sapd/nac_manual.txt",
+            "private/var/tmp/idroid-anisetted.log",
+            "private/var/tmp/store_console.log",
+            "private/var/tmp/idroid-appstore.log",
+            "private/var/tmp/idroid-account.log",
+            "private/var/tmp/akd_gsa_diag.log",
+            "private/var/tmp/akd_gsa_body.plist",
+            "private/var/tmp/idroid-nac-request.json",
+            "private/var/tmp/idroid-nac-signature.json",
+        };
+        StringBuilder s = new StringBuilder("App Store path setup\n");
+        for (String path : paths) {
+            File f = new File(root, path);
+            s.append("- ").append(path).append(": ");
+            if (!f.exists()) s.append("missing\n");
+            else s.append(f.length()).append(" bytes, mtime ").append(f.lastModified()).append('\n');
+        }
+        text(out, "guest-store-path.txt", s.toString());
+    }
+
+    /** The Android side of this app's network; the guest has its own sockets. */
+    private static String networkProbe(Context c) {
+        StringBuilder s = new StringBuilder("Host-side network probe (iDroid app process)\n");
+        try {
+            ConnectivityManager cm = (ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
+            Network net = cm != null ? cm.getActiveNetwork() : null;
+            NetworkCapabilities cap = net != null ? cm.getNetworkCapabilities(net) : null;
+            s.append("Active network: ");
+            if (cap == null) {
+                s.append("none\n");
+            } else {
+                if (cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) s.append("WIFI ");
+                if (cap.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) s.append("CELLULAR ");
+                if (cap.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) s.append("VPN ");
+                if (cap.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) s.append("ETHERNET ");
+                s.append("INTERNET=").append(cap.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
+                        .append(" VALIDATED=")
+                        .append(cap.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+                        .append('\n');
+            }
+        } catch (Exception e) {
+            s.append("Active network: unavailable (").append(e.getClass().getSimpleName()).append(")\n");
+        }
+
+        // Sharing a report should not contact external services. The guest
+        // DNS and HTTPS checks are available separately in Settings.
+        return s.toString();
+    }
+
     /** A file's last bytes, with a line that says what was left out. */
-    static void tail(ZipOutputStream out, String name, File f, long max) throws IOException {
-        if (!f.isFile()) return;
+    static String tail(ZipOutputStream out, String name, File f, long max) throws IOException {
+        if (!f.isFile()) return f.exists() ? "unreadable\n" : "missing\n";
+        StoreLog filter = ("ikernel.log".equals(name) || PREVIOUS.equals(name)) ? new StoreLog(out) : null;
         try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
             long len = r.length(), from = Math.max(0, len - max);
             out.putNextEntry(new ZipEntry(name));
@@ -191,11 +284,17 @@ final class LogShare {
                 left -= n;
                 int i = 0;
                 while (skip && i < n) skip = buf[i++] != '\n';
-                if (i < n) out.write(buf, i, n - i);
+                if (i < n) {
+                    if (filter == null) out.write(buf, i, n - i);
+                    else filter.write(buf, i, n - i);
+                }
             }
+            String summary = filter == null || len == 0 ? "empty\n" : filter.finish();
             out.closeEntry();
+            return summary;
         } catch (IOException e) {
             out.closeEntry();  // (one unreadable file does not spoil the rest)
+            return "unreadable\n";
         }
     }
 
@@ -224,7 +323,7 @@ final class LogShare {
             }
             tmp = File.createTempFile("previous-boot-", ".tmp", home);
             try (FileOutputStream out = new FileOutputStream(tmp)) {
-                out.write(data, offset, data.length - offset);
+                out.write(StoreLog.clean(data, offset, data.length - offset));
             }
             if (!tmp.renameTo(previous)) previous.delete();
             else tmp = null;

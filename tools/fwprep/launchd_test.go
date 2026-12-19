@@ -173,8 +173,11 @@ func TestDNSJob(t *testing.T) {
 // synthesis daemons (corespeechd, sirittsd) out of the disabled list so "Hey Siri" can wake
 // the assistant; v35 keeps corespeechd's firmware RunAtLoad/KeepAlive/LaunchEvents verbatim;
 // v36 also re-enables siriappintentsd on demand so Siri's app intents resolve after a wake.
+// v37-v39 keep the Apple Account, iCloud and Store clients' background URLSession wakeups
+// and preserve the on-demand account/Store services; v40-v47 keep those services and Siri
+// voice wake together.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v28\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v31\n", "p1-2-v32\n", "p1-2-v33\n", "p1-2-v34\n", "p1-2-v35\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v28\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v31\n", "p1-2-v32\n", "p1-2-v33\n", "p1-2-v34\n", "p1-2-v35\n", "p1-2-v36\n", "p1-2-v37\n", "p1-2-v38\n", "p1-2-v39\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -264,12 +267,15 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	const chronodKey = "/System/Library/LaunchDaemons/com.apple.chronod.plist"
 	onDemand := []string{
+		"com.apple.ind", "com.apple.familycircled", "com.apple.amsengagementd",
+		"com.apple.askpermissiond", "com.apple.frauddefensed",
+		"com.apple.sirittsd", "com.apple.siriappintentsd",
 		"com.apple.photoanalysisd", "com.apple.siriactionsd", "com.apple.linkd",
 		"com.apple.intelligentroutingd", "com.apple.generativeexperiencesd",
 		"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored",
 		"com.apple.jetpackassetd", "com.apple.duetexpertd", "com.apple.mobileassetd",
 		"com.apple.cloudd", "com.apple.apsd", "com.apple.appleaccountd",
-		"com.apple.appleidsetupd", "com.apple.akd", "com.apple.cdpd",
+		"com.apple.akd", "com.apple.cdpd",
 		"com.apple.followupd", "com.apple.adid", "com.apple.ctkd",
 		"com.apple.identityservicesd", "com.apple.syncdefaultsd",
 		"com.apple.findmy.findmylocated", "com.apple.icloud.findmydeviced",
@@ -311,6 +317,10 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 			"Label": label, "MachServices": map[string]any{label + ".example": true},
 			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
 	}
+	// These are deliberately disabled for the Apple Account experiment; old
+	// roots must also get them removed from disabled.plist on re-prune.
+	const setupd = "com.apple.appleidsetupd"
+	overrides[setupd] = true
 	const fairplay = "com.apple.fairplayd.A2"
 	original[jobKey(fairplay)] = map[string]any{
 		"Label": fairplay, "MachServices": map[string]any{"com.apple.fairplayd.versioned": true}}
@@ -323,9 +333,6 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	const intelFlow = "com.apple.intelligenceflowd"
 	original[jobKey(intelFlow)] = map[string]any{
 		"Label": intelFlow, "MachServices": map[string]any{"com.apple.intelligenceflow.orchestrator": true}}
-	const symptomsDiag = "com.apple.symptomsd-diag"
-	original[jobKey(symptomsDiag)] = map[string]any{
-		"Label": symptomsDiag, "MachServices": map[string]any{"com.apple.aps.diagnosticpipeline.tasking": true}}
 	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
 	cache := filepath.Join(xpc, "launchd.plist")
 	firmware := map[string]any{
@@ -392,7 +399,20 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 		t.Errorf("weatherd job = %#v, want original events and Mach services", got)
 	}
 	for _, label := range onDemand {
+		if label == "com.apple.cloudd" || label == "com.apple.akd" || label == "com.apple.homed" {
+			got, _ := jobs[jobKey(label)].(map[string]any)
+			if got == nil || got["MachServices"] == nil || got["RunAtLoad"] != false {
+				t.Errorf("%s job = %#v, want its Mach services on demand", label, got)
+			}
+			continue
+		}
 		want := map[string]any{"Label": label, "MachServices": map[string]any{label + ".example": true}}
+		if label == "com.apple.siriactionsd" {
+			want["EnablePressuredExit"] = true
+			want["ExitTimeOut"] = uint64(3)
+			want["RunAtLoad"] = false
+			want["LaunchEvents"] = map[string]any{}
+		}
 		if launchdBackgroundLabels[label] {
 			want["ProcessType"] = "Background"
 			want["LowPriorityIO"] = true
@@ -423,9 +443,6 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	if jobs[jobKey(intelFlow)] != nil {
 		t.Error("intelligenceflowd still holds its Mach services")
 	}
-	if jobs[jobKey(symptomsDiag)] != nil {
-		t.Error("symptomsd-diag still holds its Mach services")
-	}
 	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; !ok {
 		t.Error("poster extension still pruned")
 	}
@@ -442,8 +459,14 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 			t.Errorf("%s still in disabled.plist", label)
 		}
 	}
+	if jobs[jobKey(setupd)] != nil {
+		t.Error("appleidsetupd still holds its Mach services")
+	}
 	if disabled[fairplay] != true {
 		t.Error("fairplayd.A2 not in disabled.plist")
+	}
+	if disabled[setupd] != true {
+		t.Error("appleidsetupd not in disabled.plist")
 	}
 	if disabled[lskdd] != true {
 		t.Error("lskdd not in disabled.plist")
@@ -453,9 +476,6 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	if disabled[intelFlow] != true {
 		t.Error("intelligenceflowd not in disabled.plist")
-	}
-	if disabled[symptomsDiag] != true {
-		t.Error("symptomsd-diag not in disabled.plist")
 	}
 	if !fresh && disabled["com.example.kept"] != true {
 		t.Error("unrelated disabled override was lost")
@@ -566,6 +586,41 @@ func TestWeatherLaunchEvents(t *testing.T) {
 				t.Errorf("watch=%t hasEvents=%t: unexpected weather job %#v", watch, hasEvents, job)
 			}
 		}
+	}
+}
+
+func TestSiriActionsDistnotedLaunchEvents(t *testing.T) {
+	job := map[string]any{
+		"Label":               "com.apple.siriactionsd",
+		"RunAtLoad":           true,
+		"KeepAlive":           true,
+		"EnablePressuredExit": false,
+		"LaunchEvents": map[string]any{
+			"com.apple.distnoted.matching": map[string]any{
+				"LNAppShortcutsChangedNotification": map[string]any{
+					"Name": "LNAppShortcutsChangedNotification",
+				},
+			},
+			"com.apple.xpc.activity": map[string]any{
+				"com.apple.VoiceShortcuts.CloudKitSync": map[string]any{"Interval": 86400},
+			},
+		},
+	}
+	pruneLaunchdDocFor(map[string]any{
+		"LaunchDaemons": map[string]any{"siriactionsd": job},
+	}, false)
+	events, _ := job["LaunchEvents"].(map[string]any)
+	if _, kept := events["com.apple.distnoted.matching"]; !kept {
+		t.Errorf("siriactionsd distnoted LaunchEvents removed: %#v", job)
+	}
+	if _, kept := events["com.apple.xpc.activity"]; kept {
+		t.Errorf("siriactionsd xpc.activity LaunchEvents kept: %#v", job)
+	}
+	if job["ExitTimeOut"] != 3 || job["EnablePressuredExit"] != true {
+		t.Errorf("siriactionsd lifecycle changed incorrectly: %#v", job)
+	}
+	if job["RunAtLoad"] != false {
+		t.Errorf("siriactionsd RunAtLoad = %#v, want false", job["RunAtLoad"])
 	}
 }
 

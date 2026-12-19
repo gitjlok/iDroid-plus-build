@@ -7,8 +7,11 @@ public final class VolumeKeysTest extends VolumeKeys {
     private boolean waiting;
     private String events = "";
 
-    @Override void delay(boolean start) {
+    @Override void delay(int millis) {
+        boolean start = millis > 0;
         if (waiting == start) throw new AssertionError("unexpected timer change");
+        if (start && millis != (events.endsWith("+P") ? SIRI_HOLD_MS : CHORD_MS))
+            throw new AssertionError("unexpected hold time " + millis);
         waiting = start;
     }
 
@@ -39,11 +42,25 @@ public final class VolumeKeysTest extends VolumeKeys {
     }
 
     private void test() {
+        wakeSiri();
+        wakeSiri();
+        press(true);
+        timeout();
+        press(false);
+        lift(true);
+        lift(false);
+        expect("+P-P");
+        wakeSiri();
+        cancel();  // lost focus during a long press
+        run();
+        expect("+P-P");
         for (boolean first : new boolean[]{true, false}) {
             for (boolean lifted : new boolean[]{true, false}) {
                 press(first);
+                wakeSiri();
                 press(first);  // duplicate
                 press(!first);
+                wakeSiri();
                 expect("[+P+U]");
                 lift(lifted);
                 expect("[-U-P]");
@@ -57,6 +74,7 @@ public final class VolumeKeysTest extends VolumeKeys {
             expect(first ? "[+U-U]" : "[+D-D]");
             press(first);
             timeout();
+            wakeSiri();
             expect(first ? "+U" : "+D");
             press(!first);
             expect(first ? "+P" : "-D[+P+U]");

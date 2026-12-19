@@ -17,6 +17,7 @@
 #include <ctime>
 
 #include "commpage.h"
+#include "host_page.h"
 #include "log.h"
 
 namespace idroid::shm {
@@ -28,7 +29,7 @@ namespace {
 constexpr uint64_t kArenaSize = 8ull << 30;  // virtual; pages are allocated on touch
 constexpr int kClasses = 16;                 // 32 << 0 .. 32 << 15 (1 MiB)
 // Low bit of Block::size on a queued large block marks that MADV_REMOVE already
-// punched its pages past the first 4 KiB header page back to zero holes.
+// punched its pages past the first host page back to zero holes.
 constexpr uint64_t kPunchedBit = 1;
 
 struct Block {  // header in front of every allocation
@@ -341,12 +342,12 @@ bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, bool* i
 void init() {
   // Keep per-process quiesce atomics on a MADV_WIPEONFORK page so launchd's worker
   // threads do not take COW page faults + TLB shootdowns after every fork().
-  void* qp = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  void* qp = mmap(nullptr, host_page::size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (qp != MAP_FAILED) {
-    if (madvise(qp, 4096, MADV_WIPEONFORK) == 0) {
+    if (madvise(qp, host_page::size, MADV_WIPEONFORK) == 0) {
       g_q = new (qp) QuiesceState();
     } else {
-      munmap(qp, 4096);
+      munmap(qp, host_page::size);
     }
   }
   int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-shared", 1 /*MFD_CLOEXEC*/));
@@ -363,11 +364,11 @@ void init() {
 namespace {
 
 void* alloc_impl(size_t n, bool zero_fill) {
-  if (n > SIZE_MAX - sizeof(Block) - 4096) fatal("shared arena allocation overflow");
+  if (n > SIZE_MAX - sizeof(Block) - host_page::size) fatal("shared arena allocation overflow");
   int c = class_of(n + sizeof(Block));
   Block* b = nullptr;
   bool fresh = false;    // fresh arena memory is already zero (memfd pages)
-  bool punched = false;  // MADV_REMOVE already cleared pages >= 4096 of a reused large block
+  bool punched = false;  // MADV_REMOVE already cleared everything past the header page
   if (c >= 0) {
     uint64_t size = 32ull << c;
     {
@@ -414,7 +415,7 @@ void* alloc_impl(size_t n, bool zero_fill) {
     b->size = size;
   } else {
     Hold h(g_hdr->lock);
-    uint64_t size = (n + sizeof(Block) + 4095) & ~4095ull;
+    uint64_t size = host_page::round_up(n + sizeof(Block));
     Block** prev = &g_hdr->free_large;
     for (b = g_hdr->free_large; b; prev = &b->next, b = b->next) {
       if ((b->size & ~kPunchedBit) == size) {
@@ -425,7 +426,7 @@ void* alloc_impl(size_t n, bool zero_fill) {
     }
     if (!b) {
       fresh = true;
-      g_hdr->bump = (g_hdr->bump + 4095) & ~4095ull;
+      g_hdr->bump = host_page::round_up(g_hdr->bump);
       if (g_hdr->bump + size > kArenaSize) fatal("shared arena exhausted");
       b = reinterpret_cast<Block*>(g_base + g_hdr->bump);
       g_hdr->bump += size;
@@ -438,8 +439,8 @@ void* alloc_impl(size_t n, bool zero_fill) {
   void* r = b + 1;
   if (zero_fill && !fresh && n > 0) {
     if (punched) {
-      constexpr size_t kHeadZero = 4096 - sizeof(Block);
-      memset(r, 0, n < kHeadZero ? n : kHeadZero);
+      const size_t head = host_page::size - sizeof(Block);
+      memset(r, 0, n < head ? n : head);
     } else {
       memset(r, 0, n);
     }
@@ -454,7 +455,7 @@ void* alloc_raw(size_t n) { return alloc_impl(n, false); }
 
 void zero(void* p, size_t len) {
   uintptr_t a = reinterpret_cast<uintptr_t>(p), e = a + len;
-  uintptr_t pa = (a + 4095) & ~uintptr_t{4095}, pe = e & ~uintptr_t{4095};
+  uintptr_t pa = host_page::round_up(a), pe = host_page::round_down(e);
   if (pe <= pa) { memset(p, 0, len); return; }
   memset(p, 0, pa - a);
   if (madvise(reinterpret_cast<void*>(pa), pe - pa, MADV_REMOVE) != 0)
@@ -470,8 +471,9 @@ void free(void* p) {
   // Give a large block's pages back to the memfd (before the lock: it is still the
   // caller's alone); the block stays reusable without re-faulting zeroed pages.
   bool punched = false;
-  if (!small && b->size > 4096) {
-    punched = madvise(reinterpret_cast<uint8_t*>(b) + 4096, b->size - 4096, MADV_REMOVE) == 0;
+  if (!small && b->size > host_page::size) {
+    punched = madvise(reinterpret_cast<uint8_t*>(b) + host_page::size,
+                      b->size - host_page::size, MADV_REMOVE) == 0;
   }
   if (small) {
     Hold h(g_hdr->classes[c].lock);

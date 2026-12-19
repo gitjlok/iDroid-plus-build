@@ -837,6 +837,7 @@ public final class MainActivity extends Activity {
         if (quickActions != null) quickActions.setActive(resumed && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
+            volumeKeys.cancel();
             if (bootHelp != null) bootHelp.hide();
             syncPerformanceOverlay(true);
             panel.cancelTouches();
@@ -913,6 +914,9 @@ public final class MainActivity extends Activity {
         applyPanelBrightness();
         applyImmersiveMode();
         syncPerformanceOverlay(isInPictureInPictureMode());
+        if (Device.current(this).ios()) {
+            NacManual.start(this, new java.io.File(Device.current(this).home(this), "root"));
+        }
     }
 
     @Override
@@ -924,6 +928,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        NacManual.stop();
         returnKey.cancel();
         volumeKeys.cancel();
         if (bootHelp != null) bootHelp.hide();
@@ -936,9 +941,17 @@ public final class MainActivity extends Activity {
         super.onPause();
     }
 
+    // On the UI thread. The activity may have paused or reconnected since detection.
+    void wakeSiri(MicLink source) {
+        if (source != mic || !resumed || !hasWindowFocus() || isInPictureInPictureMode()
+                || link == null || link.stopped() || panel == null || !panel.showsIos()
+                || !MicLink.enabled(this) || !MicLink.siriEnabled(this)) return;
+        volumeKeys.wakeSiri();
+    }
+
     private final VolumeKeys volumeKeys = new VolumeKeys() {
-        @Override void delay(boolean start) {
-            if (start) volumeHandler.postDelayed(this, CHORD_MS);
+        @Override void delay(int millis) {
+            if (millis > 0) volumeHandler.postDelayed(this, millis);
             else volumeHandler.removeCallbacks(this);
         }
         @Override void key(int usage, boolean down) { link.key(usage, down); }
@@ -1011,7 +1024,7 @@ public final class MainActivity extends Activity {
             if (MicLink.available(app)) {
                 runOnUiThread(() -> {
                     if (link != startLink) return;  // onStop retired this connection
-                    mic = new MicLink(this);
+                    mic = new MicLink(this, panel);
                     mic.focus(resumed && hasWindowFocus() && !isInPictureInPictureMode());
                 });
             }
@@ -1338,6 +1351,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        NacManual.stop();
         stopMaintenance();
         if (visible == self) visible = null;
         self.clear();

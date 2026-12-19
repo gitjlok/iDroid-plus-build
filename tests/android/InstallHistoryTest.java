@@ -13,6 +13,9 @@ public final class InstallHistoryTest {
         check("It has no 64-bit ARM code.", R.string.ipa_no_arm64);
         check("It is encrypted by the App Store. Only decrypted IPA files can be installed.",
                 R.string.ipa_store_encrypted);
+        check("This app is encrypted by the App Store. Legacy instructions", R.string.ipa_store_encrypted);
+        check("The FairPlay credential does not match", R.string.ipa_store_encrypted);
+        check("FairPlay decryption failed", R.string.ipa_store_encrypted);
         check("It has no 64-bit ARM code. Extra diagnostic", 0);
         check("It is encrypted by the App Store. Extra diagnostic", 0);
         check("Unexpected error", 0);

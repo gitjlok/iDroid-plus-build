@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Install an unencrypted .ipa from the host PC into iDroid's inbox on a connected Android device.
+# Install an .ipa from the host PC into iDroid's inbox on a connected Android device.
 # Usage: scripts/install-ipa.sh [--serial SERIAL] [--app-group ID] [--describe] <path/to/app.ipa>
 set -euo pipefail
 
@@ -9,16 +9,19 @@ usage() {
   cat <<'EOF'
 Usage: scripts/install-ipa.sh [--serial SERIAL] [--app-group ID] [--describe] <path/to/app.ipa>
 
-Unpacks Payload/ from an unencrypted .ipa on the PC and installs it into
+Unpacks Payload/ from an .ipa on the PC and installs it into
 iDroid's inbox on the connected Android device (requires root `su` or debuggable `run-as`).
 The app icon appears on the iOS Home Screen automatically once idroid-installd processes it.
+An App Store encrypted app is decrypted on the guest: put your FairPlay credential
+(credential.bin, 32 hex digits, or an FPSENR file) in the app's SC_Info/ folder inside
+the IPA, or import it on the device first. This PC script never decrypts anything.
 
 --app-group ID   Sign an unsigned app and its extensions with group.<app bundle ID>.
                  Requires a host C compiler. The original IPA is unchanged.
 --describe       Parse the IPA read-only and print a JSON structural report (bundle
                  metadata, architectures, encryption status, platforms, dylib
                  dependencies, signature). No device needed; nothing is installed
-                 or decrypted. App Store encrypted apps are reported, not unlocked.
+                 or decrypted. App Store encrypted apps are reported.
 
 Environment:
   ANDROID_SERIAL   Target adb device serial (default: auto-detect USB device)

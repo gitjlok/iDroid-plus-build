@@ -49,6 +49,7 @@ final class GuestFiles {
         if (device == Device.PHONE) MicLink.prepare(c, root.getParentFile());
         copyCached(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copyCached(c, "assets/daemons/", new File(root, "usr/libexec"));
+        appStoreLogin(c, root);
         // With the launch daemons of the bootstrap's packages where that setting is on: a
         // boot without it (off, or a safe boot) runs none of them.
         daemonJobs(c, root, enableSileo && SileoBootstrap.isInstalled(root));
@@ -102,6 +103,124 @@ final class GuestFiles {
             Log.w(TAG, "Cannot prepare camera", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Enables the bundled App Store login/download path only when every piece it needs is in
+     * this APK and installed: the local Anisette daemon, both injected libraries, the FairPlay
+     * CLI and its signing helper. The URL file is also the kernel's and store hooks' opt-in
+     * marker, so a build without those pieces turns the path off.
+     */
+    private static void appStoreLogin(Context c, File root) {
+        File libexec = new File(root, "usr/libexec");
+        String[] needed = {
+                "idroid-anisetted", "idroid-storehooks.dylib", "idroid-fphooks.dylib",
+                "idroid-fpdec", "idroid-ldid",
+        };
+        File dir = new File(root, "private/var/idroid/sapd");
+        File url = new File(dir, "anisette_url.txt");
+        File manual = new File(dir, "nac_manual.txt");
+        try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
+            for (String name : needed) {
+                if (apk.getEntry("assets/daemons/" + name) == null || !new File(libexec, name).isFile()) {
+                    if (url.exists()) url.delete();
+                    if (manual.exists()) manual.delete();
+                    return;
+                }
+            }
+        } catch (IOException e) {
+            Log.w(TAG, "cannot check App Store assets", e);
+            if (url.exists()) url.delete();
+            if (manual.exists()) manual.delete();
+            return;
+        }
+        try {
+            if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot make " + dir);
+            chmod(dir, 0755);
+            File temp = new File(dir, ".anisette_url.txt.tmp");
+            try (FileOutputStream out = new FileOutputStream(temp)) {
+                out.write("http://127.0.0.1:6969\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                out.getFD().sync();
+            }
+            chmod(temp, 0644);
+            if (!temp.renameTo(url)) {
+                if (!temp.delete()) throw new IOException("cannot remove " + temp);
+                try (FileOutputStream out = new FileOutputStream(url)) {
+                    out.write("http://127.0.0.1:6969\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    out.getFD().sync();
+                }
+                chmod(url, 0644);
+            }
+            File tempManual = new File(dir, ".nac_manual.txt.tmp");
+            try (FileOutputStream out = new FileOutputStream(tempManual)) {
+                out.write("1\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                out.getFD().sync();
+            }
+            chmod(tempManual, 0644);
+            if (!tempManual.renameTo(manual)) {
+                if (!tempManual.delete()) throw new IOException("cannot remove " + tempManual);
+                try (FileOutputStream out = new FileOutputStream(manual)) {
+                    out.write("1\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    out.getFD().sync();
+                }
+                chmod(manual, 0644);
+            }
+            importApnsIdentity(c, dir);
+            new File(root, "private/var/tmp/idroid-nac-request.json").delete();
+            new File(root, "private/var/tmp/idroid-nac-signature.json").delete();
+        } catch (IOException e) {
+            Log.w(TAG, "cannot enable App Store login", e);
+            if (url.exists()) url.delete();
+            if (manual.exists()) manual.delete();
+        }
+    }
+
+    /**
+     * Optional upstream APNs client identity. The P12 is minted once on a Mac with
+     * scripts/apns/mint_macos_apns_identity.sh; the user then places apns_identity.p12
+     * and apns_identity.pass under the app's external files directory. Keeping the
+     * import optional means a missing identity falls back to the firmware's stock
+     * path, while a supplied one lets apsd use the upstream standalone path.
+     */
+    private static void importApnsIdentity(Context c, File dir) {
+        File srcDir = c.getExternalFilesDir(null);
+        if (srcDir == null) return;
+        String[] names = { "apns_identity.p12", "apns_identity.pass" };
+        for (String name : names) {
+            File src = new File(srcDir, name);
+            if (!src.isFile()) continue;
+            File dst = new File(dir, name);
+            File temp = new File(dir, "." + name + ".tmp");
+            try (InputStream in = new FileInputStream(src);
+                 OutputStream out = new FileOutputStream(temp)) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                out.flush();
+                if (out instanceof FileOutputStream) ((FileOutputStream) out).getFD().sync();
+            } catch (IOException e) {
+                Log.w(TAG, "cannot import " + name, e);
+                temp.delete();
+                continue;
+            }
+            try {
+                chmod(temp, 0600);
+                if (!temp.renameTo(dst)) {
+                    if (!temp.delete()) throw new IOException("cannot remove " + temp);
+                    try (InputStream in = new FileInputStream(src);
+                         FileOutputStream out = new FileOutputStream(dst)) {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                        out.getFD().sync();
+                    }
+                    chmod(dst, 0600);
+                }
+            } catch (IOException e) {
+                Log.w(TAG, "cannot install " + name, e);
+                temp.delete();
+            }
         }
     }
 
