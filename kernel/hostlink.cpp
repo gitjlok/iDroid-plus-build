@@ -484,7 +484,7 @@ void* serve_client(void* arg) {
       const uint64_t rem_us = pacer.wait_us(now, cap_fps);
       if (rem_us > 0) {
         struct timespec until;
-        clock_gettime(CLOCK_REALTIME, &until);
+        clock_gettime(CLOCK_MONOTONIC, &until);
         const uint64_t rem_ns = rem_us * 1000ULL;
         until.tv_sec += static_cast<time_t>((until.tv_nsec + rem_ns) / 1000000000ULL);
         until.tv_nsec = static_cast<long>((until.tv_nsec + rem_ns) % 1000000000ULL);
