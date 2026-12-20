@@ -695,6 +695,11 @@ final class CameraLink implements Closeable {
      */
     private static boolean frames(Context context, CameraManager manager, String id,
             CameraCharacteristics info) {
+        return frames(context, manager, id, info, null);
+    }
+
+    private static boolean frames(Context context, CameraManager manager, String id,
+            CameraCharacteristics info, Float zoom) {
         Size[] sizes = yuvSizes(info);
         Size preview = sizes == null ? null : previewSize(context, sizes);
         if (preview == null) return false;
@@ -749,6 +754,8 @@ final class CameraLink implements Closeable {
                                 CaptureRequest.Builder builder =
                                         device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
                                 builder.addTarget(frameReader.getSurface());
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoom != null)
+                                    builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
                                 ready.setRepeatingRequest(builder.build(), null, PROBE_HANDLER);
                             } catch (CameraAccessException | IllegalStateException |
                                      IllegalArgumentException e) {
@@ -961,6 +968,13 @@ final class CameraLink implements Closeable {
                 .append(" API ").append(Build.VERSION.SDK_INT).append('\n');
         CameraManager manager = context.getSystemService(CameraManager.class);
         if (manager != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    text.append("concurrent=").append(manager.getConcurrentCameraIds()).append('\n');
+                } catch (CameraAccessException | RuntimeException e) {
+                    text.append("concurrent error=").append(e).append('\n');
+                }
+            }
             java.util.Set<String> listed = new java.util.HashSet<>();
             try {
                 for (String id : manager.getCameraIdList()) {
@@ -985,11 +999,29 @@ final class CameraLink implements Closeable {
                     appendCameraInfo(text, info);
                     boolean opened = openable(manager, id);
                     text.append(" openable=").append(opened).append('\n');
-                    if (opened)
+                    if (opened) {
                         text.append(" frames=").append(frames(context, manager, id, info)).append('\n');
+                        if (id.equals("2")) {
+                            text.append(" frames_0.6=")
+                                    .append(frames(context, manager, id, info, 0.6f)).append('\n');
+                            text.append(" frames_2.0=")
+                                    .append(frames(context, manager, id, info, 2.0f)).append('\n');
+                        }
+                    }
                 } catch (CameraAccessException | RuntimeException ignored) {
                     // Not a camera ID the service still knows.
                 }
+            }
+            try {
+                CameraCharacteristics zero = manager.getCameraCharacteristics("0");
+                CameraCharacteristics three = manager.getCameraCharacteristics("3");
+                if (zero.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+                        && three.get(CameraCharacteristics.LENS_FACING)
+                        == CameraCharacteristics.LENS_FACING_BACK)
+                    text.append("\nconcurrent 0+3 frames=")
+                            .append(concurrentFrames(context, manager, "0", "3")).append('\n');
+            } catch (CameraAccessException | RuntimeException ignored) {
+                // Not a phone with the two rear ids this probe is interested in.
             }
         }
         File dir = context.getExternalFilesDir(null);
@@ -1043,6 +1075,100 @@ final class CameraLink implements Closeable {
             }
         } catch (IOException | RuntimeException e) {
             Log.w("iDroidCamera", "cannot share " + name, e);
+        }
+    }
+
+    /**
+     * Opens two rear cameras and configures a YUV preview on both at once. This is the actual
+     * hardware check for CameraLink's multi-rear prewarm; getConcurrentCameraIds alone may omit
+     * physical ids that the vendor only exposes through a logical camera.
+     */
+    private static boolean concurrentFrames(Context context, CameraManager manager,
+            String first, String second) {
+        final String[] ids = {first, second};
+        final CountDownLatch opened = new CountDownLatch(2);
+        final CameraDevice[] devices = new CameraDevice[2];
+        final ImageReader[] readers = new ImageReader[2];
+        final CameraCaptureSession[] sessions = new CameraCaptureSession[2];
+        final CountDownLatch[] frameLatches = {new CountDownLatch(1), new CountDownLatch(1)};
+        try {
+            for (int i = 0; i < 2; i++) {
+                final int index = i;
+                manager.openCamera(ids[i], new CameraDevice.StateCallback() {
+                    @Override public void onOpened(CameraDevice device) {
+                        synchronized (devices) { devices[index] = device; }
+                        opened.countDown();
+                    }
+                    @Override public void onDisconnected(CameraDevice device) {
+                        device.close();
+                        opened.countDown();
+                    }
+                    @Override public void onError(CameraDevice device, int error) {
+                        device.close();
+                        opened.countDown();
+                    }
+                }, PROBE_HANDLER);
+            }
+            if (!opened.await(3, TimeUnit.SECONDS)) return false;
+            synchronized (devices) {
+                if (devices[0] == null || devices[1] == null) return false;
+            }
+            for (int i = 0; i < 2; i++) {
+                final int index = i;
+                CameraCharacteristics info = manager.getCameraCharacteristics(ids[i]);
+                Size[] sizes = yuvSizes(info);
+                Size preview = sizes == null ? null : previewSize(context, sizes);
+                if (preview == null) return false;
+                final ImageReader frameReader = ImageReader.newInstance(
+                        preview.getWidth(), preview.getHeight(), ImageFormat.YUV_420_888, 2);
+                readers[index] = frameReader;
+                frameReader.setOnImageAvailableListener(r -> {
+                    Image image = null;
+                    try {
+                        image = r.acquireLatestImage();
+                    } catch (RuntimeException ignored) {
+                        // Closing the device can race the queued image.
+                    }
+                    if (image != null) image.close();
+                    frameLatches[index].countDown();
+                }, PROBE_HANDLER);
+                CameraDevice selectedDevice;
+                synchronized (devices) { selectedDevice = devices[index]; }
+                final CameraDevice device = selectedDevice;
+                device.createCaptureSession(java.util.Collections.singletonList(frameReader.getSurface()),
+                        new CameraCaptureSession.StateCallback() {
+                            @Override public void onConfigured(CameraCaptureSession ready) {
+                                sessions[index] = ready;
+                                try {
+                                    CaptureRequest.Builder builder = device.createCaptureRequest(
+                                            CameraDevice.TEMPLATE_PREVIEW);
+                                    builder.addTarget(frameReader.getSurface());
+                                    ready.setRepeatingRequest(builder.build(), null, PROBE_HANDLER);
+                                } catch (CameraAccessException | IllegalStateException |
+                                         IllegalArgumentException e) {
+                                    Log.i("iDroidCamera", "concurrent probe " + ids[index]
+                                            + " rejected: " + e);
+                                }
+                            }
+                            @Override public void onConfigureFailed(CameraCaptureSession failed) {}
+                        }, PROBE_HANDLER);
+            }
+            return frameLatches[0].await(4, TimeUnit.SECONDS)
+                    && frameLatches[1].await(1, TimeUnit.SECONDS);
+        } catch (CameraAccessException | SecurityException | IllegalArgumentException e) {
+            Log.i("iDroidCamera", "concurrent frame probe failed: " + e);
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } finally {
+            for (int i = 0; i < 2; i++) {
+                if (sessions[i] != null) sessions[i].close();
+                if (readers[i] != null) readers[i].close();
+                CameraDevice device;
+                synchronized (devices) { device = devices[i]; }
+                if (device != null) device.close();
+            }
         }
     }
 
