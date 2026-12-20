@@ -1,4 +1,4 @@
-From 792d043597cb6789005f1b44e20c427d293b24f7 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Dajiben <yesiliwulan@gmail.com>
 Date: Thu, 17 Dec 2026 21:14:23 +0500
 Subject: [PATCH] Convert implicit two-plane samples from the device's plane
@@ -24,7 +24,7 @@ Signed-off-by: Dajiben <yesiliwulan@gmail.com>
  2 files changed, 29 insertions(+), 18 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/lower/sampler/planes.rs b/crates/metal2vulkan/src/lower/sampler/planes.rs
-index e25e5d2..b717e07 100644
+index e25e5d2bc8ae455993be83e97fdc2b0b47d1e73c..b717e079b5b13e43f93722fbaff17d53b3916cf9 100644
 --- a/crates/metal2vulkan/src/lower/sampler/planes.rs
 +++ b/crates/metal2vulkan/src/lower/sampler/planes.rs
 @@ -62,18 +62,23 @@ pub(super) fn sampled(
@@ -55,7 +55,7 @@ index e25e5d2..b717e07 100644
      }
      let alpha = held.clone();
 diff --git a/crates/metal2vulkan/src/lower/texture/planes.rs b/crates/metal2vulkan/src/lower/texture/planes.rs
-index 9b23747..ac71399 100644
+index 9b23747c3bed8296dbd84ce5aa501bdb284d7f0e..ac71399b837b913d856d9f855633fb85054178f0 100644
 --- a/crates/metal2vulkan/src/lower/texture/planes.rs
 +++ b/crates/metal2vulkan/src/lower/texture/planes.rs
 @@ -939,6 +939,24 @@ pub(crate) fn sampled_texel(
@@ -112,6 +112,3 @@ index 9b23747..ac71399 100644
  pub(crate) fn with_alpha(
      fb: &mut FunctionBuilder<'_>,
      held: &Held,
--- 
-2.43.0
-

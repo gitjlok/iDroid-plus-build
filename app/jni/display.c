@@ -90,12 +90,13 @@ static int32_t g_transform = ANATIVEWINDOW_TRANSFORM_IDENTITY;
 static int g_shown = 1;                       // the panel is on
 static int g_has_surface;                     // Android currently gave us a Surface (even if layer setup failed)
 static float g_alpha = 0;                     // how much the layer shows (Java's boot animation is under it)
-static int64_t g_frames;                      // frames the host has sent, all told
+static int64_t g_frames;                      // frames the host has sent, all told (atomic)
 static int g_client = -1;                     // the host's connection
 static uint32_t g_generation;                 // of g_client
 static int g_on_screen;                       // a frame of this client's is the layer's buffer
-static int g_layer_shown;                     // the layer's buffer has completed its first transaction
-                                              // (since the host last hid it)
+// The layer's buffer has completed its first transaction. Read on the panel link's frame
+// path through onScreenNative, so all accesses use atomics.
+static int g_layer_shown;
 static int g_hidden;                          // the host hid the layer until its next frame
 static uint32_t g_on_screen_seq;
 static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
@@ -293,6 +294,33 @@ struct FrameRelease {
   int fence;
 };
 
+// Frame and transaction callbacks run at display refresh rate; recycle their small
+// contexts instead of calling malloc/free for every frame. Fallbacks keep the pools bounded.
+enum { kFrameReleasePool = 16 };
+static struct FrameRelease* g_frame_release_pool[kFrameReleasePool];
+static int g_frame_release_pool_count;
+static pthread_mutex_t g_frame_release_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct FrameRelease* frame_release_alloc(void) {
+  struct FrameRelease* frame = NULL;
+  pthread_mutex_lock(&g_frame_release_pool_lock);
+  if (g_frame_release_pool_count > 0) frame = g_frame_release_pool[--g_frame_release_pool_count];
+  pthread_mutex_unlock(&g_frame_release_pool_lock);
+  return frame ? frame : malloc(sizeof *frame);
+}
+
+static void frame_release_free(struct FrameRelease* frame) {
+  if (!frame) return;
+  int pooled = 0;
+  pthread_mutex_lock(&g_frame_release_pool_lock);
+  if (g_frame_release_pool_count < kFrameReleasePool) {
+    g_frame_release_pool[g_frame_release_pool_count++] = frame;
+    pooled = 1;
+  }
+  pthread_mutex_unlock(&g_frame_release_pool_lock);
+  if (!pooled) free(frame);
+}
+
 // The generation check also covers a worker completing after the socket has been replaced.
 static int acknowledge(const struct FrameRelease* frame, int fence) {
   int error = 0;
@@ -448,7 +476,7 @@ static void on_buffer_release(void* context, int fence) {
   } else {
     defer_release(frame);
   }
-  free(frame);
+  frame_release_free(frame);
 }
 
 // A skipped frame or a legacy transaction already has its fence.
@@ -688,6 +716,33 @@ struct Shown {
   struct Layer* layer;  // held
 };
 
+enum { kShownPool = 8 };
+static struct Shown* g_shown_pool[kShownPool];
+static int g_shown_pool_count;
+static pthread_mutex_t g_shown_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct Shown* shown_alloc(void) {
+  struct Shown* shown = NULL;
+  pthread_mutex_lock(&g_shown_pool_lock);
+  if (g_shown_pool_count > 0) shown = g_shown_pool[--g_shown_pool_count];
+  pthread_mutex_unlock(&g_shown_pool_lock);
+  if (!shown) shown = malloc(sizeof *shown);
+  if (shown) memset(shown, 0, sizeof *shown);
+  return shown;
+}
+
+static void shown_free(struct Shown* shown) {
+  if (!shown) return;
+  int pooled = 0;
+  pthread_mutex_lock(&g_shown_pool_lock);
+  if (g_shown_pool_count < kShownPool) {
+    g_shown_pool[g_shown_pool_count++] = shown;
+    pooled = 1;
+  }
+  pthread_mutex_unlock(&g_shown_pool_lock);
+  if (!pooled) free(shown);
+}
+
 static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   struct Shown* shown = context;
   if (shown->replaced) {
@@ -707,13 +762,14 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   }
   int notify_shown = 0;
   pthread_mutex_lock(&g_lock);
-  if (shown->layer == g_layer && shown->generation == g_generation && g_on_screen && !g_hidden && !g_layer_shown) {
-    g_layer_shown = 1;
+  if (shown->layer == g_layer && shown->generation == g_generation && g_on_screen && !g_hidden &&
+      !__atomic_load_n(&g_layer_shown, __ATOMIC_ACQUIRE)) {
+    __atomic_store_n(&g_layer_shown, 1, __ATOMIC_RELEASE);
     notify_shown = 1;
   }
   layer_drop(shown->layer);
   pthread_mutex_unlock(&g_lock);
-  free(shown);
+  shown_free(shown);
   if (notify_shown) tell_java(g_on_layer_shown);
 }
 
@@ -941,14 +997,14 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
       if (fence < 0 || timing.acquire >= 0) timing.submitted = mono_ns();
     }
     if (set) {
-      struct FrameRelease* frame = malloc(sizeof *frame);
+      struct FrameRelease* frame = frame_release_alloc();
       *frame = (struct FrameRelease){.generation = g_generation, .seq = seq,
                                      .forward_fence = (flags & kDisplayReleaseFences) != 0};
       set(t, g_layer->control, buffer, fence, frame, on_buffer_release);
       // The first frame, or the first since the host hid the layer; and any the host asks the
       // time of.
       if (!g_on_screen || g_hidden || timed) {
-        struct Shown* shown = calloc(1, sizeof *shown);
+        struct Shown* shown = shown_alloc();
         if (shown) {
           shown->generation = g_generation;
           shown->seq = seq;
@@ -961,7 +1017,7 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
       }
     } else {
       ASurfaceTransaction_setBuffer(t, g_layer->control, buffer, fence);
-      struct Shown* shown = calloc(1, sizeof *shown);
+      struct Shown* shown = shown_alloc();
       shown->generation = g_generation;
       shown->timing = timing;
       shown->replaced = g_on_screen;
@@ -1012,7 +1068,7 @@ static void serve(int fd) {
   g_frame_idx = 0;
   pthread_mutex_unlock(&g_client_lock);
   g_on_screen = 0;
-  g_layer_shown = 0;
+  __atomic_store_n(&g_layer_shown, 0, __ATOMIC_RELEASE);
   g_hidden = 0;
   send_showing();
   send_display_refresh();
@@ -1089,7 +1145,7 @@ static void serve(int fd) {
         if (fence >= 0) close(fence);
         pthread_mutex_lock(&g_lock);
         g_hidden = 1;
-        g_layer_shown = 0;
+        __atomic_store_n(&g_layer_shown, 0, __ATOMIC_RELEASE);
         apply(NULL, 0, 0, -1, 0, 0, 0);
         pthread_mutex_unlock(&g_lock);
         continue;
@@ -1108,7 +1164,7 @@ static void serve(int fd) {
         if (g_buffers[i].buffer && g_buffers[i].id == id) b = &g_buffers[i];
       int resized = 0;
       const int had_frame = b && g_layer;
-      if (had_frame) ++g_frames;
+      if (had_frame) __atomic_add_fetch(&g_frames, 1, __ATOMIC_RELAXED);
       if (had_frame && !skip) {
         apply(b->buffer, b->width, b->height, fence, p.c, p.d, not_before_ns);
         resized = g_size_changed;
@@ -1172,7 +1228,7 @@ static void serve(int fd) {
     }
   }
   g_on_screen = 0;
-  g_layer_shown = 0;
+  __atomic_store_n(&g_layer_shown, 0, __ATOMIC_RELEASE);
   g_hidden = 0;
   // The size stays: it is the guest's panel, which a new host draws the same, and a panel laid
   // out while no frame is coming (the app coming back to the front) reads it. The next frame is
@@ -1340,7 +1396,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
       if (g_parent && g_parent_owned) ASurfaceTransaction_reparent(t, g_parent, NULL);
       if (!set && g_on_screen && g_client >= 0) {
         // Removing the layer is the transaction that releases its last buffer.
-        struct Shown* shown = malloc(sizeof *shown);
+        struct Shown* shown = shown_alloc();
         *shown = (struct Shown){.generation = g_generation, .replaced_seq = g_on_screen_seq, .replaced = 1,
                                 .layer = g_layer};
         ++g_layer->holds;
@@ -1366,7 +1422,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     }
     g_parent_owned = 0;
     g_on_screen = 0;
-    g_layer_shown = 0;
+    __atomic_store_n(&g_layer_shown, 0, __ATOMIC_RELEASE);
     g_hidden = 0;
     if (new_parent) {
       ASurfaceControl* control = ASurfaceControl_create(new_parent, "iDroid panel");
@@ -1481,7 +1537,7 @@ JNIEXPORT jlong JNICALL Java_dev_idroid_panel_DisplayLink_frameCount(JNIEnv* env
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
-  int64_t n = g_frames;
+  int64_t n = __atomic_load_n(&g_frames, __ATOMIC_RELAXED);
   pthread_mutex_unlock(&g_lock);
   return n;
 }
@@ -1503,7 +1559,7 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_onScreenNative(JNIE
   (void)env;
   (void)cls;
   pthread_mutex_lock(&g_lock);
-  jboolean shown = g_layer_shown ? JNI_TRUE : JNI_FALSE;
+  jboolean shown = __atomic_load_n(&g_layer_shown, __ATOMIC_ACQUIRE) ? JNI_TRUE : JNI_FALSE;
   pthread_mutex_unlock(&g_lock);
   return shown;
 }

@@ -742,7 +742,11 @@ final class Gpu {
                     if (!line.contains(FLOOR) && !line.contains(FLOOR_ALT)
                             && !line.startsWith("gpu-host:")
                             && !line.startsWith("vulkan_adapt:")
-                            && !line.startsWith("libidroid_vulkan:")) continue;
+                            && !line.startsWith("libidroid_vulkan:")
+                            && !line.contains("CANNOT LINK")
+                            && !line.contains("cannot locate symbol")
+                            && !line.contains("Fatal signal")
+                            && !line.startsWith("linker:")) continue;
                     int limit = Math.min(1024, 4096 - detail.length() - (detail.length() > 0 ? 1 : 0));
                     if (limit < 2) break;
                     if (detail.length() > 0) detail.append('\n');

@@ -29,13 +29,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <map>
 #include <mutex>
-#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -50,7 +50,9 @@
 class DisplayOut {
  public:
   // `say` writes a line of the host's log.
-  explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
+  explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {
+    sent_.reserve(kHeldSlots);  // the app's buffer ids, at most one per held image
+  }
 
   bool start(uint32_t width, uint32_t height, const std::string& relay) {
     width_ = width, height_ = height, relay_ = relay;
@@ -137,6 +139,13 @@ class DisplayOut {
   // 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images
   // in flight at once (app/jni/display.c caches up to kBuffers = 16).
   static constexpr int32_t kImages = 8;
+  // Held frames in fixed slots rather than a map: a frame's path through here takes no node
+  // allocation, and two readers alternating hold at most 2*kImages images at once.
+  static constexpr size_t kHeldSlots = static_cast<size_t>(kImages) * 2;
+  struct HeldImage {
+    uint32_t seq;
+    AImage* image;
+  };
   // One ID scheme per link. Android 11 has no AHardwareBuffer_getId.
   using GetId = int (*)(const AHardwareBuffer*, uint64_t*);
   const GetId get_id_ = reinterpret_cast<GetId>(dlsym(RTLD_DEFAULT, "AHardwareBuffer_getId"));
@@ -192,7 +201,7 @@ class DisplayOut {
       if (replaced) {
         discard = reader_;
         reader_ = next;
-        held_.clear();  // AImageReader_delete also deletes each acquired image.
+        held_count_ = 0;  // AImageReader_delete also deletes each acquired image.
         retired_ = false;
         sync_gate_locked();
       }
@@ -236,7 +245,7 @@ class DisplayOut {
     std::vector<AHardwareBuffer*> drop;
     for (auto it = fallback_ids_.begin(); it != fallback_ids_.end();) {
       if (!source || it->first.first == source) {
-        sent_.erase(it->second);
+        forget_sent_locked(it->second);
         drop.push_back(it->first.second);
         it = fallback_ids_.erase(it);
       } else {
@@ -252,7 +261,7 @@ class DisplayOut {
       std::lock_guard<std::mutex> hold(lock_);
       auto it = fallback_ids_.find({source, buffer});
       if (it != fallback_ids_.end()) {
-        sent_.erase(it->second);
+        forget_sent_locked(it->second);
         release = it->first.second;
         fallback_ids_.erase(it);
       }
@@ -278,10 +287,10 @@ class DisplayOut {
   // The reader's thread: a frame the library presented.
   void image_available(AImageReader* source) {
     std::unique_lock<std::mutex> hold(lock_);
-    if (source == reader_ && held_.size() == kImages) {
+    if (source == reader_ && held_count_ == kImages) {
       // SurfaceFlinger may still be scanning out the oldest image.
       ++waited_;
-      image_released_.wait(hold, [&] { return held_.size() < kImages || retired_ || source != reader_; });
+      image_released_.wait(hold, [&] { return held_count_ < kImages || retired_ || source != reader_; });
     }
     // The new producer may draw before the replacement call returns. Drain its
     // frames while there is no link. Never acquire from the retired reader.
@@ -358,14 +367,14 @@ class DisplayOut {
       return;
     }
     bool ok = true;
-    if (!sent_.count(id)) {
+    if (!sent_locked(id)) {
       AHardwareBuffer_Desc d = {};
       AHardwareBuffer_describe(buffer, &d);
       DisplayPacket p = {kDisplayBuffer, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), d.width,
                          d.height};
       ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p) &&
            AHardwareBuffer_sendHandleToUnixSocket(buffer, link_) == 0;
-      if (ok) sent_.insert(id);
+      if (ok) sent_.push_back(id);
     }
     const uint32_t seq = ++seq_;
     // An app that says when a frame is on the glass is asked of every swap's frame, so that the
@@ -410,7 +419,12 @@ class DisplayOut {
       return;
     }
     if (fence >= 0) close(fence);
-    held_[seq] = image;
+    if (held_count_ >= kHeldSlots) {
+      AImage_deleteAsync(image, -1);
+      ++dropped_;
+      return;
+    }
+    held_[held_count_++] = {seq, image};
     // The swap is told of once the app says its frame is on the glass, in the frames' order:
     // with the screen's time where the image is its present's for certain, and with none where
     // it is not. Where the app does not say, at once and with no time.
@@ -425,7 +439,7 @@ class DisplayOut {
     if (t - since_ >= 1.0) {
       say_("the display: %u frames to the app in %.2f s (%u presents asked, %u released, %u dropped, %u waits "
           "for release, %zu held)",
-          frames_, t - since_, presented_, released_, dropped_, waited_, held_.size());
+          frames_, t - since_, presented_, released_, dropped_, waited_, held_count_);
       reset_counts_locked(t);
     }
   }
@@ -535,11 +549,9 @@ class DisplayOut {
         }
         std::lock_guard<std::mutex> hold(lock_);
         if (released) {
-          auto it = held_.find(p.a);
-          if (it != held_.end()) {
-            AImage_deleteAsync(it->second, fence);
+          if (AImage* image = take_held_locked(p.a)) {
+            AImage_deleteAsync(image, fence);
             fence = -1;
-            held_.erase(it);
             image_released_.notify_one();
             ++released_;
           }
@@ -605,7 +617,7 @@ class DisplayOut {
         sent_.clear();
         drop = take_fallback_buffers_locked(nullptr);
         // Keep unresolved images acquired while this producer still owns the queue.
-        retired = retired_ = !held_.empty();
+        retired = retired_ = held_count_ != 0;
         sync_gate_locked();
         image_released_.notify_one();
       }
@@ -618,6 +630,25 @@ class DisplayOut {
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
+  }
+
+  AImage* take_held_locked(uint32_t seq) {
+    for (size_t i = 0; i < held_count_; ++i) {
+      if (held_[i].seq != seq) continue;
+      AImage* image = held_[i].image;
+      held_[i] = held_[--held_count_];
+      return image;
+    }
+    return nullptr;
+  }
+
+  bool sent_locked(uint64_t id) const {
+    return std::find(sent_.begin(), sent_.end(), id) != sent_.end();
+  }
+
+  void forget_sent_locked(uint64_t id) {
+    auto it = std::find(sent_.begin(), sent_.end(), id);
+    if (it != sent_.end()) sent_.erase(it);
   }
 
   void (*say_)(const char* fmt, ...);
@@ -644,10 +675,11 @@ class DisplayOut {
   bool paces_frames_ = false;       // the app keeps a frame to the time sent ahead of it ('IDTM')
   bool retired_ = false;
   bool hidden_ = false;  // the app's layer is hidden (hide), until the next present
-  std::set<uint64_t> sent_;          // the buffers this link's app knows
+  std::vector<uint64_t> sent_;       // the buffers this link's app knows (reserved, by find)
   std::map<std::pair<AImageReader*, AHardwareBuffer*>, uint64_t> fallback_ids_;
   uint64_t next_fallback_id_ = 1;
-  std::map<uint32_t, AImage*> held_;  // the frames the app has, by sequence
+  std::array<HeldImage, kHeldSlots> held_{};  // the frames the app has, by sequence
+  size_t held_count_ = 0;
   uint32_t seq_ = 0;
   // The presents whose frames have yet to come, the frames the app has yet to tell of, and the
   // swaps shown that no one has been told of.

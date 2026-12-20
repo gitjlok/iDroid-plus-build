@@ -1063,18 +1063,34 @@ class Host {
     apply_placement();
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
+    struct PendingReply {
+      uint64_t seqno = 0;
+      uint32_t type = 0;
+      bool inline_bytes = false;
+      uint32_t length = 0;
+      uint32_t offset = 0;  // offset into reply_arena
+      std::array<uint8_t, sizeof(RgfxComplete)> small;
+      const uint8_t* data(const std::vector<uint8_t>& arena) const {
+        return inline_bytes ? small.data() : arena.data() + offset;
+      }
+      uint32_t size() const { return length; }
+    };
+    // Reused across irq wakeups: no reply array, arena or log vector is allocated per burst.
+    std::vector<PendingReply> pending_replies;
+    pending_replies.reserve(64);
+    std::vector<uint8_t> reply_arena;
+    reply_arena.reserve(4096);
+    std::vector<std::string> deferred_logs;
+    std::vector<uint8_t> bytes;
+    bytes.reserve(256);
     for (;;) {
       {
         std::unique_lock<std::mutex> hold(irq_lock_);
         irq_changed_.wait(hold, [&] { return raised_ != serviced; });
         serviced = raised_;
       }
-      struct PendingReply {
-        uint64_t seqno;
-        uint32_t type;
-        std::vector<uint8_t> bytes;
-      };
-      std::vector<PendingReply> pending_replies;
+      pending_replies.clear();
+      reply_arena.clear();
       bool copied = false;
       auto flush_control = [&]() {
         if (copied) {
@@ -1090,28 +1106,28 @@ class Host {
               if (it != waiters_.end()) {
                 if (it->second.seed && msg.type == RGFX_EVT_PIPELINE_REFLECTION) {
                   if (shared_pipelines_)
-                    shared_pipelines_->seed(msg.bytes.data(), static_cast<uint32_t>(msg.bytes.size()),
-                                            it->second.seed_order++);
+                    shared_pipelines_->seed(msg.data(reply_arena), msg.size(), it->second.seed_order++);
                   continue;
                 }
                 if (it->second.type == msg.type) {
-                  it->second.reply = std::move(msg.bytes);
+                  const uint8_t* d = msg.data(reply_arena);
+                  it->second.reply.assign(d, d + msg.size());
                   it->second.done = true;
                   it->second.changed.notify_one();
                 }
                 continue;
               }
+              if (msg.size() < sizeof(RgfxMsgHeader)) continue;
               RgfxMsgHeader mh = {};
-              memcpy(&mh, msg.bytes.data(), sizeof mh);
+              const uint8_t* d = msg.data(reply_arena);
+              memcpy(&mh, d, sizeof mh);
               bool refused = false;
               uint8_t refused_key[DeferredAnswers::kKeyBytes] = {};
-              if (msg.bytes.size() >= sizeof(RgfxMsgHeader) &&
-                  deferred_answers_.answer(mh, msg.bytes.data() + sizeof(RgfxMsgHeader),
-                                           static_cast<uint32_t>(msg.bytes.size() - sizeof(RgfxMsgHeader)),
+              if (deferred_answers_.answer(mh, d + sizeof(RgfxMsgHeader),
+                                           msg.size() - static_cast<uint32_t>(sizeof(RgfxMsgHeader)),
                                            &refused, refused_key)) {
                 if (shared_pipelines_)
-                  shared_pipelines_->answered(msg.bytes.data(), static_cast<uint32_t>(msg.bytes.size()),
-                                              refused ? refused_key : nullptr);
+                  shared_pipelines_->answered(d, msg.size(), refused ? refused_key : nullptr);
                 deferred_answered = true;
               }
             }
@@ -1119,6 +1135,7 @@ class Host {
           }
           if (deferred_answered) deferred_changed_.notify_all();
         }
+        reply_arena.clear();
       };
       for (;;) {
         uint64_t produced = load64(ring0_complete() + kProducer);
@@ -1134,7 +1151,7 @@ class Host {
           // only one not answering a present needs to join the owned replies below. Copy
           // before giving the ring back, but take present_lock_ only after doing so.
           const auto* record = const_cast<const uint8_t*>(rec);
-          std::vector<uint8_t> bytes;
+          bytes.clear();
           RgfxComplete complete;
           const bool plain = h.type == RGFX_EVT_COMPLETE && h.size == sizeof complete;
           if (plain) {
@@ -1163,12 +1180,20 @@ class Host {
           }
           if (h.type == RGFX_EVT_COMPLETE) {
             if (present_answered(h.seqno, plain ? complete.status : status_of(bytes))) continue;
-            if (plain) {
-              bytes.resize(sizeof complete);
-              memcpy(bytes.data(), &complete, sizeof complete);
-            }
           }
-          pending_replies.push_back({h.seqno, h.type, std::move(bytes)});
+          pending_replies.emplace_back();
+          PendingReply& msg = pending_replies.back();
+          msg.seqno = h.seqno;
+          msg.type = h.type;
+          if (plain) {
+            msg.inline_bytes = true;
+            msg.length = static_cast<uint32_t>(sizeof complete);
+            memcpy(msg.small.data(), &complete, sizeof complete);
+          } else {
+            msg.offset = static_cast<uint32_t>(reply_arena.size());
+            reply_arena.insert(reply_arena.end(), bytes.begin(), bytes.end());
+            msg.length = static_cast<uint32_t>(bytes.size());
+          }
           if (pending_replies.size() >= 64) flush_control();
         }
         flush_control();
@@ -1176,7 +1201,7 @@ class Host {
         if (load64(ring0_complete() + kProducer) == consumed_) break;
       }
       take_display_ring();
-      std::vector<std::string> deferred_logs;
+      deferred_logs.clear();
       {
         std::lock_guard<std::mutex> hold(lock_);
         for (auto& [id, c] : clients_) {

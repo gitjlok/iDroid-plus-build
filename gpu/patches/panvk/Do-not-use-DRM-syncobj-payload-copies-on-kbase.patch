@@ -1,4 +1,4 @@
-From f582dd6aca428fe974e4f308d592ce0e88eb7e16 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Dajiben <yesiliwulan@gmail.com>
 Date: Thu, 17 Dec 2026 18:05:35 +0500
 Subject: [PATCH] Do not use DRM syncobj payload copies on kbase
@@ -14,7 +14,7 @@ Signed-off-by: Dajiben <yesiliwulan@gmail.com>
  1 file changed, 4 insertions(+), 1 deletion(-)
 
 diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
-index eb5451c..fa1927b 100644
+index eb5451cf879df9e21adf9c6a6d31097da083ff30..fa1927b83b3014e940c9be81f6855e0566b85cb1 100644
 --- a/src/panfrost/vulkan/panvk_vX_device.c
 +++ b/src/panfrost/vulkan/panvk_vX_device.c
 @@ -643,7 +643,10 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
@@ -29,6 +29,3 @@ index eb5451c..fa1927b 100644
  
     device->kmod.allocator = (struct pan_kmod_allocator){
        .zalloc = panvk_kmod_zalloc,
--- 
-2.43.0
-

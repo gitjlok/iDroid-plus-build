@@ -127,6 +127,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * touch comes back through its inverse. Guarded by lock; `posed` false: seen from the front.
      */
     private final android.graphics.Matrix pose = new android.graphics.Matrix(), poseBack = new android.graphics.Matrix();
+    // Reused for each posed touch/hover transform instead of allocating a Matrix per event.
+    private final android.graphics.Matrix eventMatrix = new android.graphics.Matrix();
     private boolean posed, away;  // away: its back is to the eye, and nothing of it shows
     // Only WatchCase calls pose(). Until then input need not take the native display lock.
     private volatile boolean hasPoseSource;
@@ -247,12 +249,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         updateControls();
     };
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    // Reused by the CPU cursor path so a mouse/trackpad move redraws without allocating.
+    private final RectF cursorDst = new RectF();
+    private final Paint cursorAlphaPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private Bitmap cursorBitmap;  // guarded by lock (CPU fallback)
     private byte[] cursorRgba;    // guarded by lock
     private int cursorImgW, cursorImgH;  // guarded by lock
     private int cursorX, cursorY, cursorW, cursorH, cursorPanelW, cursorPanelH;  // guarded by lock
     private boolean cursorVisible;  // guarded by lock
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    // The status detail's layout, reused across splash frames until its inputs change.
+    private final android.text.TextPaint detailPaint = new android.text.TextPaint();
+    private String detailCacheText;
+    private int detailCacheWidth = -1, detailCacheLines;
+    private float detailCacheSize = -1f;
+    private android.text.StaticLayout detailCacheLayout;
     private final SharedPreferences macTouchPrefs;
     private final SharedPreferences.OnSharedPreferenceChangeListener macTouchChanged = (prefs, key) -> {
         if (MacTouchMode.changed(key)) refreshMacTouchMode();
@@ -991,17 +1002,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                                         && cursorPanelW > 0 && cursorPanelH > 0 && cursorW > 0 && cursorH > 0) {
                                     float sx = screen.width() / cursorPanelW;
                                     float sy = screen.height() / cursorPanelH;
-                                    RectF dst = new RectF(
+                                    cursorDst.set(
                                             screen.left + cursorX * sx,
                                             screen.top + cursorY * sy,
                                             screen.left + (cursorX + cursorW) * sx,
                                             screen.top + (cursorY + cursorH) * sy);
                                     if (shown < 1f) {
-                                        Paint cp = new Paint(bitmapPaint);
-                                        cp.setAlpha((int) (255 * shown));
-                                        c.drawBitmap(cursorBitmap, null, dst, cp);
+                                        cursorAlphaPaint.setAlpha((int) (255 * shown));
+                                        c.drawBitmap(cursorBitmap, null, cursorDst, cursorAlphaPaint);
                                     } else {
-                                        c.drawBitmap(cursorBitmap, null, dst, bitmapPaint);
+                                        c.drawBitmap(cursorBitmap, null, cursorDst, bitmapPaint);
                                     }
                                 }
                                 if (splashStart != 0) drawSplash(c, splashTime(now), frame != null ? 1 - shown : 1);
@@ -1201,6 +1211,27 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * picture would be. The link can still answer (a panel that never reached SpringBoard):
      * frames do not take this away.
      */
+    /** Reuses the detail layout across splash frames until the text, width or line count changes. */
+    private android.text.StaticLayout detailLayout(String said, float room, int maxLines) {
+        int width = Math.max(1, (int) room);
+        detailPaint.set(textPaint);
+        detailPaint.setTextAlign(Paint.Align.LEFT);
+        if (detailCacheLayout == null || !said.equals(detailCacheText) || detailCacheWidth != width
+                || detailCacheLines != maxLines || detailCacheSize != textPaint.getTextSize()) {
+            detailCacheText = said;
+            detailCacheWidth = width;
+            detailCacheLines = maxLines;
+            detailCacheSize = textPaint.getTextSize();
+            detailCacheLayout = android.text.StaticLayout.Builder
+                    .obtain(said, 0, said.length(), detailPaint, width)
+                    .setAlignment(android.text.Layout.Alignment.ALIGN_CENTER)
+                    .setMaxLines(maxLines)
+                    .setEllipsize(android.text.TextUtils.TruncateAt.END)
+                    .build();
+        }
+        return detailCacheLayout;
+    }
+
     private void drawFailure(Canvas c) {
         textPaint.setAlpha(230);
         textPaint.setTextAlign(Paint.Align.CENTER);
@@ -1209,14 +1240,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         textPaint.setTextSize(screen.width() * 0.03f);
         float room = screen.width() * 0.92f;
         String said = statusDetail;  // one read: a boot's word can land meanwhile
-        android.text.TextPaint line = new android.text.TextPaint(textPaint);
-        line.setTextAlign(Paint.Align.LEFT);
-        android.text.StaticLayout detail = android.text.StaticLayout.Builder
-                .obtain(said, 0, said.length(), line, (int) room)
-                .setAlignment(android.text.Layout.Alignment.ALIGN_CENTER)
-                .setMaxLines(3)
-                .setEllipsize(android.text.TextUtils.TruncateAt.END)
-                .build();
+        android.text.StaticLayout detail = detailLayout(said, room, 3);
         c.save();
         c.translate(screen.centerX() - room / 2, screen.centerY());
         detail.draw(c);
@@ -1339,16 +1363,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             // lines, the second cut short, rather than one that loses both ends.
             float room = screen.width() * 0.92f;
             String said = statusDetail;  // one read: a boot's word can land meanwhile
-            android.text.TextPaint line = new android.text.TextPaint(textPaint);
-            line.setTextAlign(Paint.Align.LEFT);
-            android.text.StaticLayout detail = android.text.StaticLayout.Builder
-                    .obtain(said, 0, said.length(), line, (int) room)
-                    .setAlignment(android.text.Layout.Alignment.ALIGN_CENTER)
-                    .setMaxLines(2)
-                    .setEllipsize(android.text.TextUtils.TruncateAt.END)
-                    .build();
+            android.text.StaticLayout detail = detailLayout(said, room, 2);
             c.save();
-            c.translate(screen.centerX() - room / 2, y + scale * 0.07f - line.getTextSize());
+            c.translate(screen.centerX() - room / 2, y + scale * 0.07f - textPaint.getTextSize());
             detail.draw(c);
             c.restore();
         }
@@ -2212,7 +2229,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (hasPoseSource && canPose()) {
             synchronized (lock) {
                 if (away) return true;
-                if (posed) back = new android.graphics.Matrix(poseBack);
+                if (posed) {
+                    eventMatrix.set(poseBack);
+                    back = eventMatrix;
+                }
             }
         }
         MotionEvent on = back == null ? e : MotionEvent.obtain(e);
@@ -2254,7 +2274,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (hasPoseSource && canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
             synchronized (lock) {
                 if (away) return true;
-                if (posed) back = new android.graphics.Matrix(poseBack);
+                if (posed) {
+                    eventMatrix.set(poseBack);
+                    back = eventMatrix;
+                }
             }
         }
         if (back == null) return touch(e);

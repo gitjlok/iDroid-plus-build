@@ -580,26 +580,40 @@ class GpuPerf {
     return out;
   }
 
+  // Reads a small sysfs/proc file straight into a stack buffer: no stdio buffer and no
+  // temporary string, for the placement scan's handful of reads every 500 ms.
+  static size_t read_text_into(const char* path, char* buf, size_t cap) {
+    if (!buf || cap == 0) return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    size_t n = 0;
+    while (n + 1 < cap) {
+      ssize_t r = read(fd, buf + n, cap - 1 - n);
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (r == 0) break;
+      n += static_cast<size_t>(r);
+    }
+    close(fd);
+    buf[n] = '\0';
+    return n;
+  }
+
   // A number sysfs holds, or 0.
   static long read_number(const char* path) {
-    FILE* f = fopen(path, "r");
-    if (!f) return 0;
-    long v = 0;
-    if (fscanf(f, "%ld", &v) != 1) v = 0;
-    fclose(f);
-    return v;
+    char buf[64];
+    if (!read_text_into(path, buf, sizeof buf)) return 0;
+    char* end = nullptr;
+    const long v = strtol(buf, &end, 10);
+    return end == buf ? 0 : v;
   }
 
   static std::string read_text(const char* path) {
-    std::string text;
-    FILE* f = fopen(path, "r");
-    if (!f) return text;
     char buf[256];
-    size_t n = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    buf[n] = '\0';
-    text = buf;
-    return text;
+    read_text_into(path, buf, sizeof buf);
+    return std::string(buf);
   }
 
   // The CPU's cpufreq policies: each policy's top frequency and the CPUs it names.
@@ -615,11 +629,11 @@ class GpuPerf {
       long khz = read_number(path);
       if (khz <= 0) continue;
       snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%.32s/related_cpus", e->d_name);
-      std::string cpus = read_text(path);
-      if (cpus.empty()) continue;
+      char cpus_text[256];
+      if (!read_text_into(path, cpus_text, sizeof cpus_text)) continue;
       GpuPolicy p;
       p.max_khz = khz;
-      p.cpus = gpu_parse_cpulist(cpus.c_str());
+      p.cpus = gpu_parse_cpulist(cpus_text);
       if (p.cpus.empty()) continue;
       policies.push_back(std::move(p));
     }
@@ -632,18 +646,21 @@ class GpuPerf {
   // set is /sys/devices/system/cpu/online. Either alone when the other cannot be read.
   static std::vector<int> self_allowed() {
     std::vector<int> cpus;
-    FILE* f = fopen("/proc/self/status", "r");
-    if (f) {
-      char line[512];
-      while (fgets(line, sizeof line, f)) {
-        if (strncmp(line, "Cpus_allowed_list:", 18) != 0) continue;
-        cpus = gpu_parse_cpulist(line + 18);
-        break;
+    char status[4096];
+    if (read_text_into("/proc/self/status", status, sizeof status)) {
+      const char* line = status;
+      while (line && *line) {
+        if (strncmp(line, "Cpus_allowed_list:", 18) == 0) {
+          cpus = gpu_parse_cpulist(line + 18);
+          break;
+        }
+        const char* nl = strchr(line, '\n');
+        line = nl ? nl + 1 : nullptr;
       }
-      fclose(f);
     }
-    std::string text = read_text("/sys/devices/system/cpu/online");
-    return gpu_online(cpus, gpu_parse_cpulist(text.c_str()));
+    char online_text[256] = {};
+    read_text_into("/sys/devices/system/cpu/online", online_text, sizeof online_text);
+    return gpu_online(cpus, gpu_parse_cpulist(online_text));
   }
 
   // This process's threads, by TID, comm and CPU ticks.
@@ -660,8 +677,10 @@ class GpuPerf {
       } else {
         char path[96];
         snprintf(path, sizeof path, "/proc/self/task/%.12s/comm", e->d_name);
-        t.comm = read_text(path);
-        while (!t.comm.empty() && (t.comm.back() == '\n' || t.comm.back() == '\r')) t.comm.pop_back();
+        char comm[64] = {};
+        size_t n = read_text_into(path, comm, sizeof comm);
+        while (n > 0 && (comm[n - 1] == '\n' || comm[n - 1] == '\r')) comm[--n] = '\0';
+        t.comm.assign(comm, n);
       }
       threads.push_back(std::move(t));
     }
