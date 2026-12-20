@@ -112,3 +112,4 @@ Runtime-keep-queued-index-releases-ahead-of-views.patch
 Forward-scalar-fragment-colors-from-known-struct-mem.patch
 Convert-implicit-two-plane-samples-from-the-device-s-plane.patch
 Runtime-cache-permanent-graphics-pipeline-creation-f.patch
+Runtime-disable-optimal-color-AFBC-on-PanVK.patch

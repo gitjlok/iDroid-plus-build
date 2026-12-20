@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v48\n"
+const launchdPruneVersion = "p1-2-v49\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -1002,6 +1002,13 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex bool) {
 				if _, ok := job["UserName"].(string); !ok {
 					job["UserName"] = "mobile"
 				}
+			}
+			// registry.go strips filesystems:e-apfs so usermanagerd boots on the single Data
+			// volume; spaceattributiond is the only daemon gated on filesystems:e-apfs, and
+			// without it Settings > General > iPhone Storage fails with "Unable to load app
+			// storage detail".
+			if label == "com.apple.spaceattributiond" {
+				delete(job, "_LimitLoadToDeviceTree")
 			}
 		}
 	}
