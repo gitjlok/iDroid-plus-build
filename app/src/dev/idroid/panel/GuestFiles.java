@@ -79,7 +79,10 @@ final class GuestFiles {
         timeZone(root, device);
         registry(c, root);
         if (device == Device.PHONE) dynamicIsland(c, root);
-        if (enableCamera) camera(c, root);
+        if (enableCamera) {
+            camera(c, root);
+            cameraCache(c, root);
+        }
         File downloads = SileoDownload.dir(root.getParentFile());
         try {
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
@@ -373,6 +376,45 @@ final class GuestFiles {
         File root = new File(Kernel.home(c), "root");
         if (!new File(root, "sbin/launchd").isFile()) return;
         camera(c, root);
+    }
+
+    /**
+     * The cache patch for CameraUI's zoom platter reads the inventory just written by camera().
+     * fwprep job runs before guest files at boot, so patch it here once this boot's inventory
+     * exists; otherwise the new lens list would need an extra iOS restart to reach CameraUI.
+     */
+    private static void cameraCache(Context c, File root) {
+        if (Device.current(c) != Device.PHONE) return;
+        File cache = new File(root,
+                "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld");
+        if (!new File(cache, "dyld_shared_cache_arm64e").isFile())
+            cache = new File(root, "System/Library/Caches/com.apple.dyld");
+        if (!new File(cache, "dyld_shared_cache_arm64e").isFile()) return;
+        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!fwprep.isFile()) return;
+        try {
+            Process p = new ProcessBuilder(fwprep.getPath(), "cache", "-patch-only", cache.getPath())
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(root.getParentFile(), "fwprep-camera-cache.log"))
+                    .start();
+            if (!BootWait.exited(p, 30)) {
+                p.destroyForcibly();
+                Log.w(TAG, "Camera cache patch timed out");
+            } else if (p.exitValue() != 0) {
+                Log.w(TAG, "Camera cache patch failed (files/fwprep-camera-cache.log)");
+            }
+            CameraLink.writePublicFile(c, new File(root.getParentFile(),
+                    "fwprep-camera-cache.log"), "fwprep-camera-cache.log");
+            CameraLink.writePublicFile(c, new File(cache, "idroid-camera-patches.json"),
+                    "idroid-camera-patches.json");
+            CameraLink.writePublicFile(c, new File(root,
+                    "System/Library/Caches/idroid/cache-patches.version"),
+                    "cache-patches.version");
+        } catch (IOException e) {
+            Log.w(TAG, "Cannot patch camera cache", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /**

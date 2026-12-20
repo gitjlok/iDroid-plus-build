@@ -783,7 +783,11 @@ final class CameraLink implements Closeable {
         if (manager == null) return lenses;
         CameraSelection<Source> cameras = sources(context, manager, Request.INVENTORY, null);
         if (cameras.front != null) lenses.put(FRONT, lens(cameras.front));
-        if (cameras.back != null) lenses.put(BACK, lens(cameras.back));
+        if (cameras.back != null) {
+            JSONObject back = lens(cameras.back);
+            back.put("DisplayZoom", 1.0);
+            lenses.put(BACK, back);
+        }
         if (!noUltraWide && cameras.wide != null) {
             JSONObject wide;
             if (cameras.wide.zoom != null) {
@@ -798,6 +802,7 @@ final class CameraLink implements Closeable {
                 wide = new JSONObject();
                 wide.put("width", still.getWidth()).put("height", still.getHeight());
                 if (focal != null && focal.length > 0) wide.put("FocalLength", focal[0] * zoom);
+                wide.put("DisplayZoom", zoom);
                 CameraCharacteristics ultra = widestPhysical(manager, info);
                 if (ultra != null) {
                     float[] uApertures = ultra.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
@@ -813,6 +818,7 @@ final class CameraLink implements Closeable {
             } else {
                 // A dedicated ultra wide camera id: its own sensor's geometry and optics.
                 wide = lens(cameras.wide);
+                wide.put("DisplayZoom", 0.6);
                 // The iPhone camera decides whether a rear device is its 0.5x ultra wide from
                 // the reported focal length and still size relative to the ordinary back
                 // camera. This phone's dedicated sensor reports 1.66mm against 5.56mm (0.3x)
