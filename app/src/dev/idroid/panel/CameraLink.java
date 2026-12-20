@@ -561,7 +561,14 @@ final class CameraLink implements Closeable {
         guessRoles(rears, roles);
         if (front != null && cameras.needs(true, false, false, false))
             cameras.add(front, true, false, false, false);
-        for (int i = 0; i < rears.size(); i++) {
+        // Prefer a dedicated lens for a role over a logical camera that merely offers it at a
+        // zoom ratio. On phones whose camera list has a main camera, a composite back+wide
+        // camera and a dedicated wide camera, keep the real ultra-wide id for widest instead
+        // of asking the composite camera to zoom to it.
+        List<Integer> order = new ArrayList<>();
+        for (int i = 0; i < rears.size(); i++) order.add(i);
+        order.sort((a, b) -> Integer.compare(Integer.bitCount(roles[a]), Integer.bitCount(roles[b])));
+        for (int i : order) {
             boolean back = (roles[i] & ROLE_BACK) != 0, wide = (roles[i] & ROLE_WIDE) != 0,
                     tele = (roles[i] & ROLE_TELE) != 0;
             if (cameras.needs(false, back, wide, tele))
@@ -712,7 +719,9 @@ final class CameraLink implements Closeable {
         if (cameras.tele != null) {
             CameraCharacteristics info = cameras.tele.info;
             Float zoom = teleZoom(manager, info);
-            if (zoom == null) {
+            if (zoom == null && !(horizontalFov(info) <= TELEPHOTO_FOV)) {
+                Log.w("iDroidCamera", "not exposing " + cameras.tele.id + " as telephoto");
+            } else if (zoom == null) {
                 // A dedicated telephoto camera id: its own sensor's geometry and optics.
                 lenses.put(TELEPHOTO, lens(cameras.tele));
             } else {
