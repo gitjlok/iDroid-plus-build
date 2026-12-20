@@ -567,7 +567,12 @@ final class CameraLink implements Closeable {
         // of asking the composite camera to zoom to it.
         List<Integer> order = new ArrayList<>();
         for (int i = 0; i < rears.size(); i++) order.add(i);
-        order.sort((a, b) -> Integer.compare(Integer.bitCount(roles[a]), Integer.bitCount(roles[b])));
+        // The guest profile keeps the vendor's logical widest-zoom description for the 0.5x
+        // lens, because iOS Camera expects that combination. Live requests use the dedicated
+        // wide source below so they do not open the logical camera at 0.6x, which goes black on
+        // this vivo. The profile and the live source are deliberately separate.
+        if (request != Request.INVENTORY)
+            order.sort((a, b) -> Integer.compare(Integer.bitCount(roles[a]), Integer.bitCount(roles[b])));
         for (int i : order) {
             boolean back = (roles[i] & ROLE_BACK) != 0, wide = (roles[i] & ROLE_WIDE) != 0,
                     tele = (roles[i] & ROLE_TELE) != 0;
@@ -671,6 +676,101 @@ final class CameraLink implements Closeable {
         boolean result = ok && device != null;
         HIDDEN_OPENABLE.put(id, result);
         return result;
+    }
+
+    /**
+     * Proves the first frame arrives, not just that openCamera accepts the id. A vendor may allow
+     * an auxiliary id to open and still refuse a YUV stream; such a lens must not be advertised to
+     * iOS because its preview switch would revert to the back camera.
+     */
+    private static boolean frames(Context context, CameraManager manager, String id,
+            CameraCharacteristics info) {
+        Size[] sizes = yuvSizes(info);
+        Size preview = sizes == null ? null : previewSize(context, sizes);
+        if (preview == null) return false;
+        final CountDownLatch opened = new CountDownLatch(1);
+        final CountDownLatch configured = new CountDownLatch(1);
+        final CountDownLatch frame = new CountDownLatch(1);
+        final CameraDevice[] deviceRef = new CameraDevice[1];
+        ImageReader reader = null;
+        CameraCaptureSession session = null;
+        try {
+            manager.openCamera(id, new CameraDevice.StateCallback() {
+                @Override public void onOpened(CameraDevice device) {
+                    synchronized (deviceRef) {
+                        deviceRef[0] = device;
+                    }
+                    opened.countDown();
+                }
+                @Override public void onDisconnected(CameraDevice device) {
+                    device.close();
+                    opened.countDown();
+                }
+                @Override public void onError(CameraDevice device, int error) {
+                    device.close();
+                    opened.countDown();
+                }
+            }, PROBE_HANDLER);
+            if (!opened.await(2, TimeUnit.SECONDS)) return false;
+            CameraDevice device;
+            synchronized (deviceRef) {
+                device = deviceRef[0];
+            }
+            if (device == null) return false;
+            reader = ImageReader.newInstance(preview.getWidth(), preview.getHeight(),
+                    ImageFormat.YUV_420_888, 2);
+            final ImageReader frameReader = reader;
+            reader.setOnImageAvailableListener(r -> {
+                Image image = null;
+                try {
+                    image = r.acquireLatestImage();
+                } catch (RuntimeException ignored) {
+                    // Closing the device can race the queued image.
+                }
+                if (image != null) image.close();
+                frame.countDown();
+            }, PROBE_HANDLER);
+            final CameraCaptureSession[] sessionRef = new CameraCaptureSession[1];
+            device.createCaptureSession(java.util.Collections.singletonList(frameReader.getSurface()),
+                    new CameraCaptureSession.StateCallback() {
+                        @Override public void onConfigured(CameraCaptureSession ready) {
+                            sessionRef[0] = ready;
+                            try {
+                                CaptureRequest.Builder builder =
+                                        device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                                builder.addTarget(frameReader.getSurface());
+                                ready.setRepeatingRequest(builder.build(), null, PROBE_HANDLER);
+                            } catch (CameraAccessException | IllegalStateException |
+                                     IllegalArgumentException e) {
+                                Log.i("iDroidCamera", "frame probe " + id + " rejected: " + e);
+                            }
+                            configured.countDown();
+                        }
+                        @Override public void onConfigureFailed(CameraCaptureSession failed) {
+                            configured.countDown();
+                        }
+                    }, PROBE_HANDLER);
+            boolean ok = configured.await(2, TimeUnit.SECONDS)
+                    && frame.await(2, TimeUnit.SECONDS);
+            synchronized (sessionRef) {
+                session = sessionRef[0];
+            }
+            return ok;
+        } catch (CameraAccessException | SecurityException | IllegalArgumentException e) {
+            Log.i("iDroidCamera", "frame probe " + id + " failed: " + e);
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } finally {
+            if (session != null) session.close();
+            if (reader != null) reader.close();
+            CameraDevice device;
+            synchronized (deviceRef) {
+                device = deviceRef[0];
+            }
+            if (device != null) device.close();
+        }
     }
 
     static JSONObject capabilities(Context context) throws CameraAccessException, JSONException {
@@ -846,7 +946,10 @@ final class CameraLink implements Closeable {
                     CameraCharacteristics info = manager.getCameraCharacteristics(id);
                     text.append("\nprobe ").append(id).append('\n');
                     appendCameraInfo(text, info);
-                    text.append(" openable=").append(openable(manager, id)).append('\n');
+                    boolean opened = openable(manager, id);
+                    text.append(" openable=").append(opened).append('\n');
+                    if (opened)
+                        text.append(" frames=").append(frames(context, manager, id, info)).append('\n');
                 } catch (CameraAccessException | RuntimeException ignored) {
                     // Not a camera ID the service still knows.
                 }
