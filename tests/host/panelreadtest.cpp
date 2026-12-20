@@ -106,6 +106,29 @@ int main() {
     for (int i = 0; i < 5; ++i)
       if (!reader.next(read) || calls != 1) return 1;
   }
+  // A full 1024-byte panel batch arrives in one receive: the reader's buffer holds the
+  // whole batch instead of splitting it at 512 bytes.
+  {
+    std::vector<uint8_t> batch;
+    for (int i = 0; i < 32; ++i) {  // 32 * 32-byte mouse records = 1024 bytes
+      size_t pos = batch.size();
+      batch.resize(pos + 32);
+      uint32_t magic = 0x524d4449u;  // IDMR
+      memcpy(batch.data() + pos, &magic, sizeof magic);
+      for (size_t j = pos + 4; j < batch.size(); ++j) batch[j] = static_cast<uint8_t>(j);
+    }
+    PanelReader reader;
+    int calls = 0;
+    auto read = [&](uint8_t* dst, size_t cap) -> int {
+      ++calls;
+      if (calls != 1 || cap < batch.size()) return 0;
+      memcpy(dst, batch.data(), batch.size());
+      return static_cast<int>(batch.size());
+    };
+    for (int i = 0; i < 32; ++i)
+      if (!reader.next(read) || calls != 1) return 1;
+    if (reader.next(read) || calls != 2) return 1;
+  }
   puts("panelreadtest: all ok");
   return 0;
 }

@@ -67,7 +67,9 @@ class PanelReader {
   }
 
  private:
-  uint8_t data_[512];
+  // The panel writes batches of up to 1024 bytes (PanelOutput.Batch). One read takes a whole
+  // batch instead of splitting it in two, keeping a burst of touch/touchpad samples together.
+  uint8_t data_[2048];
   size_t start_ = 0, end_ = 0;
 };
 
