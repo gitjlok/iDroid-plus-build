@@ -75,14 +75,19 @@ final class BluetoothSink {
     }
 
     void receive(byte[] pdu) throws IOException {
-        require(pdu.length >= 4 && pdu.length <= MTU + 4 && le(pdu, 0) == pdu.length - 4);
+        receive(pdu, pdu.length);
+    }
+
+    /** A packet read into a reusable buffer, of which only the first {@code length} bytes are valid. */
+    void receive(byte[] pdu, int length) throws IOException {
+        require(length >= 4 && length <= MTU + 4 && le(pdu, 0) == length - 4);
         int cid = le(pdu, 2);
         if (cid == 1) {
             int pos = 4;
-            while (pos < pdu.length) {
-                require(pos + 4 <= pdu.length);
+            while (pos < length) {
+                require(pos + 4 <= length);
                 int end = pos + 4 + le(pdu, pos + 2);
-                require(end <= pdu.length);
+                require(end <= length);
                 command(pdu[pos] & 255, pdu[pos + 1] & 255, Arrays.copyOfRange(pdu, pos + 4, end));
                 pos = end;
             }
@@ -90,9 +95,9 @@ final class BluetoothSink {
         }
         Channel ch = channel(cid);
         require(ch.ready());
-        if (cid == MEDIA) media(pdu);
+        if (cid == MEDIA) media(pdu, length);
         else {
-            byte[] data = Arrays.copyOfRange(pdu, 4, pdu.length);
+            byte[] data = Arrays.copyOfRange(pdu, 4, length);
             send(ch.remote, cid == SDP ? service(data) : avdtp(data));
         }
     }
@@ -235,16 +240,16 @@ final class BluetoothSink {
         return accept;
     }
 
-    private void media(byte[] p) throws IOException {
+    private void media(byte[] p, int length) throws IOException {
         // Four-byte L2CAP header, plain RTP v2 and a whole number of SBC frames.
-        require(streaming && p.length >= 17 && (p[4] & 255) == 0x80 && p[16] > 0 && p[16] <= 15);
+        require(streaming && length >= 17 && (p[4] & 255) == 0x80 && p[16] > 0 && p[16] <= 15);
         int pos = 17, count = 0;
         for (int i = 0; i < p[16]; ++i) {
             pos = decoder.decode(p, pos, pcm, count);
             require(pos >= 0);
             count += 256;
         }
-        require(pos == p.length);
+        require(pos == length);
         output.play(rate, pcm, count);
     }
 }

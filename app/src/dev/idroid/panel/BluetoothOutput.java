@@ -21,7 +21,6 @@ import android.system.StructPollfd;
 
 import java.io.FileDescriptor;
 import java.io.IOException;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 
@@ -107,7 +106,7 @@ final class BluetoothOutput implements BluetoothSink.Output, Runnable {
                 if (p.revents != OsConstants.POLLIN) break;
                 int n = Os.read(fd, data, 0, data.length);
                 if (n <= 0 || n == data.length || stopped) break;
-                sink.receive(Arrays.copyOf(data, n));
+                sink.receive(data, n);
             }
         } catch (ErrnoException | IOException | RuntimeException ignored) {
             // Peer closed, invalid packet or lost permission. Drop the guest link.
