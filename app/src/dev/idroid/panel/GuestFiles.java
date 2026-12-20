@@ -318,8 +318,19 @@ final class GuestFiles {
             prefs.putBoolean(CameraLink.HAS_WIDE, active.contains(CameraLink.ULTRA_WIDE));
             prefs.apply();
             org.json.JSONObject selected = new org.json.JSONObject();
-            for (String name : CameraLink.LENS_ORDER)
-                if (active.contains(name)) selected.put(name, lenses.get(name));
+            // iOS always needs a "Back Camera" device. If the user turned that lens off,
+            // the enabled rear lens with the widest role takes over that device, so a
+            // preference such as "ultra wide only" still leaves iPhone a working back camera.
+            String promoted = null;
+            if (!active.contains(CameraLink.BACK)) {
+                if (active.contains(CameraLink.ULTRA_WIDE)) promoted = CameraLink.ULTRA_WIDE;
+                else if (active.contains(CameraLink.TELEPHOTO)) promoted = CameraLink.TELEPHOTO;
+            }
+            for (String name : CameraLink.LENS_ORDER) {
+                if (!active.contains(name) || name.equals(promoted)) continue;
+                selected.put(name, lenses.get(name));
+            }
+            if (promoted != null) selected.put(CameraLink.BACK, lenses.get(promoted));
             File inventory = new File(c.getFilesDir(), "camera-capabilities.json");
             android.util.AtomicFile file = new android.util.AtomicFile(inventory);
             FileOutputStream out = file.startWrite();

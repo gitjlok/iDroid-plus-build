@@ -1103,14 +1103,14 @@ public final class SettingsActivity extends Activity {
                         "camera gpu permission 相机 摄像头 权限", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
                 android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-                if (prefs.getBoolean(CameraLink.HAS_WIDE, false)) {
-                    indexSetting(R.string.camera_wide,
-                            "wide angle lens ultrawide 广角 超广角 镜头", Page.HARDWARE,
-                            R.drawable.ic_ui_home_hardware, blue);
-                }
                 if (prefs.getBoolean(CameraLink.ENABLED, true)) {
                     indexSetting(R.string.camera_lenses,
                             "camera lenses telephoto ultra wide 摄像头 镜头 长焦 超广角", Page.HARDWARE,
+                            R.drawable.ic_ui_home_hardware, blue);
+                }
+                if (prefs.getBoolean(CameraLink.HAS_WIDE, false)) {
+                    indexSetting(R.string.camera_wide,
+                            "wide angle lens ultrawide 广角 超广角 镜头", Page.HARDWARE,
                             R.drawable.ic_ui_home_hardware, blue);
                 }
                 indexSetting(R.string.mic_input,
@@ -1656,13 +1656,18 @@ public final class SettingsActivity extends Activity {
                         prefs.edit().putBoolean(CameraLink.ENABLED, checked).apply();
                         button.post(this::render);
                     });
-            if (prefs.getBoolean(CameraLink.HAS_WIDE, false))
+            if (prefs.getBoolean(CameraLink.ENABLED, true))
+                row(g, getString(R.string.camera_lenses), cameraLensSummary(),
+                        v -> chooseCameraLenses());
+            if (prefs.getBoolean(CameraLink.ENABLED, true) &&
+                    prefs.getBoolean(CameraLink.HAS_WIDE, false))
                 ui.switchRow(g, getString(R.string.camera_wide), getString(R.string.camera_wide_detail),
                         prefs.getBoolean(CameraLink.PREFER_WIDE, false),
                         (button, checked) -> prefs.edit().putBoolean(CameraLink.PREFER_WIDE, checked).apply());
-            if (prefs.getBoolean(CameraLink.ENABLED, true))
-                row(g, getString(R.string.camera_lenses), getString(R.string.camera_lenses_detail),
-                        v -> chooseCameraLenses());
+
+            // Camera and sound are separate jobs: keep the camera switches together and the
+            // audio switches in a second card, so the lens choice no longer floats over audio.
+            g = group(null);
             boolean optedIn = MicLink.optedIn(this);
             micEnabled = MicLink.enabled(this);
             ui.switchRow(g, getString(R.string.mic_input),
@@ -1714,6 +1719,20 @@ public final class SettingsActivity extends Activity {
         throw new IllegalArgumentException("unknown camera lens " + name);
     }
 
+    private String cameraLensSummary() {
+        java.util.Set<String> detected = getSharedPreferences("panel", MODE_PRIVATE)
+                .getStringSet(CameraLink.DETECTED_LENSES,
+                        java.util.Collections.emptySet());
+        if (detected.isEmpty()) return getString(R.string.camera_lenses_probe);
+        StringBuilder names = new StringBuilder();
+        for (String name : CameraLink.LENS_ORDER) {
+            if (!detected.contains(name)) continue;
+            if (names.length() > 0) names.append(" / ");
+            names.append(getString(cameraLensLabel(name)));
+        }
+        return getString(R.string.camera_lenses_found, names.toString());
+    }
+
     private void chooseCameraLenses() {
         android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
         final java.util.Set<String> cached = new java.util.HashSet<>(
@@ -1736,6 +1755,7 @@ public final class SettingsActivity extends Activity {
             final java.util.Set<String> found = detected;
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
+                render();
                 showCameraLenses(found);
             });
         }, "camera-lenses-detect").start();
@@ -1756,17 +1776,19 @@ public final class SettingsActivity extends Activity {
             android.widget.Switch toggle = new android.widget.Switch(this);
             toggle.setChecked(selected.contains(name));
             int label = cameraLensLabel(name);
-            if (name.equals(CameraLink.BACK)) {
-                toggle.setEnabled(false);
-                ui.controlRow(content, getString(label), getString(R.string.camera_lens_back_required),
-                        toggle, null);
-            } else {
-                toggle.setOnCheckedChangeListener((button, checked) -> {
-                    if (checked) selected.add(name);
-                    else selected.remove(name);
-                });
-                ui.controlRow(content, getString(label), null, toggle, v -> toggle.toggle());
-            }
+            String detail = name.equals(CameraLink.BACK)
+                    ? getString(R.string.camera_lens_back_required) : null;
+            toggle.setOnCheckedChangeListener((button, checked) -> {
+                if (!checked && isRearLens(name) && !anotherRearSelected(selected, name)) {
+                    button.setChecked(true);
+                    android.widget.Toast.makeText(this, R.string.camera_lenses_need_rear,
+                            android.widget.Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (checked) selected.add(name);
+                else selected.remove(name);
+            });
+            ui.controlRow(content, getString(label), detail, toggle, v -> toggle.toggle());
         }
         Dialogs.builder(this)
                 .setTitle(R.string.camera_lenses)
@@ -1789,6 +1811,19 @@ public final class SettingsActivity extends Activity {
                     }, "camera-lenses").start();
                 })
                 .show();
+    }
+
+    private static boolean isRearLens(String name) {
+        return name.equals(CameraLink.BACK) || name.equals(CameraLink.ULTRA_WIDE) ||
+                name.equals(CameraLink.TELEPHOTO);
+    }
+
+    private static boolean anotherRearSelected(java.util.Set<String> selected, String except) {
+        for (String name : new String[] {
+                CameraLink.BACK, CameraLink.ULTRA_WIDE, CameraLink.TELEPHOTO}) {
+            if (!name.equals(except) && selected.contains(name)) return true;
+        }
+        return false;
     }
 
     private void language() {

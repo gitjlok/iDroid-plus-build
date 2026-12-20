@@ -227,12 +227,15 @@
     <string name="camera_wide">優先使用超廣角</string>
     <string name="camera_wide_detail">下次開啟 iPhone 後置相機時使用最廣視角。iOS 中的變焦標籤維持不變。</string>
     <string name="camera_lenses">啟用的 iOS 相機</string>
-    <string name="camera_lenses_detail">只有勾選的鏡頭會提供給 iOS。下次啟動 iOS 時生效。</string>
+    <string name="camera_lenses_detail">選擇提供給 iOS 的鏡頭。下次啟動 iOS 時生效。</string>
+    <string name="camera_lenses_found">偵測到：%1$s</string>
+    <string name="camera_lenses_probe">開啟以偵測手機鏡頭</string>
     <string name="camera_lens_back">主鏡頭</string>
     <string name="camera_lens_front">前鏡頭</string>
     <string name="camera_lens_ultra">超廣角</string>
     <string name="camera_lens_tele">望遠</string>
-    <string name="camera_lens_back_required">iOS 必需，無法關閉</string>
+    <string name="camera_lens_back_required">關閉後由其他後置鏡頭接替</string>
+    <string name="camera_lenses_need_rear">至少保留一個後置鏡頭</string>
     <string name="camera_lenses_applied">相機設定已儲存。下次啟動 iOS 時生效。</string>
     <string name="settings_pip">畫中畫</string>
     <string name="settings_pip_on">返回安卓桌面時，在小窗中顯示 %1$s</string>

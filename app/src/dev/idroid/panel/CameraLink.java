@@ -244,6 +244,7 @@ final class CameraLink implements Closeable {
         if (manager == null) { disconnect(client.socket); return; }
         try {
             boolean preferWide = !client.front && !client.tele && Device.current(activity) == Device.PHONE
+                    && ultraWideEnabled(activity)
                     && activity.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(PREFER_WIDE, false);
             // The guest's mode byte names the lens its stream opened; there is no fallback
             // between lenses. Only the ultra wide preference falls back, wide to ordinary rear.
@@ -252,7 +253,7 @@ final class CameraLink implements Closeable {
             else if (client.tele) request = Request.TELEPHOTO;
             else if (client.wide) request = Request.WIDE;
             else if (preferWide) request = Request.PREFER_WIDE;
-            else request = Request.BACK;
+            else request = backRequest(activity);
             Source source = sources(activity, manager, request, client.sentCameraId).selected();
             if (source != null) {
                 CameraCharacteristics info = source.info;
@@ -510,6 +511,11 @@ final class CameraLink implements Closeable {
         }
     }
 
+    private static final java.util.Map<String, Boolean> HIDDEN_OPENABLE =
+            new java.util.HashMap<>();
+    private static final Handler PROBE_HANDLER =
+            new Handler(android.os.Looper.getMainLooper());
+
     // Use the same selection for fwprep's inventory and the live stream. At open, stop
     // on the requested lens. Keep the first rear source as fallback for a stale preference.
     private static CameraSelection<Source> sources(Context context, CameraManager manager,
@@ -536,7 +542,7 @@ final class CameraLink implements Closeable {
         }
         for (String id : ids) {
             // A resumed connection cannot renegotiate sizes if a preference changed while away.
-            Source source = readSource(context, manager, id, request);
+            Source source = readSource(context, manager, id, request, !official.contains(id));
             if (source == null) continue;
             if (source.front) {
                 if (front == null) front = source;
@@ -580,7 +586,7 @@ final class CameraLink implements Closeable {
     }
 
     private static Source readSource(Context context, CameraManager manager, String id,
-            Request request) {
+            Request request, boolean hidden) {
         CameraCharacteristics info;
         try {
             info = manager.getCameraCharacteristics(id);
@@ -603,6 +609,10 @@ final class CameraLink implements Closeable {
         if (sizes == null) return null;
         Size still = stillSize(context, info, sizes);
         if (still == null) return null;
+        if (hidden && !openable(manager, id)) {
+            Log.i("iDroidCamera", "hidden camera " + id + " is not openable");
+            return null;
+        }
         boolean front = facing == CameraCharacteristics.LENS_FACING_FRONT;
         Float zoom;
         if (front) zoom = null;
@@ -610,6 +620,50 @@ final class CameraLink implements Closeable {
         else if (request == Request.BACK || request == Request.FRONT) zoom = null;
         else zoom = widestZoom(info);  // the inventory's wide lens scales its focal by this
         return new Source(id, info, sizes, still, zoom, front);
+    }
+
+    /**
+     * A hidden ID that the camera service knows but does not list may still open; some vendors
+     * keep only the logical camera listed and need this for an auxiliary lens. Opening it for a
+     * moment also filters IDs that the vendor rejects, so iOS is never offered a black stream.
+     */
+    private static boolean openable(CameraManager manager, String id) {
+        Boolean known = HIDDEN_OPENABLE.get(id);
+        if (known != null) return known;
+        final CountDownLatch done = new CountDownLatch(1);
+        final CameraDevice[] opened = new CameraDevice[1];
+        boolean ok = false;
+        try {
+            manager.openCamera(id, new CameraDevice.StateCallback() {
+                @Override public void onOpened(CameraDevice device) {
+                    synchronized (opened) {
+                        opened[0] = device;
+                    }
+                    done.countDown();
+                }
+                @Override public void onDisconnected(CameraDevice device) {
+                    device.close();
+                    done.countDown();
+                }
+                @Override public void onError(CameraDevice device, int error) {
+                    device.close();
+                    done.countDown();
+                }
+            }, PROBE_HANDLER);
+            ok = done.await(1, TimeUnit.SECONDS);
+        } catch (CameraAccessException | SecurityException | IllegalArgumentException e) {
+            Log.i("iDroidCamera", "hidden camera " + id + " rejected: " + e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        CameraDevice device;
+        synchronized (opened) {
+            device = opened[0];
+        }
+        if (device != null) device.close();
+        boolean result = ok && device != null;
+        HIDDEN_OPENABLE.put(id, result);
+        return result;
     }
 
     static JSONObject capabilities(Context context) throws CameraAccessException, JSONException {
@@ -714,6 +768,27 @@ final class CameraLink implements Closeable {
         return active;
     }
 
+    /** The lens that stands in for iOS's ordinary back camera when the user turned that one off. */
+    static Request backRequest(Context context) {
+        android.content.SharedPreferences prefs =
+                context.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        java.util.Set<String> detected = prefs.getStringSet(DETECTED_LENSES,
+                java.util.Collections.emptySet());
+        java.util.Set<String> active = enabledLenses(context, detected);
+        if (active.contains(BACK)) return Request.BACK;
+        if (active.contains(ULTRA_WIDE)) return Request.WIDE;
+        if (active.contains(TELEPHOTO)) return Request.TELEPHOTO;
+        return Request.BACK;
+    }
+
+    static boolean ultraWideEnabled(Context context) {
+        android.content.SharedPreferences prefs =
+                context.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        java.util.Set<String> detected = prefs.getStringSet(DETECTED_LENSES,
+                java.util.Collections.emptySet());
+        return enabledLenses(context, detected).contains(ULTRA_WIDE);
+    }
+
     /**
      * Writes what Camera2 exposes to the app's external files directory. On phones whose vendor
      * hides the extra lenses, this is the only way to tell an unsupported ROM from a detection
@@ -748,6 +823,7 @@ final class CameraLink implements Closeable {
                     CameraCharacteristics info = manager.getCameraCharacteristics(id);
                     text.append("\nprobe ").append(id).append('\n');
                     appendCameraInfo(text, info);
+                    text.append(" openable=").append(openable(manager, id)).append('\n');
                 } catch (CameraAccessException | RuntimeException ignored) {
                     // Not a camera ID the service still knows.
                 }
@@ -760,6 +836,28 @@ final class CameraLink implements Closeable {
             out.write(text.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
         } catch (IOException e) {
             Log.w("iDroidCamera", "cannot write camera diagnostic", e);
+        }
+        writePublicDiagnostic(context, text.toString());
+    }
+
+    /** Also expose the report through Downloads, which is readable without the app's private dir. */
+    private static void writePublicDiagnostic(Context context, String text) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;
+        try {
+            android.content.ContentValues values = new android.content.ContentValues();
+            values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "camera-diagnostics.txt");
+            values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+            values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
+                    android.os.Environment.DIRECTORY_DOWNLOADS + "/DSH-Go");
+            android.net.Uri uri = context.getContentResolver().insert(
+                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) return;
+            try (OutputStream out = context.getContentResolver().openOutputStream(uri)) {
+                if (out == null) return;
+                out.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+        } catch (IOException | RuntimeException e) {
+            Log.w("iDroidCamera", "cannot share camera diagnostic", e);
         }
     }
 

@@ -242,12 +242,15 @@
     <string name="camera_wide">Prefer ultra wide</string>
     <string name="camera_wide_detail">Use the widest view when the iPhone rear camera next opens. The zoom labels in iOS stay the same.</string>
     <string name="camera_lenses">Enabled iOS cameras</string>
-    <string name="camera_lenses_detail">Only the selected lenses are exposed to iOS. Takes effect the next time iOS starts.</string>
+    <string name="camera_lenses_detail">Choose the lenses exposed to iOS. Takes effect the next time iOS starts.</string>
+    <string name="camera_lenses_found">Detected: %1$s</string>
+    <string name="camera_lenses_probe">Open to detect the phone’s cameras</string>
     <string name="camera_lens_back">Back camera</string>
     <string name="camera_lens_front">Front camera</string>
     <string name="camera_lens_ultra">Ultra wide</string>
     <string name="camera_lens_tele">Telephoto</string>
-    <string name="camera_lens_back_required">Required by iOS; cannot be turned off</string>
+    <string name="camera_lens_back_required">Another rear lens takes over when off</string>
+    <string name="camera_lenses_need_rear">Keep at least one rear camera</string>
     <string name="camera_lenses_applied">Camera selection saved. Takes effect the next time iOS starts.</string>
     <string name="settings_pip">Picture-in-picture</string>
     <string name="settings_pip_on">Show the %1$s in a small window when you go Home on Android</string>
