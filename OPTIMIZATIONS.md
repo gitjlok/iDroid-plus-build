@@ -6,8 +6,9 @@
 
 ## 版本与适配说明
 
-- 当前发布版本为 **iDroid+ 0.11.0**（同步上游 iDroid v0.11.0 并合入 Mali-G610/PanVK GPU 修复），代码已同步上游 v0.11.0 及之后的 `main` 分支更新。
-- 已使用与原版一致的签名和包名构建 `v0.11.0` APK：`iDroid-plus-0.11.0.apk`（versionCode 1261，SHA-256：`2f4747c152bdd966ff21041bd208fe0f7af0f049cea905229a99f571aef12724`）；此前 `v0.10.4` 为 `iDroid-plus-0.10.4.apk`（修复相机取景器黑屏），`v0.10.3` 为 `iDroid-plus-0.10.3.apk`（versionCode 990）。
+- 当前分支已同步上游 iDroid v0.11.0 标签 `4dd8a9a` 并合入其后的 `main` 更新（30 个提交，含 #3645 GPU 宿主 socket 隔离、#3644 Vulkan 管线缓存等），同时保留本项目原有的 SEP/SEP 封包 AKS、Siri 语音唤醒、固定刷新率与国产手机优化。
+- 已使用与原版一致的签名和包名构建 `v0.11.0` APK：`iDroid-plus-0.11.0.apk`（versionCode 1262，SHA-256：`62e2a39cf008311dfa03fa4deae3e1a60567ad21410f4b50bcb08406020c63f9`）；此前 `v0.10.4` 为 `iDroid-plus-0.10.4.apk`（修复相机取景器黑屏），`v0.10.3` 为 `iDroid-plus-0.10.3.apk`（versionCode 990）。
+- 0.11.0 修复构建（versionCode 1262）改用上游 v0.11.0 配套的 GPU host、Metal bundle 与 Mesa/PanVK 驱动；此前 1261 使用旧 GPU 预编译资产。Mali-G610 源码补丁仍需完整 GPU 重建后才会进入 APK。Mali-G610 相关处理已逐项核实：MediaTek gralloc fd 选择（`largest_handle_fd`）已包含在锁定的 JimVulkan/mali-panvk 源码中；kbase 上不启用 DRM syncobj payload 拷贝、两平面隐式采样改用设备平面采样值、相机 alpha-test/primitive-rest 均已作为补丁/源码修复存在；libdrm stub 仅 macOS 交叉编译需要，本项目 Linux 构建使用 Meson libdrm wrap 的真实 `drmIoctl`，无需该 stub。另据 Eason206/Mali-G610 实测：v0.10 起上游新增的 12 个 metal2vulkan 补丁会在 Mali-G610 + PanVK 上触发 GPU 死锁（surface 重建/触控后画面冻结），其构建通过保留 pre-v0.10 补丁系列回避；本项目默认采用上游完整系列（现 114 个补丁）以保留主线更新，若该机型出现死锁需按 `docs/gpu/mali-panvk.md` 与 Eason 的 BUILD-NOTES 逐项排查回退。
 - 本项目保留了 Android 应用包名 `com.antutu.ABenchMark`，以便在相同签名密钥下覆盖安装旧版本。
 - 针对国产手机环境调整包名，是为了匹配国产系统在性能调度、兼容性判断与资源分配方面的策略，从而尽量激发手机的最大性能。
 - 本项目是上游的优化和轻量修改版本，更适用于中国境内手机；其他机型也可运行，但可能仍需按实际环境微调。

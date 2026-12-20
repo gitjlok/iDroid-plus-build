@@ -11,9 +11,12 @@ import android.net.LocalSocketAddress;
 import android.os.BatteryManager;
 import android.os.Build;
 
-import java.io.IOException;
-import java.io.OutputStream;
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 /**
  * The client end of ikernel's battery link (kernel/hostlink.h): Android's BatteryManager is
@@ -281,7 +284,8 @@ final class BatteryLink {
         // (a write to it would be lost without an error), and the next one is connected to.
         new Thread(() -> {
             try {
-                while (s.getInputStream().read() >= 0) {
+                InputStream in = new LocalSocketInput(s.getInputStream());
+                while (in.read() >= 0) {
                 }
             } catch (IOException ignored) {
             }
@@ -299,6 +303,8 @@ final class BatteryLink {
             lock.notifyAll();
         }
         if (s != null) {
+            try { s.shutdownInput(); } catch (IOException ignored) { }
+            try { s.shutdownOutput(); } catch (IOException ignored) { }
             try {
                 s.close();
             } catch (IOException ignored) {

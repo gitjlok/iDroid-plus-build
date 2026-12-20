@@ -70,14 +70,44 @@ the user chooses PanVK over a working vendor driver.
    as it takes ARM's proprietary driver's: mapped in place and flushed and invalidated by the
    shared memory's coherence tracking. Without it every import of guest memory is refused and
    copied instead.
-7. **Mali-G610 fixes (`gpu/patches/panvk`, `gpu/patches/metal2vulkan`):**
-   - PanVK on kbase leaves `copy_sync_payloads` unset, so Android present uses the CPU
+7. **Mali-G610 / MediaTek fixes (`gpu/patches/panvk`, `gpu/patches/metal2vulkan`, pinned PanVK source):**
+   - `gpu/patches/panvk/Do-not-use-DRM-syncobj-payload-copies-on-kbase.patch`:
+     PanVK on kbase leaves `copy_sync_payloads` unset, so Android present uses the CPU
      wait/signal pair instead of DRM syncobj payload copies that kbase cannot do.
-   - Implicit two-plane samples convert the sampler's own luma/chroma samples instead of
+   - MediaTek gralloc fd selection: the pinned `JimVulkan/mali-panvk` source already
+     selects the real dma-buf with `u_gralloc_fallback.c`'s `largest_handle_fd` in
+     `panvk_v19_decode_planes` (the first fd of a MediaTek handle is `gralloc_extra`
+     metadata, not the buffer), so no separate patch is carried.
+   - `gpu/patches/metal2vulkan/Convert-implicit-two-plane-samples-from-the-device-s-plane.patch`:
+     implicit two-plane samples convert the sampler's own luma/chroma samples instead of
      `OpImageFetch`, which reads zero on Mali-G610/PanVK for the linear plane image used by
      Photos' full-size 4:2:0 photo layer.
-   - MediaTek's gralloc fd selection and the camera alpha-test/primitive-rest setters are
-     already part of the pinned Mesa/PanVK and reims-vgpu series.
+   - Camera alpha-test / primitive-restart setters are already part of the reims-vgpu series
+     (`bundle-forward-setAlphaTestReferenceValue-on-render-.patch`,
+     `bundle-accept-setPrimitiveRestartEnabled-on-render-e.patch`).
+   - The `libdrm_stub.c` from Eason206's macOS cross build is not needed here: PanVK is built
+     against Meson's libdrm wrap, whose real `drmIoctl` calls `ioctl` with `EINTR` retry.
+   - **Known Mali-G610 PanVK deadlock:** per Eason206's testing on Mali-G610 + PanVK, the 12
+     `metal2vulkan` patches added in v0.10 can leave a command buffer that writes a surface
+     incomplete after a surface rebuild or touch (`surface N: a CPU lock goes on with a command
+     buffer that writes it not complete after 5 s`, display stops on the last frame while input
+     still arrives). Their build avoided it by keeping the pre-v0.10 58-patch series plus the
+     two-plane patch. The list is also in
+     `gpu/patches/metal2vulkan/mali-g610-hold.txt`: `A-site-calls-the-extended-range-decode-in-a-branch`,
+     `Runtime-defer-secondary-render-passes-until-first-dr`,
+     `Runtime-reuse-clean-shadow-subresources-across-passe`,
+     `Runtime-only-export-SYNC_FD-when-timeline-WAIT_ANY-b`,
+     `Avoid-transient-allocations-for-in-place-colour-read`,
+     `Runtime-reuse-stack-arrays-for-input-attachment-desc`,
+     `A-pass-s-vertex-work-runs-beside-the-fragments-of-th`,
+     `A-placed-texture-s-write-leaves-the-next-pass-s-vert`,
+     `A-pass-moves-the-placed-textures-it-renders-into-in-`,
+     `Runtime-disable-AFBC-on-2D-color-OPTIMAL-images-for-`,
+     `Runtime-keep-declared-Shared-heap-coherence-on-Mali-`,
+     `BGR10_XR-blends-needing-dual-source-fall-back-to-sha`.
+     This tree keeps the full upstream series (114 patches, including later Mali fixes and
+     the #3663 pipeline-failure cache) so mainline updates are not dropped; if a Mali-G610
+     device deadlocks, bisect or hold those 12 patches as Eason did and rebuild the GPU stack.
 
 ## Building
 

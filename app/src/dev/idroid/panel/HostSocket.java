@@ -35,7 +35,7 @@ final class HostSocket implements Closeable {
 
     private HostSocket(LocalSocket socket) throws IOException {
         this.socket = socket;
-        this.in = new TimedInput(socket.getInputStream(), socket.getFileDescriptor());
+        this.in = new TimedInput(new LocalSocketInput(socket.getInputStream()), socket.getFileDescriptor());
         this.out = socket.getOutputStream();
     }
 
