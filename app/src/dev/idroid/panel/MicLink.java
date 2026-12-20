@@ -23,7 +23,6 @@ import java.io.IOException;
 
 final class MicLink {
     private static final String KEY = "guestMicrophone";
-    static final String SIRI_WAKE = "siriVoiceWake";
     static final int REQUEST = 396;
     private static final String PCM = "mic-pcm.fifo";
     private static final String DEMAND = "mic-demand.fifo";
@@ -38,9 +37,8 @@ final class MicLink {
         return c.getSharedPreferences("panel", 0).getBoolean(KEY, false);
     }
 
-    static boolean siriEnabled(Context c) {
-        return c.getSharedPreferences("panel", 0).getBoolean(SIRI_WAKE, false);
-    }
+    /** The host-side “Hey Siri” detector is retired; iOS now wakes Siri natively. */
+    static boolean siriEnabled(Context c) { return false; }
 
     static boolean enabled(Context c) {
         return optedIn(c) &&
@@ -54,7 +52,6 @@ final class MicLink {
         }
         android.content.SharedPreferences.Editor edit =
                 a.getSharedPreferences("panel", 0).edit().putBoolean(KEY, on);
-        if (!on) edit.remove(SIRI_WAKE);
         edit.apply();
     }
 

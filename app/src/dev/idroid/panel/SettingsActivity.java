@@ -1116,9 +1116,6 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.mic_input,
                         "microphone audio input 麦克风 录音 语音", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
-                indexSetting(R.string.siri_wake,
-                        "hey siri voice wake microphone 嘿 Siri 语音唤醒 麦克风", Page.HARDWARE,
-                        R.drawable.ic_ui_home_hardware, blue);
                 indexSetting(R.string.settings_audio_effects,
                         "audio effects sound equalizer 音效 声音 均衡器", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
@@ -1676,17 +1673,6 @@ public final class SettingsActivity extends Activity {
                     (button, checked) -> {
                         MicLink.toggle(this, checked);
                         button.post(this::render);
-                    });
-            ui.switchRow(g, getString(R.string.siri_wake),
-                    getString(micEnabled ? R.string.siri_wake_detail : R.string.siri_wake_mic),
-                    MicLink.siriEnabled(this), (button, checked) -> {
-                        if (checked && !MicLink.enabled(this)) {
-                            button.setChecked(false);
-                            android.widget.Toast.makeText(this, R.string.siri_wake_mic,
-                                    android.widget.Toast.LENGTH_LONG).show();
-                            return;
-                        }
-                        prefs.edit().putBoolean(MicLink.SIRI_WAKE, checked).apply();
                     });
             boolean on = prefs.getBoolean(MainActivity.AUDIO_EFFECTS, false);
             ui.switchRow(g, getString(R.string.settings_audio_effects),
