@@ -522,8 +522,8 @@ final class Installer {
             InputStream bounded = new InputStream() {
                 private long pos = dataAt;
                 private long left = e.compressedSize;
+                private final byte[] one = new byte[1];
                 @Override public int read() throws IOException {
-                    byte[] one = new byte[1];
                     int n = read(one, 0, 1);
                     return n < 0 ? -1 : one[0] & 0xff;
                 }

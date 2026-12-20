@@ -19,13 +19,15 @@ import java.util.Objects;
  * preserves exact 1-byte read boundaries, including {@code SCM_RIGHTS} ancillary file descriptors.
  */
 final class LocalSocketInput extends FilterInputStream {
+    // One reader per link; reuse the byte instead of allocating on every single-byte read.
+    private final byte[] one = new byte[1];
+
     LocalSocketInput(InputStream in) {
         super(Objects.requireNonNull(in));
     }
 
     @Override
     public int read() throws IOException {
-        byte[] one = new byte[1];
         while (true) {
             int n = in.read(one, 0, 1);
             if (n < 0) return -1;
