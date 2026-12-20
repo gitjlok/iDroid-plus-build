@@ -691,8 +691,11 @@ final class Gpu {
         b.environment().put("XDG_CACHE_HOME", new File(dir, ".cache").getPath());
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());
         b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "512M");
-        // Android builds of Mesa disable the shader disk cache by default.
-        if (attempt.driver == Driver.TURNIP) b.environment().put("MESA_SHADER_CACHE_DISABLE", "false");
+        // Android builds of Mesa disable the shader disk cache by default. PanVK's
+        // SHADER_CACHE_DISABLE_BY_DEFAULT build option needs this explicit opt-in too;
+        // otherwise a Mali GPU recompiles the same shaders on every boot.
+        if (attempt.driver == Driver.TURNIP || attempt.driver == Driver.PANVK)
+            b.environment().put("MESA_SHADER_CACHE_DISABLE", "false");
         if (attempt.small) b.environment().put("M2V_SMALL_FLOOR", "1");
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         b.environment().put(ShaderPrecompile.ENV, ShaderPrecompile.dir(dir).getPath());
