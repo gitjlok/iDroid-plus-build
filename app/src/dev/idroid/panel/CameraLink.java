@@ -27,6 +27,7 @@ import android.util.Log;
 import android.view.Surface;
 import java.io.Closeable;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -290,7 +291,7 @@ final class CameraLink implements Closeable {
                 }, handler);
                 return;
             }
-        } catch (CameraAccessException | SecurityException e) {
+        } catch (CameraAccessException | SecurityException | IllegalArgumentException e) {
             Log.w("iDroidCamera", "Cannot open requested camera", e);
             if (e instanceof CameraAccessException) {  // in use elsewhere, for now
                 lose();
@@ -497,13 +498,15 @@ final class CameraLink implements Closeable {
         final Size[] sizes;
         final Size still;
         final Float zoom;
+        final boolean front;
 
-        Source(String id, CameraCharacteristics info, Size[] sizes, Size still, Float zoom) {
+        Source(String id, CameraCharacteristics info, Size[] sizes, Size still, Float zoom, boolean front) {
             this.id = id;
             this.info = info;
             this.sizes = sizes;
             this.still = still;
             this.zoom = zoom;
+            this.front = front;
         }
     }
 
@@ -514,39 +517,40 @@ final class CameraLink implements Closeable {
         CameraSelection<Source> cameras = new CameraSelection<>(request);
         Source front = null;
         List<Source> rears = new ArrayList<>();
-        for (String id : manager.getCameraIdList()) {
+        List<String> official = engineIds(manager);
+        List<String> ids = new ArrayList<>();
+        if (fixedId != null) {
+            ids.add(fixedId);
+        } else {
+            ids.addAll(official);
+            // Some vendors hide auxiliary cameras from getCameraIdList while the camera service
+            // still answers for their small numeric IDs (the same IDs GCam's manual lens picker
+            // asks users for). Probe only when a lens may be missing; a listed camera always
+            // wins over the same ID found here.
+            if (request != Request.BACK && request != Request.FRONT) {
+                for (int n = 0; n < 64; n++) {
+                    String id = Integer.toString(n);
+                    if (!official.contains(id)) ids.add(id);
+                }
+            }
+        }
+        for (String id : ids) {
             // A resumed connection cannot renegotiate sizes if a preference changed while away.
-            if (fixedId != null && !fixedId.equals(id)) continue;
-            CameraCharacteristics info;
-            try {
-                info = manager.getCameraCharacteristics(id);
-            } catch (IllegalArgumentException e) {
-                // This ID disappeared after getCameraIdList(). Keep any rear fallback
-                // and check the remaining IDs for the requested lens.
-                continue;
+            Source source = readSource(context, manager, id, request);
+            if (source == null) continue;
+            if (source.front) {
+                if (front == null) front = source;
+            } else {
+                rears.add(source);
             }
-            Integer facing = info.get(CameraCharacteristics.LENS_FACING);
-            if (facing == null || (facing != CameraCharacteristics.LENS_FACING_FRONT &&
-                                  facing != CameraCharacteristics.LENS_FACING_BACK)) continue;
-            Size[] sizes = yuvSizes(info);
-            if (sizes == null) continue;
-            Size still = stillSize(context, info, sizes);
-            if (still == null) continue;
-            if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
-                if (front == null) front = new Source(id, info, sizes, still, null);
-                continue;
-            }
-            Float zoom;
-            if (request == Request.TELEPHOTO) zoom = teleZoom(manager, info);
-            else if (request == Request.BACK || request == Request.FRONT) zoom = null;
-            else zoom = widestZoom(info);  // the inventory's wide lens scales its focal by this
-            rears.add(new Source(id, info, sizes, still, zoom));
         }
         int[] roles = new int[rears.size()];
         for (int i = 0; i < rears.size(); i++) {
             Source rear = rears.get(i);
             roles[i] = rearRoles(horizontalFov(rear.info), widestZoom(rear.info),
                     teleZoom(manager, rear.info));
+            if (request == Request.INVENTORY)
+                Log.i("iDroidCamera", "camera " + rear.id + " roles=" + roles[i]);
         }
         guessRoles(rears, roles);
         if (front != null && cameras.needs(true, false, false, false))
@@ -564,6 +568,48 @@ final class CameraLink implements Closeable {
                 (request == Request.BACK || request == Request.PREFER_WIDE))
             cameras.back = rears.get(0);
         return cameras;
+    }
+
+    private static List<String> engineIds(CameraManager manager) throws CameraAccessException {
+        try {
+            return java.util.Arrays.asList(manager.getCameraIdList());
+        } catch (IllegalArgumentException e) {
+            throw new CameraAccessException(CameraAccessException.CAMERA_ERROR, "camera list",
+                    e);
+        }
+    }
+
+    private static Source readSource(Context context, CameraManager manager, String id,
+            Request request) {
+        CameraCharacteristics info;
+        try {
+            info = manager.getCameraCharacteristics(id);
+        } catch (CameraAccessException | IllegalArgumentException | SecurityException e) {
+            // IDs can disappear, be a non-openable physical, or be blocked by the vendor.
+            return null;
+        }
+        Integer facing = info.get(CameraCharacteristics.LENS_FACING);
+        if (facing == null || (facing != CameraCharacteristics.LENS_FACING_FRONT &&
+                              facing != CameraCharacteristics.LENS_FACING_BACK)) return null;
+        if (request == Request.INVENTORY) {
+            android.util.Range<Float> range =
+                    info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+            String physical = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? info.getPhysicalCameraIds().toString() : "?";
+            Log.i("iDroidCamera", "camera " + id + " facing=" + facing
+                    + " fov=" + horizontalFov(info) + " zoom=" + range + " physical=" + physical);
+        }
+        Size[] sizes = yuvSizes(info);
+        if (sizes == null) return null;
+        Size still = stillSize(context, info, sizes);
+        if (still == null) return null;
+        boolean front = facing == CameraCharacteristics.LENS_FACING_FRONT;
+        Float zoom;
+        if (front) zoom = null;
+        else if (request == Request.TELEPHOTO) zoom = teleZoom(manager, info);
+        else if (request == Request.BACK || request == Request.FRONT) zoom = null;
+        else zoom = widestZoom(info);  // the inventory's wide lens scales its focal by this
+        return new Source(id, info, sizes, still, zoom, front);
     }
 
     static JSONObject capabilities(Context context) throws CameraAccessException, JSONException {
@@ -666,6 +712,70 @@ final class CameraLink implements Closeable {
                 active.add(name);
         }
         return active;
+    }
+
+    /**
+     * Writes what Camera2 exposes to the app's external files directory. On phones whose vendor
+     * hides the extra lenses, this is the only way to tell an unsupported ROM from a detection
+     * miss from the phone's own log sharing. No image data or identifiers leave the device.
+     */
+    static void writeDiagnostic(Context context) {
+        StringBuilder text = new StringBuilder();
+        text.append("device ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+                .append(" Android ").append(Build.VERSION.RELEASE)
+                .append(" API ").append(Build.VERSION.SDK_INT).append('\n');
+        CameraManager manager = context.getSystemService(CameraManager.class);
+        if (manager != null) {
+            java.util.Set<String> listed = new java.util.HashSet<>();
+            try {
+                for (String id : manager.getCameraIdList()) {
+                    listed.add(id);
+                    text.append("\ncamera ").append(id).append('\n');
+                    try {
+                        CameraCharacteristics info = manager.getCameraCharacteristics(id);
+                        appendCameraInfo(text, info);
+                    } catch (RuntimeException e) {
+                        text.append(" error=").append(e).append('\n');
+                    }
+                }
+            } catch (CameraAccessException | RuntimeException e) {
+                text.append("camera list error=").append(e).append('\n');
+            }
+            for (int n = 0; n < 64; n++) {
+                String id = Integer.toString(n);
+                if (listed.contains(id)) continue;
+                try {
+                    CameraCharacteristics info = manager.getCameraCharacteristics(id);
+                    text.append("\nprobe ").append(id).append('\n');
+                    appendCameraInfo(text, info);
+                } catch (CameraAccessException | RuntimeException ignored) {
+                    // Not a camera ID the service still knows.
+                }
+            }
+        }
+        File dir = context.getExternalFilesDir(null);
+        if (dir == null) return;
+        dir.mkdirs();
+        try (FileOutputStream out = new FileOutputStream(new File(dir, "camera-diagnostics.txt"))) {
+            out.write(text.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.w("iDroidCamera", "cannot write camera diagnostic", e);
+        }
+    }
+
+    private static void appendCameraInfo(StringBuilder text, CameraCharacteristics info) {
+        text.append(" facing=").append(info.get(CameraCharacteristics.LENS_FACING)).append('\n');
+        text.append(" fov=").append(horizontalFov(info)).append('\n');
+        text.append(" focal=").append(java.util.Arrays.toString(
+                info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS))).append('\n');
+        text.append(" sensor=").append(info.get(
+                CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)).append('\n');
+        text.append(" zoom=").append(info.get(
+                CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)).append('\n');
+        text.append(" digital=").append(info.get(
+                CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)).append('\n');
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+            text.append(" physical=").append(info.getPhysicalCameraIds()).append('\n');
     }
 
     private static JSONObject lens(Source source) throws JSONException {

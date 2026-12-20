@@ -308,6 +308,7 @@ final class GuestFiles {
             // S24 Ultra) or a dedicated sensor; the telephoto is always the longer sensor, which
             // is its own camera id or the logical camera's zoom ratio. The selection only
             // advertises the lenses Android detected and the user left enabled.
+            CameraLink.writeDiagnostic(c);
             org.json.JSONObject lenses = CameraLink.capabilities(c);
             Set<String> detected = CameraLink.detectedLenses(lenses);
             Set<String> active = CameraLink.enabledLenses(c, detected);

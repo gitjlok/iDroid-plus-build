@@ -1108,9 +1108,7 @@ public final class SettingsActivity extends Activity {
                             "wide angle lens ultrawide 广角 超广角 镜头", Page.HARDWARE,
                             R.drawable.ic_ui_home_hardware, blue);
                 }
-                if (prefs.getBoolean(CameraLink.ENABLED, true) &&
-                        prefs.getStringSet(CameraLink.DETECTED_LENSES,
-                                java.util.Collections.emptySet()).size() >= 2) {
+                if (prefs.getBoolean(CameraLink.ENABLED, true)) {
                     indexSetting(R.string.camera_lenses,
                             "camera lenses telephoto ultra wide 摄像头 镜头 长焦 超广角", Page.HARDWARE,
                             R.drawable.ic_ui_home_hardware, blue);
@@ -1662,9 +1660,7 @@ public final class SettingsActivity extends Activity {
                 ui.switchRow(g, getString(R.string.camera_wide), getString(R.string.camera_wide_detail),
                         prefs.getBoolean(CameraLink.PREFER_WIDE, false),
                         (button, checked) -> prefs.edit().putBoolean(CameraLink.PREFER_WIDE, checked).apply());
-            if (prefs.getBoolean(CameraLink.ENABLED, true) &&
-                    prefs.getStringSet(CameraLink.DETECTED_LENSES,
-                            java.util.Collections.emptySet()).size() >= 2)
+            if (prefs.getBoolean(CameraLink.ENABLED, true))
                 row(g, getString(R.string.camera_lenses), getString(R.string.camera_lenses_detail),
                         v -> chooseCameraLenses());
             boolean optedIn = MicLink.optedIn(this);
@@ -1720,9 +1716,33 @@ public final class SettingsActivity extends Activity {
 
     private void chooseCameraLenses() {
         android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-        java.util.Set<String> detected = new java.util.HashSet<>(
+        final java.util.Set<String> cached = new java.util.HashSet<>(
                 prefs.getStringSet(CameraLink.DETECTED_LENSES,
                         java.util.Collections.emptySet()));
+        new Thread(() -> {
+            java.util.Set<String> detected = new java.util.HashSet<>(cached);
+            try {
+                CameraLink.writeDiagnostic(this);
+                org.json.JSONObject lenses = CameraLink.capabilities(this);
+                detected = new java.util.HashSet<>(CameraLink.detectedLenses(lenses));
+                prefs.edit().putStringSet(CameraLink.DETECTED_LENSES, detected).apply();
+                java.util.Set<String> active = CameraLink.enabledLenses(this, detected);
+                prefs.edit().putBoolean(CameraLink.HAS_WIDE,
+                        active.contains(CameraLink.ULTRA_WIDE)).apply();
+            } catch (android.hardware.camera2.CameraAccessException | org.json.JSONException |
+                     RuntimeException e) {
+                android.util.Log.w("iDroid", "camera lens detection failed", e);
+            }
+            final java.util.Set<String> found = detected;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                showCameraLenses(found);
+            });
+        }, "camera-lenses-detect").start();
+    }
+
+    private void showCameraLenses(java.util.Set<String> detected) {
+        android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
         if (detected.size() < 2) return;
         java.util.Set<String> selected = new java.util.HashSet<>(
                 CameraLink.enabledLenses(this, detected));
