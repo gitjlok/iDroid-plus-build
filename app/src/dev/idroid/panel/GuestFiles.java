@@ -472,20 +472,14 @@ final class GuestFiles {
                 }
                 chmod(url, 0644);
             }
+            // Manual Mac NAC signing is disabled. The request data changes on every
+            // attempt, and signatures made on another Mac kept failing with
+            // "not a signature for this data". Delete any old marker so the guest
+            // does not wait for a dialog that will no longer be shown.
+            if (manual.exists() && !manual.delete()) throw new IOException("cannot remove " + manual);
             File tempManual = new File(dir, ".nac_manual.txt.tmp");
-            try (FileOutputStream out = new FileOutputStream(tempManual)) {
-                out.write("1\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                out.getFD().sync();
-            }
-            chmod(tempManual, 0644);
-            if (!tempManual.renameTo(manual)) {
-                if (!tempManual.delete()) throw new IOException("cannot remove " + tempManual);
-                try (FileOutputStream out = new FileOutputStream(manual)) {
-                    out.write("1\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                    out.getFD().sync();
-                }
-                chmod(manual, 0644);
-            }
+            if (tempManual.exists() && !tempManual.delete())
+                throw new IOException("cannot remove " + tempManual);
             importApnsIdentity(c, dir);
             new File(root, "private/var/tmp/idroid-nac-request.json").delete();
             new File(root, "private/var/tmp/idroid-nac-signature.json").delete();
