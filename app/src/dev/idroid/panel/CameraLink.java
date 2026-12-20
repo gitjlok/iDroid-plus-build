@@ -714,13 +714,16 @@ final class CameraLink implements Closeable {
                 // A dedicated ultra wide camera id: its own sensor's geometry and optics.
                 wide = lens(cameras.wide);
                 // The iPhone camera decides whether a rear device is its 0.5x ultra wide from
-                // the reported focal length relative to the ordinary back camera. This phone's
-                // dedicated sensor reports 1.66mm against 5.56mm (0.3x), which made iOS omit the
-                // 0.5x control; the profile's logical 0.6x lens has always shown it. Keep the
-                // dedicated sensor's actual stream but advertise the familiar 0.6x ratio.
+                // the reported focal length and still size relative to the ordinary back
+                // camera. This phone's dedicated sensor reports 1.66mm against 5.56mm (0.3x)
+                // and only 2560x1920, which made iOS omit the 0.5x control; the profile's
+                // logical 0.6x lens has always shown it. Keep the dedicated sensor's actual
+                // stream but advertise the familiar 0.6x focal and photo dimensions.
                 if (cameras.back != null) {
                     float[] backFocal = cameras.back.info.get(
                             CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                    Size backStill = cameras.back.still;
+                    wide.put("width", backStill.getWidth()).put("height", backStill.getHeight());
                     if (backFocal != null && backFocal.length > 0)
                         wide.put("FocalLength", backFocal[0] * 0.6f);
                 }
