@@ -281,6 +281,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final MacMenuBar menuBar;
     private final MacTouchMouse touchMouse;
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
+    /**
+     * Per-pointer state resolved once for a batched move, so its historical samples do not
+     * repeat the MotionEvent pointer queries and finger-slot scan.
+     */
+    private static final int MAX_POINTERS = 16;
+    private final int[] movePointerId = new int[MAX_POINTERS];
+    private final int[] moveFinger = new int[MAX_POINTERS];
+    private final boolean[] moveStylus = new boolean[MAX_POINTERS];
     /** Where each finger last was on the panel (0 to 1 each way), for a cancel that no event brings. */
     private final float[] fingerX = new float[MAX_FINGERS], fingerY = new float[MAX_FINGERS];
     /** Active stylus contact forwarded to the current link, and its last normalized position. */
@@ -2433,26 +2441,36 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 }
                 break;
             }
-            case MotionEvent.ACTION_MOVE:
+            case MotionEvent.ACTION_MOVE: {
                 // Every sample the system batched, so fast swipes keep their shape, each with
                 // its own time and in the order of those: they all arrive in one moment.
+                final int pointers = Math.min(e.getPointerCount(), MAX_POINTERS);
+                for (int i = 0; i < pointers; ++i) {
+                    int id = e.getPointerId(i);
+                    boolean stylus = !mac && isStylus(e, i);
+                    movePointerId[i] = id;
+                    moveStylus[i] = stylus;
+                    // A pointer's finger slot cannot change within the same motion event.
+                    moveFinger[i] = stylus ? -1 : fingerOf(id, false);
+                }
                 for (int h = 0; h <= e.getHistorySize(); ++h) {
                     boolean last = h == e.getHistorySize();
                     long at = last ? timeOf(e) : timeOf(e, h);
-                    for (int i = 0; i < e.getPointerCount(); ++i) {
-                        if (!mac && isStylus(e, i)) {
-                            if (stylusPointerId >= 0 && e.getPointerId(i) == stylusPointerId) {
+                    for (int i = 0; i < pointers; ++i) {
+                        if (moveStylus[i]) {
+                            if (stylusPointerId >= 0 && movePointerId[i] == stylusPointerId) {
                                 sendStylusSample(at, PanelLink.STYLUS_MOVE, true, true, e, i, last ? -1 : h);
                             }
                             continue;
                         }
-                        int f = fingerOf(e.getPointerId(i), false);
+                        int f = moveFinger[i];
                         if (f < 0) continue;
                         if (last) send(at, f, PanelLink.MOVE, e.getX(i), e.getY(i));
                         else send(at, f, PanelLink.MOVE, e.getHistoricalX(i, h), e.getHistoricalY(i, h));
                     }
                 }
                 break;
+            }
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP: {
                 int i = e.getActionIndex();
