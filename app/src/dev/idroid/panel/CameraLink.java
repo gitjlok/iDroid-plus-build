@@ -119,10 +119,11 @@ final class CameraLink implements Closeable {
     private final List<LocalSocket> encoders = new ArrayList<>();
     private volatile boolean closed;
     private volatile boolean paused;
-    private boolean requestingPermission; // UI thread only
+    private volatile boolean requestingPermission; // UI thread / peer thread
     /** Android's camera went from under an open stream: open it again on the next resume. */
     private volatile boolean lost;
     private final java.util.Map<String, LinkSession> sessions = new java.util.HashMap<>();
+    private final java.util.Map<Integer, Lens> modeLenses = new java.util.HashMap<>();
     private volatile LinkSession active;
     private final Runnable releaseWarm = () -> {
         if (current == null) releaseSessions();
@@ -218,7 +219,7 @@ final class CameraLink implements Closeable {
             }
             handler.removeCallbacks(releaseWarm);
             Client active = client;
-            activity.runOnUiThread(() -> startWhenAllowed(active));
+            startWhenAllowed(active);
             while (in.read() == 1)
                 handler.post(() -> captureStill(active));
         } catch (IOException e) {
@@ -239,11 +240,18 @@ final class CameraLink implements Closeable {
 
     private void startWhenAllowed(Client client) {
         if (closed || paused || current != client || requestingPermission) return;
-        if (granted()) handler.post(() -> open(client));
-        else if (!client.asked) {
-            client.asked = requestingPermission = true;
-            activity.requestPermissions(new String[]{Manifest.permission.CAMERA}, REQUEST);
+        if (granted()) {
+            handler.post(() -> open(client));
+            return;
         }
+        final Client requested = client;
+        activity.runOnUiThread(() -> {
+            if (closed || paused || current != requested || requestingPermission || requested.asked)
+                return;
+            requested.asked = true;
+            requestingPermission = true;
+            activity.requestPermissions(new String[]{Manifest.permission.CAMERA}, REQUEST);
+        });
     }
 
     private boolean granted() {
@@ -271,7 +279,11 @@ final class CameraLink implements Closeable {
         CameraManager manager = activity.getSystemService(CameraManager.class);
         if (manager == null) { disconnect(client.socket); return; }
         try {
-            Lens lens = lensFor(client.mode(), client.sentCameraId, manager);
+            Lens lens = modeLenses.get(client.mode());
+            if (lens == null || !sessions.containsKey(lens.source.id)) {
+                lens = lensFor(client.mode(), client.sentCameraId, manager);
+                if (lens != null) modeLenses.put(client.mode(), lens);
+            }
             if (lens == null) { disconnect(client.socket); return; }
             if (client.front) {
                 // The guest only needs the rear cameras warm. Front keeps its normal open path.
@@ -453,13 +465,21 @@ final class CameraLink implements Closeable {
                     "panel", Context.MODE_PRIVATE).getStringSet(DETECTED_LENSES,
                     java.util.Collections.emptySet());
             java.util.Set<String> selectedLenses = enabledLenses(activity, detected);
-            Source realTele = sources(activity, manager, Request.TELEPHOTO, null).selected();
-            boolean tele = selectedLenses.contains(TELEPHOTO) || (realTele == null && ultra);
+            boolean teleKnown = false, tele = false;
             for (int mode : new int[]{5, 6, 9}) {
                 if (mode == 6 && !ultra) continue;
+                Lens cached = modeLenses.get(mode);
+                if (cached != null && sessions.containsKey(cached.source.id)) continue;
+                if (mode == 9 && !teleKnown) {
+                    Source realTele = sources(activity, manager, Request.TELEPHOTO, null).selected();
+                    tele = selectedLenses.contains(TELEPHOTO) || (realTele == null && ultra);
+                    teleKnown = true;
+                }
                 if (mode == 9 && !tele) continue;
                 Lens lens = lensFor(mode, null, manager);
-                if (lens == null || sessions.containsKey(lens.source.id)) continue;
+                if (lens == null) continue;
+                modeLenses.put(mode, lens);
+                if (sessions.containsKey(lens.source.id)) continue;
                 createSession(lens, null, manager);
             }
         } catch (CameraAccessException | SecurityException | IllegalArgumentException e) {
@@ -1656,6 +1676,7 @@ final class CameraLink implements Closeable {
         handler.removeCallbacks(releaseWarm);
         for (LinkSession s : new ArrayList<>(sessions.values())) releaseSession(s);
         sessions.clear();
+        modeLenses.clear();
         active = null;
         torchOn = false;
         TorchLink.cameraClosed(torch);
