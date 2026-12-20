@@ -69,7 +69,10 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
             synchronized (NetworkLink.class) {
                 if (current != NetworkLink.this || !vpnNetworks.contains(network)) return;
-                capabilities.put(network, caps);
+                NetworkCapabilities previous = capabilities.put(network, caps);
+                // Only transport and metering decide what is published; ignore callbacks that
+                // leave both unchanged (signal strength and validation churn arrive here too).
+                if (previous != null && flags(previous) == flags(caps)) return;
                 refreshAll();
             }
         }
@@ -167,7 +170,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
         synchronized (NetworkLink.class) {
             if (current != this || !network.equals(defaultNetwork)) return;
-            capabilities.put(network, caps);
+            NetworkCapabilities previous = capabilities.put(network, caps);
+            if (previous != null && flags(previous) == flags(caps)) return;
             refreshAll();
         }
     }
@@ -326,8 +330,9 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         for (LinkSnapshot snapshot : snapshots) allProps.add(snapshot.properties);
         File tmp = new File(file.getParentFile(), "network-v4.tmp");
         try {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             LinkedHashSet<Integer> writtenAddrs = new LinkedHashSet<>();
-            try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
+            try (DataOutputStream out = new DataOutputStream(bytes)) {
                 for (LinkSnapshot snapshot : snapshots) {
                     LinkProperties properties = snapshot.properties;
                     boolean hasDefault = hasFullV4Default(properties);
@@ -347,8 +352,24 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                     }
                 }
             }
+            byte[] next = bytes.toByteArray();
+            // A capability-only callback often leaves the routes identical. Do not rewrite and
+            // rename the snapshot in that case: the kernel watches the directory for changes.
+            boolean unchanged = false;
+            try {
+                if (Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+                        && file.length() == next.length
+                        && Arrays.equals(next, Files.readAllBytes(file.toPath()))) unchanged = true;
+            } catch (IOException ignored) {
+                // An unreadable publication still needs replacing.
+            }
             writeDns(allProps);
-            if (!tmp.renameTo(file)) throw new IOException("Cannot publish IPv4 routes");
+            if (!unchanged) {
+                try (FileOutputStream out = new FileOutputStream(tmp)) {
+                    out.write(next);
+                }
+                if (!tmp.renameTo(file)) throw new IOException("Cannot publish IPv4 routes");
+            }
             WifiLink.refresh();
         } catch (IOException e) {
             tmp.delete();
