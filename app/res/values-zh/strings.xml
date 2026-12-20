@@ -340,6 +340,11 @@
     <string name="logs_text_detail">如果 ZIP 上传失败，可以预览设备信息和日志片段。分享前请删除个人信息。</string>
     <string name="logs_collecting">正在收集日志…</string>
     <string name="logs_failed">收集日志失败：%1$s</string>
+    <string name="local_logs">本地日志目录</string>
+    <string name="local_logs_enable">写入本地日志</string>
+    <string name="local_logs_detail">本地测试用：App 运行期间持续写入应用日志和诊断信息</string>
+    <string name="local_logs_grant">需要授予所有文件访问权限，才能写入 /sdcard/iDroidLogs</string>
+    <string name="local_logs_path">正在写入 %1$s</string>
     <string name="settings_licenses">开源许可</string>
     <string name="about_body">iDroid+ 是基于上游 iDroid 的优化与轻量修改版本，更适合中国境内的国产手机。它在一个 Android App 里运行 iPhone 的系统 iOS，直接跑在这台设备的处理器上。</string>
     <string name="about_site">网站</string>

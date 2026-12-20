@@ -82,7 +82,7 @@ public final class SettingsActivity extends Activity {
     private TextView title;
     private LinearLayout body;
     private ScrollView scroll;
-    private TextView updateDetail, logsDetail, desktopDetail, macTouchDetail;
+    private TextView updateDetail, logsDetail, localLogsDetail, desktopDetail, macTouchDetail;
     private final BootDiagnostics diagnostics = new BootDiagnostics();
     private Dialogs.Modal crashes;
     private static final int REQUEST_LAN = 37;
@@ -165,6 +165,8 @@ public final class SettingsActivity extends Activity {
         }
         if (lanDetail != null) lanDetail.setText(lanSummary());
         if (locationDetail != null) locationDetail.setText(locationSummary());
+        LocalLogs.ensure(this);
+        if (localLogsDetail != null) localLogsDetail.setText(localLogsSummary());
         resumedOnce = true;
     }
 
@@ -391,7 +393,7 @@ public final class SettingsActivity extends Activity {
         title.setTextSize(page == Page.MAIN ? 34 : 28);
         if (back != null) back.setVisibility(page == Page.MAIN ? View.INVISIBLE : View.VISIBLE);
         locationDetail = lanDetail = null;
-        updateDetail = logsDetail = desktopDetail = macTouchDetail = null;
+        updateDetail = logsDetail = localLogsDetail = desktopDetail = macTouchDetail = null;
         padZoomShown = null;
         switch (page) {
             case MAIN: main(); break;
@@ -1168,9 +1170,12 @@ public final class SettingsActivity extends Activity {
         indexSetting(R.string.settings_feedback,
                 "feedback github issue report 反馈 问题 报告", Page.SUPPORT,
                 R.drawable.ic_ui_home_diagnostics, cyan);
-        indexSetting(R.string.settings_logs,
-                "logs share diagnostic kernel 日志 诊断 导出", Page.SUPPORT,
-                R.drawable.ic_ui_home_diagnostics, cyan);
+            indexSetting(R.string.settings_logs,
+                    "logs share diagnostic kernel 日志 诊断 导出", Page.SUPPORT,
+                    R.drawable.ic_ui_home_diagnostics, cyan);
+            indexSetting(R.string.local_logs,
+                    "local logs folder debug 本地 日志 文件夹", Page.SUPPORT,
+                    R.drawable.ic_ui_home_diagnostics, cyan);
         indexSetting(R.string.logs_text,
                 "text logs preview 文本 日志 预览", Page.SUPPORT,
                 R.drawable.ic_ui_home_diagnostics, cyan);
@@ -1829,6 +1834,20 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = ui.row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail),
                 R.string.settings_logs_help, v -> shareLogs());
+        localLogsDetail = ui.row(g, getString(R.string.local_logs), localLogsSummary(),
+                R.string.local_logs_help, v -> LocalLogs.requestAccess(this));
+        ui.switchRow(g, getString(R.string.local_logs_enable), getString(R.string.local_logs_detail),
+                LocalLogs.enabled(this), (button, checked) -> {
+                    getSharedPreferences("panel", MODE_PRIVATE).edit()
+                            .putBoolean(LocalLogs.PREF, checked).apply();
+                    if (checked) {
+                        LocalLogs.ensure(this);
+                        if (!LocalLogs.hasAccess(this)) LocalLogs.requestAccess(this);
+                    } else {
+                        LocalLogs.stop();
+                    }
+                    if (localLogsDetail != null) localLogsDetail.setText(localLogsSummary());
+                });
         row(g, getString(R.string.logs_text), getString(R.string.logs_text_detail), v -> previewLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
         g = group(getString(R.string.settings_developer_diagnostics));
@@ -3420,6 +3439,11 @@ public final class SettingsActivity extends Activity {
                                 LogShare.shareSummary(this, editor.getText().toString())).show();
             });
         }, "log-preview").start();
+    }
+
+    private String localLogsSummary() {
+        if (!LocalLogs.hasAccess(this)) return getString(R.string.local_logs_grant);
+        return getString(R.string.local_logs_path, LocalLogs.dir().getAbsolutePath());
     }
 
     /** The logs in an archive (LogShare), made on a thread of its own, then the share sheet. */

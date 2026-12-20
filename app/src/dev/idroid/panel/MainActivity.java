@@ -1016,6 +1016,7 @@ public final class MainActivity extends Activity {
             return;
         }
         resumed = true;
+        LocalLogs.ensure(this);
         refreshPowerState();
         bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
         syncMacDisplay();

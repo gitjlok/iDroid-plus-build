@@ -345,6 +345,11 @@
     <string name="logs_text_detail">If ZIP upload fails, review device details and log excerpts. Remove personal information before sharing.</string>
     <string name="logs_collecting">Collecting the logs…</string>
     <string name="logs_failed">Could not collect the logs: %1$s</string>
+    <string name="local_logs">Local log folder</string>
+    <string name="local_logs_enable">Write local logs</string>
+    <string name="local_logs_detail">Local test: keep writing app and diagnostic logs while the app runs</string>
+    <string name="local_logs_grant">Grant all-files access to write /sdcard/iDroidLogs</string>
+    <string name="local_logs_path">Writing to %1$s</string>
     <string name="settings_licenses">Licenses</string>
     <string name="about_body">iDroid+ is an optimized, lightly modified version of the upstream iDroid project, more suitable for phones in mainland China. It runs the system of an iPhone, iOS, inside an Android app, directly on this device\'s processor.</string>
     <string name="about_site">Website</string>
