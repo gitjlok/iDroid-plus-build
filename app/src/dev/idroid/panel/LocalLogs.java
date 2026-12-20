@@ -29,12 +29,13 @@ final class LocalLogs {
     static final String PREF = "localLogs";
     static final String DIRECTORY = "iDroidLogs";
     private static final long MAX_LOGCAT = 8L << 20;
-    private static final long SNAPSHOT_MS = 5L * 60 * 1000;
+    private static final long SNAPSHOT_MS = 30_000;
     private static final int KEEP_SNAPSHOTS = 3;
 
     private static volatile Thread worker;
     private static volatile Thread snapshotWorker;
     private static volatile Process logcat;
+    private static long lastFingerprint = -1;
 
     private LocalLogs() {}
 
@@ -80,6 +81,7 @@ final class LocalLogs {
         if (!enabled(c) || !hasAccess(c)) return;
         File d = dir();
         if (!d.isDirectory() && !d.mkdirs()) return;
+        lastFingerprint = -1;
         final Context app = c.getApplicationContext();
         final Thread workerThread = new Thread(() -> capture(app), "iDroid-locallog");
         workerThread.setDaemon(true);
@@ -105,6 +107,7 @@ final class LocalLogs {
 
     /** One logcat child process for the life of this worker, rotated at MAX_LOGCAT. */
     private static void capture(Context c) {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
         Thread owner = Thread.currentThread();
         File d = dir();
         File current = new File(d, "logcat.txt");
@@ -154,12 +157,18 @@ final class LocalLogs {
 
     /** Full report snapshots while the app is alive, so kernel/guest logs are on disk too. */
     private static void snapshots(Context c, Thread owner) {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
         try {
             Thread.sleep(30_000);
         } catch (InterruptedException e) {
             return;
         }
         while (worker == owner) {
+            long fingerprint = fingerprint(c);
+            if (fingerprint == lastFingerprint) {
+                if (!sleep(SNAPSHOT_MS)) return;
+                continue;
+            }
             try {
                 File zip = LogShare.collect(c);
                 File dest = new File(dir(), "snapshot-"
@@ -168,15 +177,37 @@ final class LocalLogs {
                 copy(zip, dest);
                 zip.delete();
                 rotateSnapshots();
+                lastFingerprint = fingerprint;
             } catch (IOException | RuntimeException e) {
                 Log.w("iDroidLocalLogs", "snapshot failed", e);
             }
-            try {
-                Thread.sleep(SNAPSHOT_MS);
-            } catch (InterruptedException e) {
-                return;
-            }
+            if (!sleep(SNAPSHOT_MS)) return;
         }
+    }
+
+    private static boolean sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+            return true;
+        } catch (InterruptedException e) {
+            return false;
+        }
+    }
+
+    /** Avoid re-reading and re-zipping the whole report when no relevant log grew. */
+    private static long fingerprint(Context c) {
+        File home = Kernel.home(c);
+        File[] files = {
+            new File(dir(), "logcat.txt"), new File(dir(), "logcat.1.txt"),
+            new File(dir(), "capture-error.txt"),
+            new File(home, "ikernel.log"), new File(home, "gpu-host.log"),
+        };
+        long h = 17;
+        for (File f : files) {
+            h = h * 31 + (f.isFile() ? f.length() : -1);
+            h = h * 31 + (f.isFile() ? f.lastModified() : -1);
+        }
+        return h;
     }
 
     private static void rotateSnapshots() {
