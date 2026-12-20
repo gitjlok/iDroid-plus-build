@@ -45,6 +45,13 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         sink.receive(packet(cid, bytes(data)));
     }
 
+    // The caller's read buffer is reused: only the first `length` bytes are the packet.
+    private void sendPadded(int cid, int... data) throws IOException {
+        byte[] p = packet(cid, bytes(data));
+        byte[] padded = Arrays.copyOf(p, p.length + 7);
+        sink.receive(padded, p.length);
+    }
+
     private byte[] reply(int cid) {
         byte[] p = replies.remove();
         byte[] data = Arrays.copyOfRange(p, 4, p.length);
@@ -73,7 +80,7 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         rejects(new byte[1005]);
         rejects(packet(1, bytes(2,1,4,0,1,0)));
         rejects(packet(64, bytes(0)));
-        send(1, 10,2,2,0,2,0);
+        sendPadded(1, 10,2,2,0,2,0);
         expect(1, 11,2,8,0,2,0,0,0,0,0,0,0);
         send(1, 2,4,4,0, 0x17,0,64,1);
         expect(1, 3,4,8,0, 0,0,64,1,2,0,0,0);
