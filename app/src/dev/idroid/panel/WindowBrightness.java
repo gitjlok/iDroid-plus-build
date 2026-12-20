@@ -3,6 +3,7 @@ package dev.idroid.panel;
 
 import android.app.Activity;
 import android.content.SharedPreferences;
+import android.util.Log;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.SeekBar;
@@ -11,6 +12,7 @@ import android.widget.Switch;
 /** Overrides only the panel's own window. No WRITE_SETTINGS or global changes. */
 final class WindowBrightness {
     static final String GUEST = "windowBrightnessGuest";
+    static volatile int lastGuest = -1;
     private static final String KEY = "windowBrightness";
 
     private static final String FOLLOW = "windowBrightnessFollowSystem";
@@ -34,14 +36,24 @@ final class WindowBrightness {
     }
 
     static void apply(Activity a, int guest) {
-        if (guest >= 0 && prefs(a).getBoolean(GUEST, false) && Device.current(a) == Device.PHONE)
+        lastGuest = guest;
+        boolean useGuest = guest >= 0 && prefs(a).getBoolean(GUEST, false)
+                && Device.current(a) == Device.PHONE;
+        Log.i("iDroidBrightness", "guest=" + guest + " useGuest=" + useGuest
+                + " follow=" + followsSystem(prefs(a))
+                + " custom=" + prefs(a).getInt(KEY, 50));
+        if (useGuest)
             set(a.getWindow(), guest);
         else apply(a);
     }
 
     static void apply(Activity a) {
         SharedPreferences p = prefs(a);
-        set(a.getWindow(), followsSystem(p) ? -1 : p.getInt(KEY, 50));
+        boolean follow = followsSystem(p);
+        set(a.getWindow(), follow ? -1 : p.getInt(KEY, 50));
+        Log.i("iDroidBrightness", "apply guest=" + lastGuest + " useGuest="
+                + (lastGuest >= 0 && p.getBoolean(GUEST, false) && Device.current(a) == Device.PHONE)
+                + " follow=" + follow + " custom=" + p.getInt(KEY, 50));
     }
 
     static Switch controls(Activity a, Window overlay, SeekBar bar) {
