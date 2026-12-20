@@ -959,6 +959,12 @@ final class CameraLink implements Closeable {
         text.append("device ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
                 .append(" Android ").append(Build.VERSION.RELEASE)
                 .append(" API ").append(Build.VERSION.SDK_INT).append('\n');
+        android.content.SharedPreferences bp =
+                context.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        text.append("brightness guestPref=").append(bp.getBoolean(WindowBrightness.GUEST, false))
+                .append(" follow=").append(bp.getBoolean("windowBrightnessFollowSystem", false))
+                .append(" custom=").append(bp.getInt("windowBrightness", 50))
+                .append(" lastGuest=").append(WindowBrightness.lastGuest).append('\n');
         CameraManager manager = context.getSystemService(CameraManager.class);
         if (manager != null) {
             java.util.Set<String> listed = new java.util.HashSet<>();

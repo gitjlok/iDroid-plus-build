@@ -126,6 +126,7 @@ public final class MainActivity extends Activity {
                     public void onThermalStatusChanged(int status) {
                         if (thermalListener != this) return;
                         thermalStatus = status;
+                        android.util.Log.i("iDroidBrightness", "thermal status=" + status);
                         syncDisplayRefreshRate();
                     }
                 };
@@ -155,6 +156,8 @@ public final class MainActivity extends Activity {
     private void refreshPowerState() {
         powerSave = powerManager != null && powerManager.isPowerSaveMode();
         thermalStatus = Build.VERSION.SDK_INT >= 29 ? currentThermalStatus() : 0;
+        android.util.Log.i("iDroidBrightness", "powerSave=" + powerSave
+                + " thermal=" + thermalStatus);
     }
 
     private boolean isDisplayRateCapped() {
@@ -1002,6 +1005,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        android.util.Log.i("iDroidBrightness", "activity resume");
         if (!isFinishing() && (AppLanguage.needsRefresh(this)
                 || appliedThemeMode != ThemePrefs.mode(this))) {
             if (pendingQuickActions) {
@@ -1044,6 +1048,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        android.util.Log.i("iDroidBrightness", "activity pause");
         resumed = false;
         NacManual.stop();
         bluetooth.focus(false);

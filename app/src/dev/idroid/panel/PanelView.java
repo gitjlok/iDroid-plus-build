@@ -1482,6 +1482,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public void onBrightness(PanelLink source, int percent) {
+        android.util.Log.i("iDroidBrightness", "guestEvent=" + percent);
         post(() -> {
             BootStats boot;
             synchronized (lock) {
