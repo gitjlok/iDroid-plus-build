@@ -351,6 +351,12 @@ final class GuestFiles {
                 p.destroyForcibly();
                 Log.w(TAG, "Camera preparation timed out");
             } else if (p.exitValue() != 0) Log.w(TAG, "Camera preparation failed (files/fwprep-camera.log)");
+            CameraLink.writePublicFile(c, inventory, "camera-capabilities.json");
+            CameraLink.writePublicFile(c, new File(root,
+                    "System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist"),
+                    "camera-profile-diagnostics.plist");
+            CameraLink.writePublicFile(c, new File(c.getFilesDir(), "fwprep-camera.log"),
+                    "fwprep-camera.log");
         } catch (IOException | android.hardware.camera2.CameraAccessException | org.json.JSONException | SecurityException e) {
             Log.w(TAG, "Cannot prepare camera", e);
         } catch (InterruptedException e) {

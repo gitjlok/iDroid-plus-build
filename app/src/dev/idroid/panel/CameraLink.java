@@ -713,6 +713,17 @@ final class CameraLink implements Closeable {
             } else {
                 // A dedicated ultra wide camera id: its own sensor's geometry and optics.
                 wide = lens(cameras.wide);
+                // The iPhone camera decides whether a rear device is its 0.5x ultra wide from
+                // the reported focal length relative to the ordinary back camera. This phone's
+                // dedicated sensor reports 1.66mm against 5.56mm (0.3x), which made iOS omit the
+                // 0.5x control; the profile's logical 0.6x lens has always shown it. Keep the
+                // dedicated sensor's actual stream but advertise the familiar 0.6x ratio.
+                if (cameras.back != null) {
+                    float[] backFocal = cameras.back.info.get(
+                            CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                    if (backFocal != null && backFocal.length > 0)
+                        wide.put("FocalLength", backFocal[0] * 0.6f);
+                }
             }
             lenses.put(ULTRA_WIDE, wide);
         }
@@ -867,6 +878,28 @@ final class CameraLink implements Closeable {
             }
         } catch (IOException | RuntimeException e) {
             Log.w("iDroidCamera", "cannot share camera diagnostic", e);
+        }
+    }
+
+    /** Copy a prepared camera file to Downloads so its device metadata can be checked on a PC. */
+    static void writePublicFile(Context context, File source, String name) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !source.isFile()) return;
+        try {
+            android.content.ContentValues values = new android.content.ContentValues();
+            values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name);
+            values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream");
+            values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
+                    android.os.Environment.DIRECTORY_DOWNLOADS + "/DSH-Go");
+            android.net.Uri uri = context.getContentResolver().insert(
+                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) return;
+            byte[] data = java.nio.file.Files.readAllBytes(source.toPath());
+            try (OutputStream out = context.getContentResolver().openOutputStream(uri)) {
+                if (out == null) return;
+                out.write(data);
+            }
+        } catch (IOException | RuntimeException e) {
+            Log.w("iDroidCamera", "cannot share " + name, e);
         }
     }
 
