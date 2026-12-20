@@ -254,7 +254,17 @@ final class CameraLink implements Closeable {
             else if (client.wide) request = Request.WIDE;
             else if (preferWide) request = Request.PREFER_WIDE;
             else request = backRequest(activity);
-            Source source = sources(activity, manager, request, client.sentCameraId).selected();
+            Source chosen = sources(activity, manager, request, client.sentCameraId).selected();
+            if (chosen == null && request == Request.TELEPHOTO) {
+                // Synthetic 2x telephoto from the camera inventory: no hardware tele is
+                // present, so use the logical rear camera at 2x for the CameraUI's 2x stop.
+                Source logical = sources(activity, manager, Request.INVENTORY,
+                        client.sentCameraId).wide;
+                if (logical != null && logical.zoom != null)
+                    chosen = new Source(logical.id, logical.info, logical.sizes, logical.still,
+                            2.0f, false);
+            }
+            final Source source = chosen;
             if (source != null) {
                 CameraCharacteristics info = source.info;
                 Integer mount = info.get(CameraCharacteristics.SENSOR_ORIENTATION);
@@ -870,14 +880,32 @@ final class CameraLink implements Closeable {
                 lenses.put(TELEPHOTO, tele);
             }
         }
+        if (cameras.tele == null && !noUltraWide && Device.current(context) == Device.PHONE
+                && cameras.back != null && cameras.wide != null && cameras.wide.zoom != null) {
+            // Apple's CameraUI only lays out its multi-lens zoom platter for a third zoom stop
+            // on this dual-camera iPhone14,7 identity. The logical rear camera already exposes
+            // a 2x crop, so advertise it as the familiar 2x digital tele stop instead of a
+            // missing hardware lens. Settings hides this synthetic entry; the iPhone camera
+            // gets the three-stop 0.5x/1x/2x control and CameraLink opens the logical camera
+            // at 2x for that stream.
+            JSONObject tele = lens(cameras.back);
+            float[] focal = cameras.back.info.get(
+                    CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+            if (focal != null && focal.length > 0) tele.put("FocalLength", focal[0] * 2.0f);
+            tele.put("DisplayZoom", 2.0);
+            tele.put("Synthetic", true);
+            lenses.put(TELEPHOTO, tele);
+        }
         return lenses;
     }
 
     /** The lenses an inventory actually detected, in the settings' order. */
     static java.util.Set<String> detectedLenses(JSONObject lenses) {
         java.util.Set<String> found = new java.util.LinkedHashSet<>();
-        for (String name : LENS_ORDER)
-            if (lenses.has(name)) found.add(name);
+        for (String name : LENS_ORDER) {
+            JSONObject lens = lenses.optJSONObject(name);
+            if (lens != null && !lens.optBoolean("Synthetic", false)) found.add(name);
+        }
         return found;
     }
 

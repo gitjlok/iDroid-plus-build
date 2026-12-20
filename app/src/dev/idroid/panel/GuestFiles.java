@@ -334,6 +334,15 @@ final class GuestFiles {
                 selected.put(name, lenses.get(name));
             }
             if (promoted != null) selected.put(CameraLink.BACK, lenses.get(promoted));
+            org.json.JSONObject syntheticTele = lenses.optJSONObject(CameraLink.TELEPHOTO);
+            if (syntheticTele != null && syntheticTele.optBoolean("Synthetic", false)
+                    && active.contains(CameraLink.ULTRA_WIDE)
+                    && selected.has(CameraLink.ULTRA_WIDE)) {
+                // CameraUI needs three rear zoom stops to lay out its 0.5x/1x/2x platter.
+                // This 2x is the logical camera's digital crop, not a real telephoto lens,
+                // so it is omitted from the Settings lens list but given to the guest.
+                selected.put(CameraLink.TELEPHOTO, syntheticTele);
+            }
             File inventory = new File(c.getFilesDir(), "camera-capabilities.json");
             android.util.AtomicFile file = new android.util.AtomicFile(inventory);
             FileOutputStream out = file.startWrite();
