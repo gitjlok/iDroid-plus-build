@@ -67,6 +67,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <ctime>
 #include <atomic>
 #include <condition_variable>
@@ -80,6 +81,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "reims_graphics_wire.h"
@@ -1169,10 +1171,12 @@ class Host {
           if (h.type == kPresentCopied) {
             {
               std::lock_guard<std::mutex> hold(present_lock_);
-              auto pending = copies_.find(h.seqno);
-              if (pending != copies_.end()) {
-                pending->second = CopyState::kDrawn;
-                copied = true;
+              for (auto& pending : copies_) {
+                if (pending.first == h.seqno) {
+                  pending.second = CopyState::kDrawn;
+                  copied = true;
+                  break;
+                }
               }
             }
             if (copied) flush_control();
@@ -3657,6 +3661,14 @@ class Host {
   // the device shows the present no sooner than a command buffer that signals it is submitted
   // to the GPU, or the event reaches it, or its timeout passes (RgfxPresentSurfaceWait).
   // `render_ms` is how long its render may take before the copy's own wait starts.
+  // The per-present tables are small and short-lived. Keep their entries in vectors that
+  // retain capacity across presents instead of allocating a map node on every frame.
+  template <typename T>
+  static size_t find_seq(const std::vector<std::pair<uint64_t, T>>& table, uint64_t seq) {
+    for (size_t i = 0; i < table.size(); ++i)
+      if (table[i].first == seq) return i;
+    return table.size();
+  }
   int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns,
                   uint64_t epoch, uint32_t swap, uint64_t not_before_ns, FrameTrace* frame = nullptr,
                   int render_ms = 0, const RgfxPresentSurfaceWait* signal = nullptr) {
@@ -3695,16 +3707,20 @@ class Host {
     // while the layer is hidden that drops it.
     display_out_->note_presented(swap, not_before_ns);
     const uint64_t seqno = stage.posted(post_present(surface, signal));
-    auto pending = copies_.emplace(seqno, CopyState::kPending).first;
+    if (find_seq(copies_, seqno) == copies_.size()) copies_.emplace_back(seqno, CopyState::kPending);
     const int drawn_ms = present_drawn_ms_ + render_ms;
-    copy_changed_.wait_for(hold, std::chrono::milliseconds(drawn_ms),
-                           [&] { return pending->second != CopyState::kPending; });
-    const CopyState state = pending->second;
+    copy_changed_.wait_for(hold, std::chrono::milliseconds(drawn_ms), [&] {
+      const size_t i = find_seq(copies_, seqno);
+      return i == copies_.size() || copies_[i].second != CopyState::kPending;
+    });
+    const size_t state_index = find_seq(copies_, seqno);
+    const CopyState state = state_index == copies_.size() ? CopyState::kPending : copies_[state_index].second;
     if (frame) {
       frame->mark(FrameTrace::Notified);
       frame->state = state == CopyState::kDrawn ? "drawn" : state == CopyState::kRefused ? "refused" : "pending";
     }
-    copies_.erase(pending);
+    if (state_index != copies_.size())
+      copies_.erase(copies_.begin() + static_cast<std::ptrdiff_t>(state_index));
     if (state == CopyState::kRefused) {
       display_out_->forget_presented(swap);
       return kIOReturnUnsupported;
@@ -3789,7 +3805,9 @@ class Host {
     const size_t size = signal ? sizeof message : cached ? RGFX_PRESENT_SURFACE_WAIT_OFFSET : sizeof message.show;
     post(ControlMessage{reinterpret_cast<const uint8_t*>(&message), size},
          0, nullptr, &seqno, [] { return false; });
-    presents_[seqno] = surface;
+    const size_t existing = find_seq(presents_, seqno);
+    if (existing == presents_.size()) presents_.emplace_back(seqno, surface);
+    else presents_[existing].second = surface;
     shown_surface_ = surface;
     shown_seqno_ = seqno;
     return seqno;
@@ -3798,23 +3816,25 @@ class Host {
   // The control ring's answer `seqno`, where it is a present's (the service thread).
   bool present_answered(uint64_t seqno, uint32_t status) {
     std::lock_guard<std::mutex> hold(present_lock_);
-    auto it = presents_.find(seqno);
-    if (it == presents_.end()) return false;
+    const size_t index = find_seq(presents_, seqno);
+    if (index == presents_.size()) return false;
+    const uint32_t surface = presents_[index].second;
     if (status == RGFX_STATUS_OK) {
       refused_surface_ = 0;
     } else {
       // A refused replacement leaves the previous surface on the display.
       if (seqno == shown_seqno_) shown_block_ = 0;
-      refused_surface_ = it->second;
-      if (auto pending = copies_.find(seqno); pending != copies_.end()) {
-        pending->second = CopyState::kRefused;
+      refused_surface_ = surface;
+      const size_t pending = find_seq(copies_, seqno);
+      if (pending != copies_.size()) {
+        copies_[pending].second = CopyState::kRefused;
         copy_changed_.notify_all();
       }
       if (++presents_refused_ <= 10 || presents_refused_ % 256 == 0)
-        say("the display: the present of surface %u was answered %u (%u so far)", it->second, status,
+        say("the display: the present of surface %u was answered %u (%u so far)", surface, status,
             presents_refused_);
     }
-    presents_.erase(it);
+    presents_.erase(presents_.begin() + static_cast<std::ptrdiff_t>(index));
     return true;
   }
 
@@ -3955,9 +3975,9 @@ class Host {
   std::atomic<uint64_t> hide_epoch_{0};  // advanced under present_lock_, sampled before waiting
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   std::condition_variable copy_changed_;
-  std::map<uint64_t, CopyState> copies_;  // one entry per caller waiting for its own draw
+  std::vector<std::pair<uint64_t, CopyState>> copies_;  // one entry per caller waiting for its own draw
   uint32_t present_ids_ = 0;
-  std::map<uint64_t, uint32_t> presents_;  // the presents not yet answered: seqno -> surface
+  std::vector<std::pair<uint64_t, uint32_t>> presents_;  // the presents not yet answered: seqno -> surface
   uint32_t refused_surface_ = 0;
   uint32_t shown_surface_ = 0;  // the last asked for, 0 for none
   uint64_t shown_seqno_ = 0;

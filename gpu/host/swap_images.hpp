@@ -71,7 +71,7 @@
 #include <cstdint>
 #include <deque>
 #include <iterator>
-#include <map>
+#include <vector>
 
 class SwapImages {
  public:
@@ -173,9 +173,18 @@ class FrameSwaps {
   // none), which is told of with no time, as each has to be: one with kAwaited frames after
   // it (the app shows none: its window is away).
   uint32_t sent(uint32_t seq, uint32_t swap, bool timed, uint64_t sent_ns = 0) {
-    frames_[seq] = {swap, timed, sent_ns};
+    bool existing = false;
+    for (Frame& frame : frames_) {
+      if (frame.seq != seq) continue;
+      frame.swap = swap;
+      frame.timed = timed;
+      frame.sent_ns = sent_ns;
+      existing = true;
+      break;
+    }
+    if (!existing) frames_.push_back({seq, swap, timed, sent_ns});
     if (frames_.size() <= kAwaited) return 0;
-    const uint32_t oldest = frames_.begin()->second.swap;
+    const uint32_t oldest = frames_.front().swap;
     frames_.erase(frames_.begin());
     return oldest;
   }
@@ -187,12 +196,14 @@ class FrameSwaps {
   uint32_t on_glass(uint32_t seq, bool* timed, uint64_t* sent_ns = nullptr) {
     if (sent_ns) *sent_ns = 0;
     *timed = false;
-    const auto it = frames_.find(seq);
-    if (it == frames_.end()) return 0;
-    const uint32_t swap = it->second.swap;
-    *timed = it->second.timed;
-    if (sent_ns && *timed) *sent_ns = it->second.sent_ns;
-    frames_.erase(frames_.begin(), std::next(it));
+    size_t index = 0;
+    while (index < frames_.size() && frames_[index].seq != seq) ++index;
+    if (index == frames_.size()) return 0;
+    const Frame& frame = frames_[index];
+    const uint32_t swap = frame.swap;
+    *timed = frame.timed;
+    if (sent_ns && *timed) *sent_ns = frame.sent_ns;
+    frames_.erase(frames_.begin(), frames_.begin() + static_cast<std::ptrdiff_t>(index + 1));
     return swap;
   }
 
@@ -204,6 +215,7 @@ class FrameSwaps {
 
  private:
   struct Frame {
+    uint32_t seq;
     uint32_t swap;
     bool timed;
     uint64_t sent_ns;
@@ -211,5 +223,5 @@ class FrameSwaps {
   // The app says a frame is on the glass a refresh or two after it took it: some three frames
   // wait at 120 Hz.
   static constexpr size_t kAwaited = 8;
-  std::map<uint32_t, Frame> frames_;  // by the frame's sequence
+  std::vector<Frame> frames_;  // the frames sent, in their order (by sequence)
 };
