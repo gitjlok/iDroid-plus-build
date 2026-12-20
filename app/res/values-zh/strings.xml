@@ -244,6 +244,14 @@
     <string name="camera_permission_off">请在 Android 的 iDroid 应用设置中允许使用相机。</string>
     <string name="camera_wide">优先使用超广角</string>
     <string name="camera_wide_detail">下次打开 iPhone 后置相机时使用最广视角。iOS 中的变焦标签保持不变。</string>
+    <string name="camera_lenses">启用的 iOS 摄像头</string>
+    <string name="camera_lenses_detail">只有勾选的镜头会提供给 iOS。下次启动 iOS 时生效。</string>
+    <string name="camera_lens_back">主摄</string>
+    <string name="camera_lens_front">前摄</string>
+    <string name="camera_lens_ultra">超广角</string>
+    <string name="camera_lens_tele">长焦</string>
+    <string name="camera_lens_back_required">iOS 必需，不能关闭</string>
+    <string name="camera_lenses_applied">摄像头设置已保存。下次启动 iOS 时生效。</string>
     <string name="settings_pip">画中画</string>
     <string name="settings_pip_on">返回安卓桌面时，在小窗中显示 %1$s</string>
     <string name="stop_on_remove">划掉任务时关闭 iOS</string>

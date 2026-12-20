@@ -15,7 +15,9 @@ import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -302,21 +304,32 @@ final class GuestFiles {
         File staging = new File(c.getFilesDir(), "camera-provider");
         if (copyCached(c, "assets/camera/", staging) == 0) return;
         try {
-            // With a "Back Ultra Wide Camera": the back camera at its widest zoom (0.6x on a Galaxy S24 Ultra).
+            // "Back Ultra Wide Camera" is the back camera at its widest zoom (0.6x on a Galaxy
+            // S24 Ultra) or a dedicated sensor; the telephoto is always the longer sensor, which
+            // is its own camera id or the logical camera's zoom ratio. The selection only
+            // advertises the lenses Android detected and the user left enabled.
             org.json.JSONObject lenses = CameraLink.capabilities(c);
-            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit()
-                    .putBoolean(CameraLink.HAS_WIDE, lenses.has(CameraLink.ULTRA_WIDE)).apply();
+            Set<String> detected = CameraLink.detectedLenses(lenses);
+            Set<String> active = CameraLink.enabledLenses(c, detected);
+            android.content.SharedPreferences.Editor prefs =
+                    c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit();
+            prefs.putStringSet(CameraLink.DETECTED_LENSES, new HashSet<>(detected));
+            prefs.putBoolean(CameraLink.HAS_WIDE, active.contains(CameraLink.ULTRA_WIDE));
+            prefs.apply();
+            org.json.JSONObject selected = new org.json.JSONObject();
+            for (String name : CameraLink.LENS_ORDER)
+                if (active.contains(name)) selected.put(name, lenses.get(name));
             File inventory = new File(c.getFilesDir(), "camera-capabilities.json");
             android.util.AtomicFile file = new android.util.AtomicFile(inventory);
             FileOutputStream out = file.startWrite();
             try {
-                out.write(lenses.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                out.write(selected.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
                 file.finishWrite(out);
             } catch (IOException e) {
                 file.failWrite(out);
                 throw e;
             }
-            if (lenses.length() == 0) return;
+            if (selected.length() == 0) return;
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
             Process p = new ProcessBuilder(fwprep.getPath(), "camera", root.getPath(),
                     new File(staging, "ISP.mediacapture").getPath(), inventory.getPath())
@@ -331,6 +344,17 @@ final class GuestFiles {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    /** Re-applies the lens choice to the installed root; call on a worker thread. */
+    static void applyCamera(Context c) {
+        if (Device.current(c) != Device.PHONE) return;
+        android.content.SharedPreferences prefs =
+                c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        if (!prefs.getBoolean(CameraLink.ENABLED, true)) return;
+        File root = new File(Kernel.home(c), "root");
+        if (!new File(root, "sbin/launchd").isFile()) return;
+        camera(c, root);
     }
 
     /**

@@ -145,11 +145,25 @@ static void test_zero_timestamps(void) {
   stream_dispose(stream);
 }
 
+// The provider publishes the telephoto stream under the same mapping the guest profile writes.
+static void test_lens_routing(void) {
+  assert(strcmp(camera_device_path(5), "/dev/idroid-camera-stream") == 0);
+  assert(strcmp(camera_device_path(6), "/dev/idroid-camera-ultrawide-stream") == 0);
+  assert(strcmp(camera_device_path(7), "/dev/idroid-camera-front-stream") == 0);
+  assert(strcmp(camera_device_path(9), "/dev/idroid-camera-telephoto-stream") == 0);
+  assert(camera_device_path(8) == NULL);
+  assert([camera_port_type(5) isEqualToString:@"PortTypeBack"]);
+  assert([camera_port_type(6) isEqualToString:@"PortTypeBackSuperWide"]);
+  assert([camera_port_type(7) isEqualToString:@"PortTypeFront"]);
+  assert([camera_port_type(9) isEqualToString:@"PortTypeBackTelephoto"]);
+}
+
 int main(void) {
   @autoreleasepool {
     test_dynamic_outputs();
     test_zero_timestamps();
     test_zero_timestamps();  // A fresh stream starts its own source-frame clock.
+    test_lens_routing();
     puts("camera timestamps: existing NV12 outputs, zero and nonzero source times, reopen: OK");
   }
 }

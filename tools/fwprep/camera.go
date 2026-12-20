@@ -31,6 +31,9 @@ const padCameraProfile = "System/Library/PrivateFrameworks/CMCapture.framework/J
 // ratio (the app's CameraLink.widestZoom); its D27 device is the profile's ultra wide one.
 const ultraWideCamera = "Back Ultra Wide Camera"
 
+// The longest rear lens, which D27's profile names when the firmware has a dedicated telephoto.
+const telephotoCamera = "Back Telephoto Camera"
+
 // An iPad's only front camera (Center Stage), which becomes the "Front Camera".
 const padFrontCamera = "Front Ultra Wide Camera"
 
@@ -41,19 +44,24 @@ var cameraLensKinds = map[string]struct {
 	"Back Camera":   {5, "PortTypeBack"},
 	ultraWideCamera: {6, "PortTypeBackSuperWide"},
 	"Front Camera":  {7, "PortTypeFront"},
+	telephotoCamera: {9, "PortTypeBackTelephoto"},
 }
 
 // profileLensName is the inventory's name of the D27 profile device `unique`, or "" for none: the
 // wide lenses by their own names, and the ultra wide one by any name that says so.
 func profileLensName(unique string) string {
 	switch unique {
-	case "Back Camera", "Front Camera", ultraWideCamera:
+	case "Back Camera", "Front Camera", ultraWideCamera, telephotoCamera:
 		return unique
 	}
 	folded := strings.ToLower(strings.ReplaceAll(unique, " ", ""))
 	if strings.HasPrefix(folded, "back") && (strings.Contains(folded, "ultrawide") || strings.Contains(folded, "superwide")) &&
 		!strings.Contains(folded, "dual") && !strings.Contains(folded, "triple") {
 		return ultraWideCamera
+	}
+	if strings.HasPrefix(folded, "back") && strings.Contains(folded, "telephoto") &&
+		!strings.Contains(folded, "dual") && !strings.Contains(folded, "triple") {
+		return telephotoCamera
 	}
 	return ""
 }
@@ -146,6 +154,9 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 	seen := map[string]bool{}
 	// The back camera's preset names, which the ultra wide device takes where it has none.
 	backPresets := map[string]any{}
+	// A pristine back-camera entry. The telephoto clone is made before any device is changed,
+	// and deep-copied, so its MultiStream maps cannot alias the back camera's.
+	var backTemplate map[string]any
 	hasFront := false
 	for _, entry := range devices {
 		device, _ := entry.(map[string]any)
@@ -153,9 +164,22 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 		case "Back Camera":
 			multi, _ := device["MultiStream"].(map[string]any)
 			backPresets, _ = multi["AVCaptureSessionPresets"].(map[string]any)
+			if backTemplate == nil {
+				backTemplate = cloneCameraMap(device)
+			}
 		case "Front Camera":
 			hasFront = true
 		}
+	}
+	// A firmware profile may have no dedicated telephoto device (the D27 profile otherwise
+	// has only back, front and ultra wide). Clone the back device only when the inventory
+	// includes a telephoto lens: that lens is detected by Android and selected by the user.
+	// Without a back template the telephoto is optional and is left out below.
+	if _, wanted := lenses[telephotoCamera]; wanted && backTemplate != nil && !profileHasLens(devices, telephotoCamera) {
+		tele := cloneCameraMap(backTemplate)
+		tele["uniqueName"] = telephotoCamera
+		stripCameraFlashKeys(tele)
+		devices = append(devices, tele)
 	}
 	for _, entry := range devices {
 		device, _ := entry.(map[string]any)
@@ -176,16 +200,17 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 		seen[name] = true
 		multi, _ := device["MultiStream"].(map[string]any)
 		presets, _ := multi["AVCaptureSessionPresets"].(map[string]any)
-		if len(presets) == 0 && name == ultraWideCamera {
+		if len(presets) == 0 && (name == ultraWideCamera || name == telephotoCamera) {
 			// D27's ultra wide device has no presets of its own (an S24 Ultra's firmware): it
-			// takes the back camera's names, each set to this lens's own format below.
+			// takes the back camera's names, each set to this lens's own format below. A
+			// telephoto device in the profile, or its clone, can need the same treatment.
 			presets = map[string]any{}
 			for p := range backPresets {
 				presets[p] = map[string]any{}
 			}
 		}
 		if len(presets) == 0 {
-			if name == ultraWideCamera { // optional: only this lens is left out
+			if name == ultraWideCamera || name == telephotoCamera { // optional: only this lens is left out
 				fmt.Fprintf(os.Stderr, "camera: %s has no D27 session presets; left out\n", name)
 				delete(seen, name)
 				continue
@@ -249,6 +274,10 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 		fmt.Fprintf(os.Stderr, "camera: the D27 profile has no ultra wide device; %s left out\n", ultraWideCamera)
 		want--
 	}
+	if _, tele := lenses[telephotoCamera]; tele && !seen[telephotoCamera] {
+		fmt.Fprintf(os.Stderr, "camera: the D27 profile has no telephoto device; %s left out\n", telephotoCamera)
+		want--
+	}
 	if len(active) == 0 || len(active) != want {
 		return nil, fmt.Errorf("no matching D27 profile for the available lenses")
 	}
@@ -281,6 +310,72 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 		}
 	}
 	return plist.Marshal(profile, plist.BinaryFormat)
+}
+
+// profileHasLens reports whether any profile device already names the inventory lens.
+func profileHasLens(devices []any, lens string) bool {
+	for _, entry := range devices {
+		device, _ := entry.(map[string]any)
+		unique, _ := device["uniqueName"].(string)
+		if profileLensName(unique) == lens {
+			return true
+		}
+	}
+	return false
+}
+
+// cloneCameraMap deep-copies a plist device so the clone's nested MultiStream and presets do
+// not alias the back camera's when one of them is rewritten.
+func cloneCameraMap(src map[string]any) map[string]any {
+	out := make(map[string]any, len(src))
+	for key, value := range src {
+		out[key] = cloneCameraValue(value)
+	}
+	return out
+}
+
+func cloneCameraValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		return cloneCameraMap(v)
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = cloneCameraValue(item)
+		}
+		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(v))
+		for i, item := range v {
+			out[i] = cloneCameraMap(item)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+// A telephoto clone must not claim the back camera's flash. The profile can carry the flag at
+// several nesting levels, so remove every key whose name names it.
+func stripCameraFlashKeys(value any) {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, child := range v {
+			if strings.Contains(strings.ToLower(key), "flash") {
+				delete(v, key)
+				continue
+			}
+			stripCameraFlashKeys(child)
+		}
+	case []any:
+		for _, child := range v {
+			stripCameraFlashKeys(child)
+		}
+	case []map[string]any:
+		for _, child := range v {
+			stripCameraFlashKeys(child)
+		}
+	}
 }
 
 func writeCameraFile(path string, data []byte) error {

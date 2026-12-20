@@ -174,7 +174,7 @@ func TestCameraUltraWide(t *testing.T) {
 	if _, err := plist.Unmarshal(out, &two); err != nil || len(two.AVCaptureDevices) != 2 {
 		t.Fatalf("without the device: %d devices, error %v", len(two.AVCaptureDevices), err)
 	}
-	for name, want := range map[string]string{"Back SuperWide Camera": ultraWideCamera, "Back Dual Wide Camera": "", "Back Triple Camera": "", "Front Camera": "Front Camera"} {
+	for name, want := range map[string]string{"Back SuperWide Camera": ultraWideCamera, "Back Dual Wide Camera": "", "Back Triple Camera": "", "Back Telephoto Camera": telephotoCamera, "Back Dual Telephoto Camera": "", "Front Camera": "Front Camera"} {
 		if got := profileLensName(name); got != want {
 			t.Errorf("profileLensName(%q) = %q, want %q", name, got, want)
 		}
@@ -220,6 +220,99 @@ func TestCameraUltraWideWithoutPresets(t *testing.T) {
 		if _, ok := presets["Photo"]; !ok || len(presets) != 3 {
 			t.Fatalf("ultra wide presets = %v", presets)
 		}
+	}
+}
+
+// A D27 profile without a telephoto device gets a deep-copied back device only when Android
+// detected a telephoto and the user enabled it; the clone must not inherit the back flash.
+func TestCameraTelephoto(t *testing.T) {
+	presets := func() map[string]any {
+		return map[string]any{"AVCaptureSessionPresets": map[string]any{
+			"Common": map[string]any{}, "Photo": map[string]any{}, "High": map[string]any{}}}
+	}
+	device := func(name string) map[string]any {
+		return map[string]any{"uniqueName": name, "MultiStream": presets()}
+	}
+	back := device("Back Camera")
+	back["hasFlash"] = true
+	back["Flash"] = map[string]any{"Mode": 1}
+	front := device("Front Camera")
+	build := func(lenses map[string]cameraLens, devices ...any) []map[string]any {
+		t.Helper()
+		source, err := plist.Marshal(map[string]any{"AVCaptureDevices": devices}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := configureCameraProfile(source, lenses)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct{ AVCaptureDevices []map[string]any }
+		if _, err := plist.Unmarshal(out, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got.AVCaptureDevices
+	}
+	lenses := map[string]cameraLens{
+		"Back Camera":   {Width: 4096, Height: 3072},
+		"Front Camera":  {Width: 3264, Height: 2448},
+		telephotoCamera: {Width: 1920, Height: 1080},
+	}
+	got := build(lenses, back, front)
+	if len(got) != 3 {
+		t.Fatalf("%d devices, want 3", len(got))
+	}
+	var backDev, teleDev map[string]any
+	for _, d := range got {
+		switch d["uniqueName"] {
+		case "Back Camera":
+			backDev = d
+		case telephotoCamera:
+			teleDev = d
+		}
+	}
+	if backDev == nil || teleDev == nil {
+		t.Fatalf("back/telephoto missing: %v", got)
+	}
+	if teleDev["iDroidStream"] != uint64(9) || teleDev["iDroidPortType"] != "PortTypeBackTelephoto" {
+		t.Fatalf("telephoto device = %v", teleDev)
+	}
+	if _, ok := teleDev["hasFlash"]; ok {
+		t.Fatal("telephoto clone kept hasFlash")
+	}
+	if _, ok := teleDev["Flash"]; ok {
+		t.Fatal("telephoto clone kept Flash")
+	}
+	photoFormat := func(d map[string]any) any {
+		multi, _ := d["MultiStream"].(map[string]any)
+		presets, _ := multi["AVCaptureSessionPresets"].(map[string]any)
+		photo, _ := presets["Photo"].(map[string]any)
+		return photo["DeviceFormat"]
+	}
+	if photoFormat(backDev) != "4096x3072" || photoFormat(teleDev) != "1920x1080" {
+		t.Fatalf("formats back=%v tele=%v", photoFormat(backDev), photoFormat(teleDev))
+	}
+
+	// An existing telephoto device is used as-is, not cloned or duplicated.
+	existing := build(lenses, back, device(telephotoCamera), front)
+	count := 0
+	for _, d := range existing {
+		if d["uniqueName"] == telephotoCamera {
+			count++
+			if d["iDroidStream"] != uint64(9) {
+				t.Fatalf("existing telephoto stream = %v", d["iDroidStream"])
+			}
+		}
+	}
+	if count != 1 || len(existing) != 3 {
+		t.Fatalf("existing telephoto devices = %d, total %d", count, len(existing))
+	}
+
+	// The telephoto is off by default: an inventory without it does not advertise a profile tele.
+	withoutTele := map[string]cameraLens{"Back Camera": lenses["Back Camera"], "Front Camera": lenses["Front Camera"]}
+	defaults := build(withoutTele, back, device(telephotoCamera), front)
+	if len(defaults) != 2 {
+		t.Fatalf("default inventory kept telephoto: %d devices", len(defaults))
 	}
 }
 

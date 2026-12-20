@@ -752,6 +752,7 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.net_check) summaryRes = R.string.net_check_detail;
         else if (titleRes == R.string.settings_camera) summaryRes = R.string.settings_camera_detail;
         else if (titleRes == R.string.camera_wide) summaryRes = R.string.camera_wide_detail;
+        else if (titleRes == R.string.camera_lenses) summaryRes = R.string.camera_lenses_detail;
         else if (titleRes == R.string.settings_beta) summaryRes = R.string.settings_beta_detail;
         else if (titleRes == R.string.settings_performance) summaryRes = R.string.settings_performance_detail;
         else if (titleRes == R.string.settings_feedback) summaryRes = R.string.settings_feedback_detail;
@@ -1105,6 +1106,13 @@ public final class SettingsActivity extends Activity {
                 if (prefs.getBoolean(CameraLink.HAS_WIDE, false)) {
                     indexSetting(R.string.camera_wide,
                             "wide angle lens ultrawide 广角 超广角 镜头", Page.HARDWARE,
+                            R.drawable.ic_ui_home_hardware, blue);
+                }
+                if (prefs.getBoolean(CameraLink.ENABLED, true) &&
+                        prefs.getStringSet(CameraLink.DETECTED_LENSES,
+                                java.util.Collections.emptySet()).size() >= 2) {
+                    indexSetting(R.string.camera_lenses,
+                            "camera lenses telephoto ultra wide 摄像头 镜头 长焦 超广角", Page.HARDWARE,
                             R.drawable.ic_ui_home_hardware, blue);
                 }
                 indexSetting(R.string.mic_input,
@@ -1646,11 +1654,19 @@ public final class SettingsActivity extends Activity {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             ui.switchRow(g, getString(R.string.settings_camera), getString(R.string.settings_camera_detail),
                     prefs.getBoolean(CameraLink.ENABLED, true),
-                    (button, checked) -> prefs.edit().putBoolean(CameraLink.ENABLED, checked).apply());
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(CameraLink.ENABLED, checked).apply();
+                        button.post(this::render);
+                    });
             if (prefs.getBoolean(CameraLink.HAS_WIDE, false))
                 ui.switchRow(g, getString(R.string.camera_wide), getString(R.string.camera_wide_detail),
                         prefs.getBoolean(CameraLink.PREFER_WIDE, false),
                         (button, checked) -> prefs.edit().putBoolean(CameraLink.PREFER_WIDE, checked).apply());
+            if (prefs.getBoolean(CameraLink.ENABLED, true) &&
+                    prefs.getStringSet(CameraLink.DETECTED_LENSES,
+                            java.util.Collections.emptySet()).size() >= 2)
+                row(g, getString(R.string.camera_lenses), getString(R.string.camera_lenses_detail),
+                        v -> chooseCameraLenses());
             boolean optedIn = MicLink.optedIn(this);
             micEnabled = MicLink.enabled(this);
             ui.switchRow(g, getString(R.string.mic_input),
@@ -1692,6 +1708,67 @@ public final class SettingsActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 37) {
             lanDetail = row(g, getString(R.string.net_lan), getString(lanSummary()), v -> manageLan());
         }
+    }
+
+    private int cameraLensLabel(String name) {
+        if (name.equals(CameraLink.BACK)) return R.string.camera_lens_back;
+        if (name.equals(CameraLink.FRONT)) return R.string.camera_lens_front;
+        if (name.equals(CameraLink.ULTRA_WIDE)) return R.string.camera_lens_ultra;
+        if (name.equals(CameraLink.TELEPHOTO)) return R.string.camera_lens_tele;
+        throw new IllegalArgumentException("unknown camera lens " + name);
+    }
+
+    private void chooseCameraLenses() {
+        android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+        java.util.Set<String> detected = new java.util.HashSet<>(
+                prefs.getStringSet(CameraLink.DETECTED_LENSES,
+                        java.util.Collections.emptySet()));
+        if (detected.size() < 2) return;
+        java.util.Set<String> selected = new java.util.HashSet<>(
+                CameraLink.enabledLenses(this, detected));
+        final java.util.Set<String> before = new java.util.HashSet<>(selected);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(20);
+        content.setPadding(pad, dp(4), pad, 0);
+        for (String name : CameraLink.LENS_ORDER) {
+            if (!detected.contains(name)) continue;
+            android.widget.Switch toggle = new android.widget.Switch(this);
+            toggle.setChecked(selected.contains(name));
+            int label = cameraLensLabel(name);
+            if (name.equals(CameraLink.BACK)) {
+                toggle.setEnabled(false);
+                ui.controlRow(content, getString(label), getString(R.string.camera_lens_back_required),
+                        toggle, null);
+            } else {
+                toggle.setOnCheckedChangeListener((button, checked) -> {
+                    if (checked) selected.add(name);
+                    else selected.remove(name);
+                });
+                ui.controlRow(content, getString(label), null, toggle, v -> toggle.toggle());
+            }
+        }
+        Dialogs.builder(this)
+                .setTitle(R.string.camera_lenses)
+                .setMessage(R.string.camera_lenses_detail)
+                .setView(content)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
+                    if (selected.equals(before)) return;
+                    prefs.edit().putStringSet(CameraLink.LENSES,
+                            new java.util.HashSet<>(selected)).apply();
+                    android.content.Context app = getApplicationContext();
+                    new Thread(() -> {
+                        GuestFiles.applyCamera(app);
+                        runOnUiThread(() -> {
+                            android.widget.Toast.makeText(this,
+                                    getString(R.string.camera_lenses_applied),
+                                    android.widget.Toast.LENGTH_SHORT).show();
+                            render();
+                        });
+                    }, "camera-lenses").start();
+                })
+                .show();
     }
 
     private void language() {

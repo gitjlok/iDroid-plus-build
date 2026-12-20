@@ -10,8 +10,11 @@ public final class CameraSelectionTest {
         for (String id : ids) {
             boolean front = id.startsWith("front");
             boolean wide = id.contains("wide");
-            if (!cameras.needs(front, wide) || id.endsWith("unusable")) continue;
-            cameras.add(id, front, wide);
+            boolean tele = id.contains("tele");
+            boolean back = !front && !id.startsWith("ultra") && !id.startsWith("tele")
+                    && (id.startsWith("back") || id.startsWith("wide"));
+            if (!cameras.needs(front, back, wide, tele) || id.endsWith("unusable")) continue;
+            cameras.add(id, front, back, wide, tele);
             if (cameras.complete()) break;
         }
         return cameras;
@@ -36,5 +39,16 @@ public final class CameraSelectionTest {
             throw new AssertionError("no rear ultra wide");
         if (!"back".equals(scan(Request.PREFER_WIDE, ordinary).selected()))
             throw new AssertionError("stale preference must fall back to ordinary rear camera");
+
+        CameraSelection<String> tele = scan(Request.INVENTORY, "front", "back", "wide", "tele");
+        if (!"tele".equals(tele.tele) || !"tele".equals(scan(Request.TELEPHOTO, "back", "tele").selected()))
+            throw new AssertionError("a later telephoto camera must be found");
+        String[] logicalTele = {"back", "wide", "back-tele"};
+        if (!"back-tele".equals(scan(Request.TELEPHOTO, logicalTele).selected()))
+            throw new AssertionError("a logical camera may serve the telephoto role");
+        if (scan(Request.TELEPHOTO, "back", "front").selected() != null)
+            throw new AssertionError("no telephoto camera must not fall back to the wide or front camera");
+        if (!"back".equals(scan(Request.BACK, "front", "back", "tele").selected()))
+            throw new AssertionError("a telephoto-only camera must not replace the back camera");
     }
 }

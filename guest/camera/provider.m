@@ -57,8 +57,9 @@ struct StreamState {
   bool outputsChanged;
   int width, height;
   bool front;
-  /* The kernel device the stream opens (its byte to the app: 5 back, 6 ultra wide, 7 front),
-     the Fig port type and the profile's uniqueName (fwprep's iDroidStream, iDroidPortType). */
+  /* The kernel device the stream opens (its byte to the app: 5 back, 6 ultra wide, 7 front,
+     9 telephoto), the Fig port type and the profile's uniqueName (fwprep's iDroidStream,
+     iDroidPortType). */
   const char *device;
   CFStringRef port;
   CFStringRef unique;
@@ -788,6 +789,25 @@ static const struct Base dev_base = {.version = 1,
                                      .invalidate = stop,
                                      .finalize = dispose};
 static const struct Table dev_table = {NULL, &dev_base, device_methods};
+/* The kernel device each stream byte opens, or NULL for a byte with no lens (an encoder). */
+static const char *camera_device_path(int kind) {
+  switch (kind) {
+    case 5: return "/dev/idroid-camera-stream";
+    case 6: return "/dev/idroid-camera-ultrawide-stream";
+    case 7: return "/dev/idroid-camera-front-stream";
+    case 9: return "/dev/idroid-camera-telephoto-stream";
+    default: return NULL;
+  }
+}
+/* The Fig port type a stream answers when the profile names none (fwprep writes it). */
+static NSString *camera_port_type(int kind) {
+  switch (kind) {
+    case 7: return @"PortTypeFront";
+    case 6: return @"PortTypeBackSuperWide";
+    case 9: return @"PortTypeBackTelephoto";
+    default: return @"PortTypeBack";
+  }
+}
 int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
                            CFTypeRef *out) {
   (void)deviceID;
@@ -802,14 +822,11 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     int kind = [device[@"iDroidStream"] intValue];
     if (!kind && [name isEqualToString:@"Front Camera"]) kind = 7;
     if (!kind && [name isEqualToString:@"Back Camera"]) kind = 5;
-    const char *path = kind == 5 ? "/dev/idroid-camera-stream"
-                     : kind == 6 ? "/dev/idroid-camera-ultrawide-stream"
-                     : kind == 7 ? "/dev/idroid-camera-front-stream" : NULL;
+    const char *path = camera_device_path(kind);
     if (!path) continue;
     BOOL front = kind == 7;
     NSString *port = device[@"iDroidPortType"];
-    if (![port isKindOfClass:[NSString class]])
-      port = front ? @"PortTypeFront" : kind == 6 ? @"PortTypeBackSuperWide" : @"PortTypeBack";
+    if (![port isKindOfClass:[NSString class]]) port = camera_port_type(kind);
     NSDictionary *formats = device[@"MultiStream"][@"FigCaptureStreamFormats"];
     // Prepared profiles have one physical stream format per wide-angle lens.
     NSDictionary *format = formats.count == 1 ? [formats allValues].firstObject : nil;
