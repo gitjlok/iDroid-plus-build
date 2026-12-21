@@ -13,6 +13,7 @@
 ## 已完成
 
 - [x] 同步上游 `tiann/iDroid` 最新主线（v0.10 之后更新），保留 fork 的国产手机刷新率、包名与启动优化
+- [x] 再次同步上游 `tiann/iDroid` 主线至 `60710777`（合并提交 `e1dd63a3`）：视频 NV12 原生检测与全范围/P010 直通打包、`locationd` 停止 1 Hz 模拟定位重放、reims-vgpu 测试补丁与 `kqrearm` ABI 测试，保留本仓 `AvcProtocol` 定长时间戳与 `VideoFrames` Aerial 缩放路径
 - [x] 项目更名为 `iDroid+ 0.10`，文档与说明改为纯中文
 - [x] 已使用原版一致签名的密钥完成并发布 `v0.10` APK（对应提交 `741c097`）
 - [x] 已构建并发布 `v0.10.2` APK（versionCode 989，新增系统原生灵动岛与 Sileo 运行时优化，SHA-256 `bc1f18647d7b09e08180ee2709c5b87cbe01ca6772bad69e0fa147d0e95bcf37`），已在 GitHub Release 标明新增灵动岛
@@ -72,7 +73,7 @@
 ## 每轮固定验证项
 
 - 使用 Android SDK、隐藏 API 桩与运行时库完整编译 `app/src` 全部 Java 源码
-- 使用 NDK 编译 `app/jni/display.c`
+- 使用 NDK 编译 `app/jni/display.c` 与 `app/jni/video.c`
 - 构建 `ikernel`（`build/kernel-check` 与 `build/android`）
 - 运行 Java 主机测试集与 Python 主机测试、翻译测试
 - 更新 `OPTIMIZATIONS.md` 与本清单，提交并推送到 `origin main`
@@ -123,3 +124,4 @@
 - 2026-12-18：继续修复 Siri 语音唤醒并补 SEP 持久化：`fwprep` 裁剪版本升至 `p1-2-v35`，`com.apple.corespeechd` 保留完整固件 launchd 定义（`RunAtLoad`/`KeepAlive`/`LaunchEvents`），`com.apple.sirittsd` 保持按需；新增从系统卷模板播种预装 VoiceTrigger/SpeakerRecognition/SpeechEndpoint 资产到数据卷 `System/Library/AssetsV2`（幂等、不覆盖已有目录），`fwprep data` 与每次 `fwprep job` 均会执行；AppleKeyStore selector 15 旧密码验证失败时也落盘 `IDKBAG02` 失败计数/退避。验证：`tools/fwprep` 全量 Go 测试通过；`septest` 241 项、`akstest` 134 项、`acmtest` 17 项、`iokittest` 357 项（aarch64 交叉构建 + qemu）全部通过。
 - 2026-12-18：修复 Siri 语音唤醒：`fwprep` 启动项裁剪重新按需启用 `com.apple.corespeechd`（保留 `RunAtLoad` 使“Hey Siri”监听随开机就绪）与 `com.apple.sirittsd`，裁剪版本升至 `p1-2-v34`，旧根自动从 `disabled.plist` 清理；新增 `TestSiriVoiceWakeDaemons`。验证：`tools/fwprep` 全量 Go 测试通过（`idroid/tools/fwprep` 与 `aea`）。
 - 2026-12-18：Siri 语音唤醒继续完善（`fwprep` 裁剪版本 `p1-2-v36`，`com.apple.siriappintentsd` 改为按需恢复并清理旧根禁用覆盖，更新 CoreSpeech 注释）；ref-key ACL 增加 `cpo:"DevicePasscode"` 策略并补 `akstest`（143 项）；SEP 状态原子写入补父目录 `fsync`；修复 `test_host_wrapper` 期望顺序缺少 `septest` 的问题使 PR hygiene 自测 34 项通过，为合并入 APK 做准备。验证：`tools/fwprep` 全量 Go 测试通过；`septest` 241 项、`akstest` 143 项、`acmtest` 17 项、`iokittest` 357 项（aarch64 交叉构建 + qemu）全部通过；`scripts` 自测 34 项通过。
+- 2026-12-21：同步上游 `tiann/iDroid` 主线至 `60710777`（合并提交 `e1dd63a3`，共 4 个提交）：视频 NV12 检测改单次原生 `sameBytes` 比较并新增 `packNative` 直通全范围与 P010 输出（#3889）、`locationd` 停止 1 Hz 模拟定位重放（#3899）、reims-vgpu 系列补壳与队列测试的单采样 2D 渲染附件建模（#3903）、新增 `kqrearm` ABI 测试（#3897）；自动合并保留本仓 `AvcProtocol` 定长 `long` 时间戳配对与 `VideoFrames` Aerial `scale` 路径。验证：Java 全量编译与主机测试通过（`JAVA_TESTS_OK`），`display.c` 与 `video.c` NDK 编译无警告，`build/kernel-check` 与 `build/android` 两套 ikernel 构建通过，Python 主机测试与合并前完全一致（13 项既有环境性失败，无新增），GPU 帧率 18 项通过（1 项设备测试跳过），翻译测试 15 项与翻译资源检查通过，`reims-vgpu` 补丁系列校验匹配，`scripts/test-host.sh build` 通过；`metal2vulkan` 工作副本损坏与 ABI/真机项为既有环境限制，本轮未动。

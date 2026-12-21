@@ -6,7 +6,7 @@
 
 ## 版本与适配说明
 
-- 当前分支已同步上游 iDroid v0.11.0 标签 `4dd8a9a` 并合入其后 `main` 的全部更新（至 `225b97c`，含 #3645 GPU 宿主 socket 隔离、#3644 Vulkan 管线缓存、spaceattributiond 存储指标、PACGA 线程密钥、PanVK AFBC 禁用、触控笔路径与 9 轴指南针等），同时保留本项目原有的 SEP/SEP 封包 AKS、Siri 语音唤醒、固定刷新率与国产手机优化。
+- 当前分支已同步上游 iDroid v0.11.0 标签 `4dd8a9a` 并合入其后 `main` 的全部更新（至 `225b97c`，含 #3645 GPU 宿主 socket 隔离、#3644 Vulkan 管线缓存、spaceattributiond 存储指标、PACGA 线程密钥、PanVK AFBC 禁用、触控笔路径与 9 轴指南针等），2026-12-21 又合并其后的 4 个提交至 `60710777`，同时保留本项目原有的 SEP/SEP 封包 AKS、Siri 语音唤醒、固定刷新率与国产手机优化。
 - 已使用与原版一致的签名和包名构建 `v0.11.0` APK：`iDroid-plus-0.11.0-main-225b97c.apk`（versionCode 1265，SHA-256：`15736d80b477f87b8ec1d781fe3f19af9682c047ea107130ee947fe71fac6163`）；此前 `iDroid-plus-0.11.0-main-e74136f.apk`（1263）、`v0.11.0`（1262，SHA-256：`62e2a39cf008311dfa03fa4deae3e1a60567ad21410f4b50bcb08406020c63f9`）、`v0.10.4`（修复相机取景器黑屏）与 `v0.10.3`（versionCode 990）。1265 修复了 1264 中 `libgpuhost.so` RUNPATH 被写成字面 `\$ORIGIN`（本地 NDK wrapper 对 clang `-###` 输出的 `shlex` 解析未还原 `\$` 转义）导致 GPU 检测启动即失败且不记录详情的问题；检测详情现同时保留 linker 与崩溃行。
 - 找回 0.11 合并时被上游实现覆盖而丢失的 iDroid+ 性能优化并重新构建：`display.c` 的 FrameRelease/Shown 回调对象池与 `g_frames`/`g_layer_shown` 原子访问；gpu-host 控制环的 `reply_arena` 回复 arena、小完成消息内联、`pending_replies`/`deferred_logs`/记录缓冲跨中断复用；`gpu_perf.hpp` 的 `/proc`、`/sys` 栈缓冲直读（免 stdio/临时字符串）；`display_out.hpp` 的 held 固定槽数组与 sent 向量（免 map/set 每帧节点分配）；`PanelView` 触控姿态矩阵复用、光标绘制 RectF/Paint 复用与状态详情 `StaticLayout` 缓存。上游 0.11 中同类或更强的实现（Look 逐字段差异下发、PanelOutput 批量直写、poll 栈数组、`PROC_PIDLISTFDS` 线程本地表、AvcProtocol 定长时间戳对、Wi-Fi 扫描复用缓冲等）保留不回退。
 - 0.11.0 修复构建（versionCode 1262）改用上游 v0.11.0 配套的 GPU host、Metal bundle 与 Mesa/PanVK 驱动；此前 1261 使用旧 GPU 预编译资产。Mali-G610 源码补丁仍需完整 GPU 重建后才会进入 APK。Mali-G610 相关处理已逐项核实：MediaTek gralloc fd 选择（`largest_handle_fd`）已包含在锁定的 JimVulkan/mali-panvk 源码中；kbase 上不启用 DRM syncobj payload 拷贝、两平面隐式采样改用设备平面采样值、相机 alpha-test/primitive-rest 均已作为补丁/源码修复存在；libdrm stub 仅 macOS 交叉编译需要，本项目 Linux 构建使用 Meson libdrm wrap 的真实 `drmIoctl`，无需该 stub。另据 Eason206/Mali-G610 实测：v0.10 起上游新增的 12 个 metal2vulkan 补丁会在 Mali-G610 + PanVK 上触发 GPU 死锁（surface 重建/触控后画面冻结），其构建通过保留 pre-v0.10 补丁系列回避；本项目默认采用上游完整系列（现 114 个补丁）以保留主线更新，若该机型出现死锁需按 `docs/gpu/mali-panvk.md` 与 Eason 的 BUILD-NOTES 逐项排查回退。
@@ -17,6 +17,7 @@
 
 ## 已同步的上游更新
 
+- 2026-12-21 合并上游 `main` 其后的 4 个提交（至 `60710777`，合并提交 `e1dd63a3`）：视频 NV12 检测改单次原生 `sameBytes` 比较并新增 `packNative` 直通全范围与 P010 输出（#3889）、`locationd` 停止 1 Hz 模拟定位重放（#3899）、reims-vgpu 系列补壳与队列测试的单采样 2D 渲染附件建模（#3903）、`kqrearm` ABI 测试（#3897）；自动合并保留本仓 `AvcProtocol` 定长 `long` 时间戳配对与 `VideoFrames` Aerial `scale` 路径。
 - 合并上游 iDroid v0.11.0：原生灵动岛、Night Shift/True Tone、外接键盘/鼠标/游戏控制器、App cryptex、显示与内核性能改进，以及 0.11 的 GPU 宿主与 reims-vgpu/metal2vulkan 补丁。
 - 保留 iDroid+ 的软件 SEP/SEP 封包 AKS（不采用上游 0.11 的主密钥 AKS）、Apple 账户/iCloud 研究链路、Siri 唤醒、固定刷新率与国产手机优化。
 - 合入 Mali-G610/PanVK 修复：kbase 上不使用 DRM syncobj payload 拷贝；Photos 全尺寸 4:2:0 照片改用设备平面采样值，修复变绿。
