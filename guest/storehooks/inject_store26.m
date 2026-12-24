@@ -11532,7 +11532,7 @@ static rw_aa_resp_init_data_fn_t orig_ak_basic_resp_init_data = NULL;
  * exist in iOS 27.2.1, so observe the network completion instead.
  */
 static pthread_mutex_t g_acct_resp_mu = PTHREAD_MUTEX_INITIALIZER;
-static const void *g_acct_resp_last = NULL;
+static uintptr_t g_acct_resp_last = 0;
 static long g_acct_resp_last_http = 0;
 static unsigned long g_acct_resp_last_len = 0UL;
 static int64_t g_acct_resp_last_ms = 0LL;
@@ -11560,13 +11560,14 @@ rw_acct_log_net_completion(const char *tag, NSURLRequest *req, NSURLResponse *re
 		int64_t now = rw_monotonic_ms();
 		bool dup = false;
 		pthread_mutex_lock(&g_acct_resp_mu);
-		if (g_acct_resp_last == (const void *)resp &&
+		uintptr_t respKey = (uintptr_t)(__bridge void *)resp;
+		if (g_acct_resp_last == respKey &&
 		    g_acct_resp_last_http == httpSt &&
 		    g_acct_resp_last_len == dlen &&
 		    now >= g_acct_resp_last_ms && (now - g_acct_resp_last_ms) < 3000LL) {
 			dup = true;
 		} else {
-			g_acct_resp_last = (const void *)resp;
+			g_acct_resp_last = respKey;
 			g_acct_resp_last_http = httpSt;
 			g_acct_resp_last_len = dlen;
 			g_acct_resp_last_ms = now;
