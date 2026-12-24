@@ -3006,6 +3006,40 @@ rw_url_is_gsa_host(const char *url)
 	return host_ok;
 }
 
+/* Exact https://gsa.apple.com/appleid/account (and subpaths); used for account creation. */
+static inline __attribute__((unused)) bool
+rw_url_is_gsa_appleid_account(const char *url)
+{
+	if (!rw_url_is_gsa_host(url)) {
+		return false;
+	}
+	const char *p = strstr(url, "://");
+	if (p == NULL) {
+		return false;
+	}
+	p += 3;
+	static const char k_host[] = "gsa.apple.com";
+	const size_t hlen = sizeof(k_host) - 1u;
+	if (strlen(p) < hlen) {
+		return false;
+	}
+	for (size_t i = 0u; i < hlen; i++) {
+		if (rw_dd_ascii_tolower((unsigned char)p[i]) != (unsigned char)k_host[i]) {
+			return false;
+		}
+	}
+	p += hlen;
+	if (strlen(p) >= 4u && strncmp(p, ":443", 4u) == 0) {
+		p += 4;
+	}
+	static const char k_path[] = "/appleid/account";
+	const size_t plen = sizeof(k_path) - 1u;
+	if (p[0] != '/' || strlen(p) < plen || strncmp(p, k_path, plen) != 0) {
+		return false;
+	}
+	return p[plen] == '\0' || p[plen] == '?' || p[plen] == '#' || p[plen] == '/';
+}
+
 static inline __attribute__((unused)) const char *
 rw_gsa_safe_op_name(const char *op)
 {
@@ -3322,6 +3356,9 @@ rw_aa_login_safe_endpoint(const char *url)
 {
 	if (url == NULL || url[0] == '\0') {
 		return "none";
+	}
+	if (rw_url_is_gsa_appleid_account(url)) {
+		return "gsa_appleid_account";
 	}
 	static const char k_pfx[] = "https://setup.icloud.com/";
 	const size_t plen = sizeof(k_pfx) - 1u;
@@ -8936,6 +8973,115 @@ rw_url_wants_aligned_identity(const char *url)
 
 static uint32_t g_icloud_align_log_cnt = 0u;
 
+/*
+ * Serial reported by the guest (MobileGestalt, including any user override), cached per
+ * process. GSA requests align to the Mac provisioning Client-Info, so they should still
+ * carry the guest's own X-Apple-I-SRL-NO rather than omit it when anisette data replaces
+ * AuthKit's native header set.
+ */
+static pthread_mutex_t g_guest_serial_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_guest_serial[64];
+static int g_guest_serial_state = 0; /* 0 unknown, 1 present, -1 absent */
+
+static bool
+rw_guest_serial_clean(const char *in, char *out, size_t cap)
+{
+	if (in == NULL || out == NULL || cap < 2u) {
+		return false;
+	}
+	size_t n = 0u;
+	for (const char *p = in; *p != '\0'; p++) {
+		unsigned char c = (unsigned char)*p;
+		if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+			if (n > 0u) {
+				break;
+			}
+			continue;
+		}
+		if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) {
+			return false;
+		}
+		if (n + 1u >= cap || n >= 63u) {
+			return false;
+		}
+		out[n++] = (c >= 'a' && c <= 'z') ? (char)(c - ('a' - 'A')) : (char)c;
+	}
+	if (n == 0u) {
+		return false;
+	}
+	out[n] = '\0';
+	return true;
+}
+
+static const char *
+rw_guest_serial(void)
+{
+	pthread_mutex_lock(&g_guest_serial_mu);
+	if (g_guest_serial_state != 0) {
+		const char *ret = g_guest_serial_state > 0 ? g_guest_serial : NULL;
+		pthread_mutex_unlock(&g_guest_serial_mu);
+		return ret;
+	}
+	char found[64] = "";
+	bool ok = false;
+	void *mg = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY | RTLD_LOCAL);
+	if (mg != NULL) {
+		typedef CFTypeRef (*rw_mg_copy_answer_fn)(CFStringRef, CFDictionaryRef);
+		rw_mg_copy_answer_fn fn = (rw_mg_copy_answer_fn)dlsym(mg, "MGCopyAnswer");
+		if (fn != NULL) {
+			CFTypeRef val = fn(CFSTR("SerialNumber"), NULL);
+			if (val != NULL) {
+				if (CFGetTypeID(val) == CFStringGetTypeID()) {
+					char raw[128];
+					if (CFStringGetCString((CFStringRef)val, raw, sizeof(raw),
+					        kCFStringEncodingUTF8)) {
+						ok = rw_guest_serial_clean(raw, found, sizeof(found));
+					}
+				}
+				CFRelease(val);
+			}
+		}
+	}
+	if (!ok) {
+		int fd = open("/private/var/db/idroid/device-identity",
+		    O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		if (fd >= 0) {
+			char buf[512];
+			ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+			close(fd);
+			if (n > 0) {
+				buf[n] = '\0';
+				char *line = buf;
+				while (line != NULL && *line != '\0') {
+					if (strncmp(line, "serial=", 7u) == 0) {
+						char *val = line + 7u;
+						char *end = strpbrk(val, "\r\n");
+						if (end != NULL) {
+							*end = '\0';
+						}
+						ok = rw_guest_serial_clean(val, found, sizeof(found));
+						break;
+					}
+					char *nl = strchr(line, '\n');
+					line = nl != NULL ? nl + 1 : NULL;
+				}
+			}
+		}
+	}
+	if (ok) {
+		strlcpy(g_guest_serial, found, sizeof(g_guest_serial));
+		g_guest_serial_state = 1;
+	} else {
+		g_guest_serial[0] = '\0';
+		g_guest_serial_state = -1;
+	}
+	const char *ret = g_guest_serial_state > 0 ? g_guest_serial : NULL;
+	pthread_mutex_unlock(&g_guest_serial_mu);
+	return ret;
+}
+
+static uint32_t g_gsa_acct_hdr_log_cnt = 0u;
+
 static void
 rw_apply_gsa_identity_to_mreq(NSMutableURLRequest *mreq, NSDictionary *hdrs, const char *hook_name)
 {
@@ -8980,6 +9126,11 @@ rw_apply_gsa_identity_to_mreq(NSMutableURLRequest *mreq, NSDictionary *hdrs, con
 		}
 		if (gsaLu.length > 0) {
 			[mreq setValue:gsaLu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+		}
+		const char *guestSerial = rw_guest_serial();
+		if (guestSerial != NULL && guestSerial[0] != '\0') {
+			[mreq setValue:[NSString stringWithUTF8String:guestSerial]
+			    forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
 		}
 		if (!isIcloud || __atomic_fetch_add(&g_icloud_align_log_cnt, 1u, __ATOMIC_RELAXED) < 20u) {
 			rw_gsa_diag_append(hook_name, reqUrlStr.UTF8String, NULL, 0, 1);
@@ -9047,6 +9198,28 @@ hook_ak_add_attest_hdrs(id self, SEL _cmd)
 					}
 				}
 				rw_apply_gsa_identity_to_mreq(mreq, hdrs, "ak_addAttest");
+			}
+			if (reqUrlStr != nil && rw_url_is_gsa_appleid_account(reqUrlStr.UTF8String) &&
+			    __atomic_fetch_add(&g_gsa_acct_hdr_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+				NSString *srl = [mreq valueForHTTPHeaderField:@"X-Apple-I-SRL-NO"];
+				NSString *md = [mreq valueForHTTPHeaderField:@"X-Apple-I-MD"];
+				NSString *mdm = [mreq valueForHTTPHeaderField:@"X-Apple-I-MD-M"];
+				NSString *nasQ = [mreq valueForHTTPHeaderField:@"X-MMe-Nas-Qualify"];
+				unsigned long slen = [srl isKindOfClass:[NSString class]]
+				    ? (unsigned long)srl.length : 0UL;
+				uint32_t sh6 = 0u;
+				if (slen > 0u && srl.UTF8String != NULL) {
+					sh6 = rw_diag_fnv24(srl.UTF8String, strlen(srl.UTF8String));
+				}
+				char b[240];
+				snprintf(b, sizeof(b),
+				    "ep=appleid_account srl=%d slen=%lu sh6=%06x md=%d mdm=%d nasQ=%lu",
+				    slen > 0u ? 1 : 0, slen, sh6,
+				    ([md isKindOfClass:[NSString class]] && md.length > 0) ? 1 : 0,
+				    ([mdm isKindOfClass:[NSString class]] && mdm.length > 0) ? 1 : 0,
+				    [nasQ isKindOfClass:[NSString class]]
+				        ? (unsigned long)nasQ.length : 0UL);
+				rw_aa_raw_diag_append("AttestHdrs", b);
 			}
 		}
 	}
@@ -11141,7 +11314,8 @@ hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd,
 			    mmSt2, mmLen, mmH6, ckLen, ckH6);
 			rw_aa_raw_diag_append("AATokenExchTokens", tbuf);
 		} else if (u != nil && (rw_url_is_aa_signin_login(u.UTF8String) ||
-		    rw_url_is_aa_login_or_create(u.UTF8String))) {
+		    rw_url_is_aa_login_or_create(u.UTF8String) ||
+		    rw_url_is_gsa_appleid_account(u.UTF8String))) {
 			long httpSt = (long)hr.statusCode;
 			unsigned long dlen = [data isKindOfClass:[NSData class]]
 			    ? (unsigned long)[(NSData *)data length] : 0UL;
