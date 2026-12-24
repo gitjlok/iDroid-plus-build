@@ -1,0 +1,29 @@
+name: Guest Storehooks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Show Xcode and SDK
+        run: |
+          xcode-select -p
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Build guest storehooks
+        env:
+          IOS_DEPLOYMENT_TARGET: "17.0"
+        run: scripts/build-storehooks.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: guest-storehooks
+          path: build/guest-storehooks/
+          if-no-files-found: error
