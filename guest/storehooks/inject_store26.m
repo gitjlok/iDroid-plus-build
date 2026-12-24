@@ -9225,6 +9225,64 @@ hook_ak_add_attest_hdrs(id self, SEL _cmd)
 	}
 }
 
+/*
+ * Watch the final header writes for gsa.apple.com/appleid/account. AuthKit adds
+ * X-MMe-Nas-Qualify (or deliberately omits it) after the generic attestation hook runs,
+ * so this is the authoritative place to see which identity headers the request carries.
+ */
+static uint32_t g_acct_hdr_set_log_cnt = 0u;
+static void (*orig_ns_req_set_value)(id, SEL, id, id);
+static void
+hook_ns_req_set_value(id self, SEL _cmd, id value, id field)
+{
+	void (*orig_fn)(id, SEL, id, id) =
+	    __atomic_load_n(&orig_ns_req_set_value, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, value, field);
+	}
+	if (![self isKindOfClass:[NSMutableURLRequest class]] ||
+	    ![field isKindOfClass:[NSString class]]) {
+		return;
+	}
+	NSURL *u = ((NSURLRequest *)self).URL;
+	NSString *url = u.absoluteString;
+	if (url == nil || url.UTF8String == NULL ||
+	    !rw_url_is_gsa_appleid_account(url.UTF8String)) {
+		return;
+	}
+	const char *fk = [(NSString *)field UTF8String];
+	if (fk == NULL) {
+		return;
+	}
+	static const char *const kKeys[] = {
+		"X-MMe-Nas-Qualify", "X-MMe-Nas-E", "X-Apple-I-SRL-NO",
+		"X-MMe-Client-Info", "X-Mme-Device-Id", "X-Apple-I-MD",
+		"X-Apple-I-MD-M", "X-Apple-I-MD-LU", "X-Apple-I-MD-RINFO",
+		"X-Apple-I-Provisioning-Device-Id",
+	};
+	bool interesting = false;
+	for (size_t i = 0u; i < sizeof(kKeys) / sizeof(kKeys[0]); i++) {
+		if (rw_dd_str_eq_ci(fk, kKeys[i])) {
+			interesting = true;
+			break;
+		}
+	}
+	if (!interesting ||
+	    __atomic_fetch_add(&g_acct_hdr_set_log_cnt, 1u, __ATOMIC_RELAXED) >= 64u) {
+		return;
+	}
+	NSString *eff = [self valueForHTTPHeaderField:(NSString *)field];
+	unsigned long len = [eff isKindOfClass:[NSString class]]
+	    ? (unsigned long)eff.length : 0UL;
+	uint32_t h6 = 0u;
+	if (len > 0UL && eff.UTF8String != NULL) {
+		h6 = rw_diag_fnv24(eff.UTF8String, strlen(eff.UTF8String));
+	}
+	char b[200];
+	snprintf(b, sizeof(b), "key=%s len=%lu h6=%06x", fk, len, h6);
+	rw_aa_raw_diag_append("AcctHdr", b);
+}
+
 static void (*orig_ak_add_client_info_hdr)(id, SEL);
 static void
 hook_ak_add_client_info_hdr(id self, SEL _cmd)
@@ -11264,6 +11322,186 @@ typedef id (*rw_aa_resp_init_media_fn_t)(__attribute__((ns_consumed)) id, SEL, i
     __attribute__((ns_returns_retained));
 static rw_aa_resp_init_media_fn_t orig_aa_resp_init_media = NULL;
 
+/*
+ * Compact response observer used for the 2-argument initializer and AuthKit response
+ * classes. Records only HTTP status, safe response key names, numeric error fields and
+ * sanitized error text (never account names, tokens or request bodies).
+ */
+static void
+rw_aa_log_simple_resp(const char *tag, id ret, id httpResponse, id data)
+{
+	if (![httpResponse isKindOfClass:[NSHTTPURLResponse class]]) {
+		return;
+	}
+	if (!rw_proc_wants_aa_login_delegates_align(g_proc) &&
+	    !rw_proc_wants_nac_signer_hooks(g_proc)) {
+		return;
+	}
+	NSHTTPURLResponse *hr = (NSHTTPURLResponse *)httpResponse;
+	NSString *u = hr.URL.absoluteString;
+	if (u == nil || u.UTF8String == NULL) {
+		return;
+	}
+	const char *us = u.UTF8String;
+	if (!rw_url_is_aa_signin_login(us) && !rw_url_is_aa_login_or_create(us) &&
+	    !rw_url_is_gsa_appleid_account(us)) {
+		return;
+	}
+	long httpSt = (long)hr.statusCode;
+	unsigned long dlen = [data isKindOfClass:[NSData class]]
+	    ? (unsigned long)[(NSData *)data length] : 0UL;
+	id rdObj = nil;
+	SEL rdSel = sel_registerName("responseDictionary");
+	if (ret != nil && [ret respondsToSelector:rdSel]) {
+		rdObj = ((id (*)(id, SEL))objc_msgSend)(ret, rdSel);
+	}
+	if (![rdObj isKindOfClass:[NSDictionary class]] &&
+	    [data isKindOfClass:[NSData class]] && dlen > 0UL) {
+		NSData *raw = (NSData *)data;
+		id parsed = [NSPropertyListSerialization propertyListWithData:raw options:0
+		    format:NULL error:NULL];
+		if (![parsed isKindOfClass:[NSDictionary class]]) {
+			parsed = [NSJSONSerialization JSONObjectWithData:raw options:0 error:NULL];
+		}
+		if ([parsed isKindOfClass:[NSDictionary class]]) {
+			rdObj = parsed;
+		}
+	}
+	char keysBuf[128] = "none";
+	char msgBuf[160] = "none";
+	char errstr[64] = "none";
+	long status = -9999L;
+	long errcode = -9999L;
+	long errid = -9999L;
+	long dlgtype = -9999L;
+	if ([rdObj isKindOfClass:[NSDictionary class]]) {
+		NSDictionary *rd = (NSDictionary *)rdObj;
+		size_t kp = 0u;
+		keysBuf[0] = '\0';
+		for (id k in rd) {
+			if (![k isKindOfClass:[NSString class]]) {
+				continue;
+			}
+			const char *ks = [(NSString *)k UTF8String];
+			if (ks == NULL) {
+				continue;
+			}
+			char sk[32];
+			rw_aa_sanitize_diag_text(ks, strlen(ks), sk, sizeof(sk));
+			if (sk[0] == '\0') {
+				continue;
+			}
+			int wn = snprintf(keysBuf + kp, sizeof(keysBuf) - kp, "%s%s",
+			    kp > 0u ? "," : "", sk);
+			if (wn <= 0 || kp + (size_t)wn >= sizeof(keysBuf) - 1u) {
+				break;
+			}
+			kp += (size_t)wn;
+		}
+		if (keysBuf[0] == '\0') {
+			strlcpy(keysBuf, "empty", sizeof(keysBuf));
+		}
+		id sv = rd[@"status"];
+		if (sv == nil) sv = rd[@"errorCode"];
+		if (sv == nil) sv = rd[@"result"];
+		if ([sv respondsToSelector:@selector(integerValue)]) {
+			status = (long)[sv integerValue];
+		}
+		id ecv = rd[@"errorCode"];
+		if ([ecv respondsToSelector:@selector(integerValue)]) {
+			errcode = (long)[ecv integerValue];
+		}
+		id eidv = rd[@"ErrorID"];
+		if ([eidv respondsToSelector:@selector(integerValue)]) {
+			errid = (long)[eidv integerValue];
+		} else if ([eidv isKindOfClass:[NSString class]]) {
+			const char *s = [(NSString *)eidv UTF8String];
+			if (s != NULL && s[0] != '\0' && strlen(s) < sizeof(errstr)) {
+				bool safe = true;
+				for (const char *p = s; *p != '\0'; p++) {
+					if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+					      (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' || *p == '.')) {
+						safe = false;
+						break;
+					}
+				}
+				strlcpy(errstr, safe ? s : "other", sizeof(errstr));
+			}
+		}
+		id dlgv = rd[@"DialogType"];
+		if ([dlgv respondsToSelector:@selector(integerValue)]) {
+			dlgtype = (long)[dlgv integerValue];
+		}
+		static NSString *const kMsgKeys[] = {
+			@"status-message", @"localizedError", @"errorMessage",
+			@"message", @"error", @"title",
+		};
+		for (size_t mi = 0u; mi < sizeof(kMsgKeys) / sizeof(kMsgKeys[0]); mi++) {
+			id mv = rd[kMsgKeys[mi]];
+			if ([mv isKindOfClass:[NSString class]] && [(NSString *)mv UTF8String] != NULL) {
+				const char *ms = [(NSString *)mv UTF8String];
+				rw_aa_sanitize_diag_text(ms, strlen(ms), msgBuf, sizeof(msgBuf));
+				if (msgBuf[0] != '\0') {
+					break;
+				}
+			}
+		}
+	}
+	if (strcmp(msgBuf, "none") == 0 && httpSt != 200L &&
+	    [data isKindOfClass:[NSData class]] && dlen > 0UL) {
+		NSData *raw = (NSData *)data;
+		size_t scanLen = (size_t)(dlen > 512UL ? 512UL : dlen);
+		rw_aa_sanitize_diag_text((const char *)raw.bytes, scanLen, msgBuf, sizeof(msgBuf));
+		if (msgBuf[0] == '\0') {
+			strlcpy(msgBuf, "binary", sizeof(msgBuf));
+		}
+	}
+	char rbuf[640];
+	snprintf(rbuf, sizeof(rbuf),
+	    "ep=%s http=%ld bytes=%lu keys=%s status=%ld errcode=%ld errid=%ld errstr=%s dlg=%ld msg=%s",
+	    rw_aa_login_safe_endpoint(us), httpSt, dlen,
+	    keysBuf, status, errcode, errid, errstr, dlgtype, msgBuf);
+	rw_aa_raw_diag_append(tag != NULL ? tag : "AAResp2", rbuf);
+}
+
+typedef id (*rw_aa_resp_init_data_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id)
+    __attribute__((ns_returns_retained));
+static rw_aa_resp_init_data_fn_t orig_aa_resp_init_data = NULL;
+static rw_aa_resp_init_data_fn_t orig_ak_basic_resp_init_data = NULL;
+
+__attribute__((ns_returns_retained))
+static id
+hook_aa_resp_init_data(__attribute__((ns_consumed)) id self, SEL _cmd, id httpResponse, id data)
+{
+	rw_aa_resp_init_data_fn_t orig_fn =
+	    __atomic_load_n(&orig_aa_resp_init_data, __ATOMIC_ACQUIRE);
+	if (orig_fn == NULL) {
+		return nil;
+	}
+	id ret = orig_fn(self, _cmd, httpResponse, data);
+	if (ret != nil) {
+		rw_aa_log_simple_resp("AAResp2", ret, httpResponse, data);
+	}
+	return ret;
+}
+
+__attribute__((ns_returns_retained))
+static id
+hook_ak_basic_resp_init_data(__attribute__((ns_consumed)) id self, SEL _cmd,
+    id httpResponse, id data)
+{
+	rw_aa_resp_init_data_fn_t orig_fn =
+	    __atomic_load_n(&orig_ak_basic_resp_init_data, __ATOMIC_ACQUIRE);
+	if (orig_fn == NULL) {
+		return nil;
+	}
+	id ret = orig_fn(self, _cmd, httpResponse, data);
+	if (ret != nil) {
+		rw_aa_log_simple_resp("AKResp2", ret, httpResponse, data);
+	}
+	return ret;
+}
+
 __attribute__((ns_returns_retained))
 static id
 hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd,
@@ -11514,6 +11752,9 @@ install_anisette_hooks(void)
 	static bool done_aa_la_req = false;
 	static bool done_aa_ctx_hdr = false;
 	static bool done_aa_resp_diag = false;
+	static bool done_aa_resp_data = false;
+	static bool done_ak_basic_resp = false;
+	static bool done_req_hdr_log = false;
 	static bool done_aa_set_tok = false;
 	static bool done_aa_get_tok = false;
 	static bool done_aa_base_req = false;
@@ -11703,6 +11944,21 @@ install_anisette_hooks(void)
 				rw_record_boot_hooks(RW_GRP_AA, 1);
 			}
 		}
+		if (!done_aa_resp_data && objc_getClass("AAResponse") != Nil) {
+			done_aa_resp_data = true;
+			if (rw_hook_method("AAResponse", "initWithHTTPResponse:data:",
+			        false, (IMP)hook_aa_resp_init_data, (IMP *)&orig_aa_resp_init_data)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_ak_basic_resp && objc_getClass("AKBasicServerResponse") != Nil) {
+			done_ak_basic_resp = true;
+			if (rw_hook_method("AKBasicServerResponse", "initWithHTTPResponse:data:",
+			        false, (IMP)hook_ak_basic_resp_init_data,
+			        (IMP *)&orig_ak_basic_resp_init_data)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
 		if (!done_aa_set_tok && objc_getClass("ACAccount") != Nil) {
 			if (rw_hook_method("ACAccount", "aa_setAuthToken:",
 			        false, (IMP)hook_aa_set_auth_token, (IMP *)&orig_aa_set_auth_token)) {
@@ -11716,6 +11972,14 @@ install_anisette_hooks(void)
 				done_aa_get_tok = true;
 				rw_record_boot_hooks(RW_GRP_AA, 1);
 			}
+		}
+	}
+	if (g_is_preferences && !done_req_hdr_log &&
+	    objc_getClass("NSMutableURLRequest") != Nil) {
+		done_req_hdr_log = true;
+		if (rw_hook_method("NSMutableURLRequest", "setValue:forHTTPHeaderField:",
+		        false, (IMP)hook_ns_req_set_value, (IMP *)&orig_ns_req_set_value)) {
+			rw_record_boot_hooks(RW_GRP_AA, 1);
 		}
 	}
 

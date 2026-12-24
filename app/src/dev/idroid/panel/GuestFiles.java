@@ -35,6 +35,7 @@ final class GuestFiles {
     private static final long APP_CRYPTEX_MIN_FREE_BYTES = 64L << 20;
     private static final Object BACKFILL_LOCK = new Object();
     private static final Map<String, BackfillTask> activeBackfills = new HashMap<>();
+    private static final String STORE_IDENTITY_RESET_PREF = "store-identity-reset-20261225";
 
     private static final class BackfillTask {
         final FirmwareDownload download;
@@ -459,6 +460,7 @@ final class GuestFiles {
         try {
             if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot make " + dir);
             chmod(dir, 0755);
+            resetStoreIdentityOnce(c, dir);
             File temp = new File(dir, ".anisette_url.txt.tmp");
             try (FileOutputStream out = new FileOutputStream(temp)) {
                 out.write("http://127.0.0.1:6969\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -488,6 +490,37 @@ final class GuestFiles {
             Log.w(TAG, "cannot enable App Store login", e);
             if (url.exists()) url.delete();
             if (manual.exists()) manual.delete();
+        }
+    }
+
+    /**
+     * One-time reset of the local software Anisette/ADI identity. A fresh install normally
+     * draws a random identity, but an installation that has already been used for Apple
+     * Account attempts keeps the same ADI machine id. Clearing only these generated state
+     * files makes the daemon provision a new software identity on the next request; the
+     * account-independent guest files are left alone.
+     */
+    private static void resetStoreIdentityOnce(Context c, File dir) {
+        android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        if (prefs.getBoolean(STORE_IDENTITY_RESET_PREF, false)) return;
+        File adi = new File(dir, "adi");
+        boolean ok = true;
+        File[] files = adi.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                String name = f.getName();
+                boolean owned = name.equals("state.json") || name.equals("profile.bin")
+                        || name.equals("store_profile.bin")
+                        || (name.startsWith("md_") && name.endsWith(".bin"));
+                if (!owned) continue;
+                if (!f.isFile() || !f.delete()) ok = false;
+            }
+        }
+        if (ok) {
+            prefs.edit().putBoolean(STORE_IDENTITY_RESET_PREF, true).apply();
+            Log.i(TAG, "reset local Anisette identity once");
+        } else {
+            Log.w(TAG, "could not fully reset local Anisette identity");
         }
     }
 
