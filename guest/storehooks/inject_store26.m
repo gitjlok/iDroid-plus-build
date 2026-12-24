@@ -8804,7 +8804,8 @@ rw_aa_raw_diag_append(const char *tag, const char *body)
 	if (__atomic_fetch_add(&g_gsa_diag_lines, 1, __ATOMIC_RELAXED) >= RW_AKD_GSA_DIAG_MAX_LINES) {
 		return;
 	}
-	char line[384];
+	/* Response summaries include key names and a sanitized message; keep them intact. */
+	char line[896];
 	int n = snprintf(line, sizeof(line), "[%s] %s %s\n",
 	    g_proc, tag != NULL ? tag : "AADiag", body);
 	if (n <= 0) {
@@ -11413,10 +11414,22 @@ rw_aa_log_simple_resp(const char *tag, id ret, id httpResponse, id data)
 	char keysBuf[128] = "none";
 	char msgBuf[160] = "none";
 	char errstr[64] = "none";
+	char reasonBuf[40] = "none";
 	long status = -9999L;
 	long errcode = -9999L;
 	long errid = -9999L;
 	long dlgtype = -9999L;
+	NSDictionary *respHeaders = hr.allHeaderFields;
+	if ([respHeaders isKindOfClass:[NSDictionary class]]) {
+		id rv = rw_dict_get_key_ci(respHeaders, @"X-Apple-Reason-Code");
+		if ([rv isKindOfClass:[NSString class]] && [(NSString *)rv UTF8String] != NULL) {
+			const char *rs = [(NSString *)rv UTF8String];
+			rw_aa_sanitize_diag_text(rs, strlen(rs), reasonBuf, sizeof(reasonBuf));
+			if (reasonBuf[0] == '\0') {
+				strlcpy(reasonBuf, "none", sizeof(reasonBuf));
+			}
+		}
+	}
 	if ([rdObj isKindOfClass:[NSDictionary class]]) {
 		NSDictionary *rd = (NSDictionary *)rdObj;
 		size_t kp = 0u;
@@ -11499,10 +11512,10 @@ rw_aa_log_simple_resp(const char *tag, id ret, id httpResponse, id data)
 			strlcpy(msgBuf, "binary", sizeof(msgBuf));
 		}
 	}
-	char rbuf[640];
+	char rbuf[768];
 	snprintf(rbuf, sizeof(rbuf),
-	    "ep=%s http=%ld bytes=%lu keys=%s status=%ld errcode=%ld errid=%ld errstr=%s dlg=%ld msg=%s",
-	    rw_aa_login_safe_endpoint(us), httpSt, dlen,
+	    "ep=%s http=%ld reason=%s bytes=%lu keys=%s status=%ld errcode=%ld errid=%ld errstr=%s dlg=%ld msg=%s",
+	    rw_aa_login_safe_endpoint(us), httpSt, reasonBuf, dlen,
 	    keysBuf, status, errcode, errid, errstr, dlgtype, msgBuf);
 	rw_aa_raw_diag_append(tag != NULL ? tag : "AAResp2", rbuf);
 }
@@ -11511,6 +11524,169 @@ typedef id (*rw_aa_resp_init_data_fn_t)(__attribute__((ns_consumed)) id, SEL, id
     __attribute__((ns_returns_retained));
 static rw_aa_resp_init_data_fn_t orig_aa_resp_init_data = NULL;
 static rw_aa_resp_init_data_fn_t orig_ak_basic_resp_init_data = NULL;
+
+/*
+ * Account creation in Preferences uses AuthKit's AKURLSession, whose
+ * completion handler is void (^)(NSData *data, NSURLResponse *response,
+ * NSError *error).  The old AAResponse/AKBasicServerResponse classes do not
+ * exist in iOS 27.2.1, so observe the network completion instead.
+ */
+static pthread_mutex_t g_acct_resp_mu = PTHREAD_MUTEX_INITIALIZER;
+static const void *g_acct_resp_last = NULL;
+static long g_acct_resp_last_http = 0;
+static unsigned long g_acct_resp_last_len = 0UL;
+static int64_t g_acct_resp_last_ms = 0LL;
+
+static void
+rw_acct_log_net_completion(const char *tag, NSURLRequest *req, NSURLResponse *resp,
+    NSData *data, NSError *err)
+{
+	if (!rw_proc_wants_aa_login_delegates_align(g_proc)) {
+		return;
+	}
+	NSString *reqUrl = nil;
+	if ([req isKindOfClass:[NSURLRequest class]]) {
+		reqUrl = req.URL.absoluteString;
+	}
+	if (reqUrl == nil || reqUrl.UTF8String == NULL ||
+	    !rw_url_is_gsa_appleid_account(reqUrl.UTF8String)) {
+		return;
+	}
+	unsigned long dlen = [data isKindOfClass:[NSData class]]
+	    ? (unsigned long)[(NSData *)data length] : 0UL;
+	long httpSt = -9999L;
+	if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+		httpSt = (long)[(NSHTTPURLResponse *)resp statusCode];
+		int64_t now = rw_monotonic_ms();
+		bool dup = false;
+		pthread_mutex_lock(&g_acct_resp_mu);
+		if (g_acct_resp_last == (const void *)resp &&
+		    g_acct_resp_last_http == httpSt &&
+		    g_acct_resp_last_len == dlen &&
+		    now >= g_acct_resp_last_ms && (now - g_acct_resp_last_ms) < 3000LL) {
+			dup = true;
+		} else {
+			g_acct_resp_last = (const void *)resp;
+			g_acct_resp_last_http = httpSt;
+			g_acct_resp_last_len = dlen;
+			g_acct_resp_last_ms = now;
+		}
+		pthread_mutex_unlock(&g_acct_resp_mu);
+		if (!dup) {
+			rw_aa_log_simple_resp(tag != NULL ? tag : "AKURLResp", nil, resp, data);
+		}
+	}
+	if (err != nil) {
+		const char *dom = "none";
+		if ([err.domain isKindOfClass:[NSString class]] && err.domain.UTF8String != NULL) {
+			dom = err.domain.UTF8String;
+		}
+		char sdom[64];
+		rw_aa_sanitize_diag_text(dom, strlen(dom), sdom, sizeof(sdom));
+		if (sdom[0] == '\0') {
+			strlcpy(sdom, "other", sizeof(sdom));
+		}
+		char emsg[160] = "none";
+		NSString *ld = err.localizedDescription;
+		if ([ld isKindOfClass:[NSString class]] && ld.UTF8String != NULL) {
+			rw_aa_sanitize_diag_text(ld.UTF8String, strlen(ld.UTF8String), emsg, sizeof(emsg));
+			if (emsg[0] == '\0') {
+				strlcpy(emsg, "other", sizeof(emsg));
+			}
+		}
+		char ebuf[280];
+		snprintf(ebuf, sizeof(ebuf), "ep=appleid_account domain=%s code=%ld msg=%s",
+		    sdom, (long)err.code, emsg);
+		rw_aa_raw_diag_append("AKURLErr", ebuf);
+	}
+}
+
+typedef id (*rw_ak_urlsess_begin_fn_t)(id, SEL, NSURLRequest *,
+    void (^)(NSData *, NSURLResponse *, NSError *));
+static rw_ak_urlsess_begin_fn_t orig_ak_urlsess_begin = NULL;
+static rw_ak_urlsess_begin_fn_t orig_ak_urlsess_begin_auth = NULL;
+
+static id
+hook_ak_urlsess_begin_common(rw_ak_urlsess_begin_fn_t orig_fn, id self, SEL _cmd,
+    NSURLRequest *req, void (^completion)(NSData *, NSURLResponse *, NSError *))
+{
+	if (orig_fn == NULL) {
+		return nil;
+	}
+	if (!rw_proc_wants_aa_login_delegates_align(g_proc) ||
+	    ![req isKindOfClass:[NSURLRequest class]] || completion == nil) {
+		return orig_fn(self, _cmd, req, completion);
+	}
+	NSString *u = req.URL.absoluteString;
+	if (u == nil || u.UTF8String == NULL || !rw_url_is_gsa_appleid_account(u.UTF8String)) {
+		return orig_fn(self, _cmd, req, completion);
+	}
+	NSURLRequest *reqCopy = [req copy];
+	void (^cb)(NSData *, NSURLResponse *, NSError *) = [completion copy];
+	void (^wrapped)(NSData *, NSURLResponse *, NSError *) =
+	    ^(NSData *data, NSURLResponse *resp, NSError *err) {
+		@autoreleasepool {
+			rw_acct_log_net_completion("AKURLResp", reqCopy, resp, data, err);
+		}
+		if (cb != nil) {
+			cb(data, resp, err);
+		}
+	};
+	return orig_fn(self, _cmd, req, wrapped);
+}
+
+static id
+hook_ak_urlsess_begin(id self, SEL _cmd, NSURLRequest *req,
+    void (^completion)(NSData *, NSURLResponse *, NSError *))
+{
+	rw_ak_urlsess_begin_fn_t orig_fn =
+	    __atomic_load_n(&orig_ak_urlsess_begin, __ATOMIC_ACQUIRE);
+	return hook_ak_urlsess_begin_common(orig_fn, self, _cmd, req, completion);
+}
+
+static id
+hook_ak_urlsess_begin_auth(id self, SEL _cmd, NSURLRequest *req,
+    void (^completion)(NSData *, NSURLResponse *, NSError *))
+{
+	rw_ak_urlsess_begin_fn_t orig_fn =
+	    __atomic_load_n(&orig_ak_urlsess_begin_auth, __ATOMIC_ACQUIRE);
+	return hook_ak_urlsess_begin_common(orig_fn, self, _cmd, req, completion);
+}
+
+typedef NSURLSessionDataTask *(*rw_ns_sess_data_comp_fn_t)(id, SEL, NSURLRequest *,
+    void (^)(NSData *, NSURLResponse *, NSError *));
+static rw_ns_sess_data_comp_fn_t orig_ns_sess_data_comp = NULL;
+
+static NSURLSessionDataTask *
+hook_ns_sess_data_comp(id self, SEL _cmd, NSURLRequest *req,
+    void (^completion)(NSData *, NSURLResponse *, NSError *))
+{
+	rw_ns_sess_data_comp_fn_t orig_fn =
+	    __atomic_load_n(&orig_ns_sess_data_comp, __ATOMIC_ACQUIRE);
+	if (orig_fn == NULL) {
+		return nil;
+	}
+	if (!rw_proc_wants_aa_login_delegates_align(g_proc) ||
+	    ![req isKindOfClass:[NSURLRequest class]] || completion == nil) {
+		return orig_fn(self, _cmd, req, completion);
+	}
+	NSString *u = req.URL.absoluteString;
+	if (u == nil || u.UTF8String == NULL || !rw_url_is_gsa_appleid_account(u.UTF8String)) {
+		return orig_fn(self, _cmd, req, completion);
+	}
+	NSURLRequest *reqCopy = [req copy];
+	void (^cb)(NSData *, NSURLResponse *, NSError *) = [completion copy];
+	void (^wrapped)(NSData *, NSURLResponse *, NSError *) =
+	    ^(NSData *data, NSURLResponse *resp, NSError *err) {
+		@autoreleasepool {
+			rw_acct_log_net_completion("NSURLResp", reqCopy, resp, data, err);
+		}
+		if (cb != nil) {
+			cb(data, resp, err);
+		}
+	};
+	return orig_fn(self, _cmd, req, wrapped);
+}
 
 __attribute__((ns_returns_retained))
 static id
@@ -11797,6 +11973,9 @@ install_anisette_hooks(void)
 	static bool done_aa_resp_diag = false;
 	static bool done_aa_resp_data = false;
 	static bool done_ak_basic_resp = false;
+	static bool done_ak_urlsess_begin = false;
+	static bool done_ak_urlsess_begin_auth = false;
+	static bool done_ns_sess_data_comp = false;
 	static bool done_req_hdr_log = false;
 	static bool done_aa_set_tok = false;
 	static bool done_aa_get_tok = false;
@@ -11999,6 +12178,31 @@ install_anisette_hooks(void)
 			if (rw_hook_method("AKBasicServerResponse", "initWithHTTPResponse:data:",
 			        false, (IMP)hook_ak_basic_resp_init_data,
 			        (IMP *)&orig_ak_basic_resp_init_data)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_ak_urlsess_begin && objc_getClass("AKURLSession") != Nil) {
+			done_ak_urlsess_begin = true;
+			if (rw_hook_method("AKURLSession", "beginDataTaskWithRequest:completionHandler:",
+			        false, (IMP)hook_ak_urlsess_begin,
+			        (IMP *)&orig_ak_urlsess_begin)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_ak_urlsess_begin_auth && objc_getClass("AKURLSession") != Nil) {
+			done_ak_urlsess_begin_auth = true;
+			if (rw_hook_method("AKURLSession",
+			        "beginAuthenticationDataTaskWithRequest:completionHandler:",
+			        false, (IMP)hook_ak_urlsess_begin_auth,
+			        (IMP *)&orig_ak_urlsess_begin_auth)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_ns_sess_data_comp && objc_getClass("NSURLSession") != Nil) {
+			done_ns_sess_data_comp = true;
+			if (rw_hook_method("NSURLSession", "dataTaskWithRequest:completionHandler:",
+			        false, (IMP)hook_ns_sess_data_comp,
+			        (IMP *)&orig_ns_sess_data_comp)) {
 				rw_record_boot_hooks(RW_GRP_AA, 1);
 			}
 		}
