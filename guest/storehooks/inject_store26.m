@@ -11372,6 +11372,112 @@ static rw_aa_resp_init_media_fn_t orig_aa_resp_init_media = NULL;
  * sanitized error text (never account names, tokens or request bodies).
  */
 static void
+rw_acct_sanitize_utf8_text(const char *in, size_t in_len, char *out, size_t cap)
+{
+	if (out == NULL || cap == 0u) {
+		return;
+	}
+	out[0] = '\0';
+	if (in == NULL || in_len == 0u || cap < 2u) {
+		return;
+	}
+	size_t w = 0u;
+	size_t i = 0u;
+	bool prev_sp = true;
+	while (i < in_len && w + 1u < cap) {
+		unsigned char c = (unsigned char)in[i];
+		if (c == '\0') {
+			break;
+		}
+		if (c <= 0x20u) {
+			if (!prev_sp) {
+				out[w++] = ' ';
+				prev_sp = true;
+			}
+			i++;
+			continue;
+		}
+		if (c >= 0x80u) {
+			out[w++] = (char)c;
+			prev_sp = false;
+			i++;
+			continue;
+		}
+		size_t ws = i;
+		bool has_at = false;
+		size_t max_dig = 0u;
+		size_t cur_dig = 0u;
+		size_t max_tok = 0u;
+		size_t cur_tok = 0u;
+		while (i < in_len) {
+			unsigned char ch = (unsigned char)in[i];
+			if (ch <= 0x20u || ch >= 0x7fu) {
+				break;
+			}
+			if (ch == '@') {
+				has_at = true;
+			}
+			if (ch >= '0' && ch <= '9') {
+				cur_dig++;
+				if (cur_dig > max_dig) {
+					max_dig = cur_dig;
+				}
+			} else {
+				cur_dig = 0u;
+			}
+			bool is_tok = (ch >= '0' && ch <= '9') ||
+			    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+			    ch == '+' || ch == '/' || ch == '=' || ch == '_' || ch == '-';
+			if (is_tok) {
+				cur_tok++;
+				if (cur_tok > max_tok) {
+					max_tok = cur_tok;
+				}
+			} else {
+				cur_tok = 0u;
+			}
+			i++;
+		}
+		size_t wlen = i - ws;
+		if (has_at || max_dig >= 7u || max_tok >= 20u) {
+			if (w + 1u < cap) {
+				out[w++] = '*';
+				prev_sp = false;
+			}
+		} else {
+			for (size_t k = 0u; k < wlen && w + 1u < cap; k++) {
+				out[w++] = in[ws + k];
+			}
+			prev_sp = false;
+		}
+	}
+	while (w > 0u && out[w - 1u] == ' ') {
+		w--;
+	}
+	out[w] = '\0';
+}
+
+static void
+rw_acct_log_xml_body(const uint8_t *bp, size_t dlen, size_t leadWs)
+{
+	if (bp == NULL || leadWs >= dlen) {
+		return;
+	}
+	if (bp[leadWs] != '<') {
+		return;
+	}
+	size_t blen = dlen - leadWs;
+	if (blen > 800u) {
+		blen = 800u;
+	}
+	char sbuf[800];
+	rw_acct_sanitize_utf8_text((const char *)(bp + leadWs), blen, sbuf, sizeof(sbuf));
+	if (sbuf[0] != '\0') {
+		rw_aa_raw_diag_append("AcctXml", sbuf);
+	}
+}
+
+static void
 rw_aa_log_simple_resp(const char *tag, id ret, id httpResponse, id data)
 {
 	if (![httpResponse isKindOfClass:[NSHTTPURLResponse class]]) {
@@ -11402,6 +11508,10 @@ rw_aa_log_simple_resp(const char *tag, id ret, id httpResponse, id data)
 		     bp0[leadWs] == '\t' || bp0[leadWs] == ' ')) {
 			leadWs++;
 		}
+	}
+	if ([data isKindOfClass:[NSData class]] && dlen > 0UL) {
+		rw_acct_log_xml_body((const uint8_t *)[(NSData *)data bytes],
+		    (size_t)dlen, leadWs);
 	}
 	id rdObj = nil;
 	id parsedPlist = nil;
