@@ -11395,6 +11395,11 @@ rw_aa_log_simple_resp(const char *tag, id ret, id httpResponse, id data)
 	unsigned long dlen = [data isKindOfClass:[NSData class]]
 	    ? (unsigned long)[(NSData *)data length] : 0UL;
 	id rdObj = nil;
+	id parsedPlist = nil;
+	id parsedJson = nil;
+	NSPropertyListFormat plFmt = 0;
+	long plErrCode = -9999L;
+	long jsErrCode = -9999L;
 	SEL rdSel = sel_registerName("responseDictionary");
 	if (ret != nil && [ret respondsToSelector:rdSel]) {
 		rdObj = ((id (*)(id, SEL))objc_msgSend)(ret, rdSel);
@@ -11402,14 +11407,89 @@ rw_aa_log_simple_resp(const char *tag, id ret, id httpResponse, id data)
 	if (![rdObj isKindOfClass:[NSDictionary class]] &&
 	    [data isKindOfClass:[NSData class]] && dlen > 0UL) {
 		NSData *raw = (NSData *)data;
-		id parsed = [NSPropertyListSerialization propertyListWithData:raw options:0
-		    format:NULL error:NULL];
-		if (![parsed isKindOfClass:[NSDictionary class]]) {
-			parsed = [NSJSONSerialization JSONObjectWithData:raw options:0 error:NULL];
+		NSError *plErr = nil;
+		parsedPlist = [NSPropertyListSerialization propertyListWithData:raw options:0
+		    format:&plFmt error:&plErr];
+		if (plErr != nil) {
+			plErrCode = (long)plErr.code;
 		}
-		if ([parsed isKindOfClass:[NSDictionary class]]) {
-			rdObj = parsed;
+		if (![parsedPlist isKindOfClass:[NSDictionary class]]) {
+			NSError *jsErr = nil;
+			parsedJson = [NSJSONSerialization JSONObjectWithData:raw options:0
+			    error:&jsErr];
+			if (jsErr != nil) {
+				jsErrCode = (long)jsErr.code;
+			}
 		}
+		if ([parsedPlist isKindOfClass:[NSDictionary class]]) {
+			rdObj = parsedPlist;
+		} else if ([parsedJson isKindOfClass:[NSDictionary class]]) {
+			rdObj = parsedJson;
+		}
+	}
+	if (rw_url_is_gsa_appleid_account(us)) {
+		char ctBuf[48] = "none";
+		char ceBuf[32] = "none";
+		NSString *ctStr = [hr valueForHTTPHeaderField:@"Content-Type"];
+		if ([ctStr isKindOfClass:[NSString class]] && ctStr.UTF8String != NULL) {
+			const char *cs = ctStr.UTF8String;
+			size_t cl = strcspn(cs, "; \t\r\n");
+			rw_aa_sanitize_diag_text(cs, cl, ctBuf, sizeof(ctBuf));
+			if (ctBuf[0] == '\0') {
+				strlcpy(ctBuf, "none", sizeof(ctBuf));
+			}
+		}
+		NSString *ceStr = [hr valueForHTTPHeaderField:@"Content-Encoding"];
+		if ([ceStr isKindOfClass:[NSString class]] && ceStr.UTF8String != NULL) {
+			const char *cs = ceStr.UTF8String;
+			rw_aa_sanitize_diag_text(cs, strlen(cs), ceBuf, sizeof(ceBuf));
+			if (ceBuf[0] == '\0') {
+				strlcpy(ceBuf, "none", sizeof(ceBuf));
+			}
+		}
+		char firstHex[40] = "none";
+		if ([data isKindOfClass:[NSData class]] && dlen > 0UL) {
+			const uint8_t *bp = (const uint8_t *)[(NSData *)data bytes];
+			size_t hn = dlen < 12UL ? (size_t)dlen : 12u;
+			size_t hp = 0u;
+			firstHex[0] = '\0';
+			for (size_t i = 0u; i < hn && hp + 2u < sizeof(firstHex); i++) {
+				int w = snprintf(firstHex + hp, sizeof(firstHex) - hp, "%02x", bp[i]);
+				if (w <= 0 || hp + (size_t)w >= sizeof(firstHex) - 1u) {
+					break;
+				}
+				hp += (size_t)w;
+			}
+			if (firstHex[0] == '\0') {
+				strlcpy(firstHex, "none", sizeof(firstHex));
+			}
+		}
+		id topObj = nil;
+		if (parsedPlist != nil) {
+			topObj = parsedPlist;
+		} else if (parsedJson != nil) {
+			topObj = parsedJson;
+		} else if (rdObj != nil) {
+			topObj = rdObj;
+		}
+		char topBuf[48] = "none";
+		if (topObj != nil) {
+			const char *cn = class_getName([topObj class]);
+			if (cn != NULL) {
+				rw_aa_sanitize_diag_text(cn, strlen(cn), topBuf, sizeof(topBuf));
+			}
+			if ([topObj isKindOfClass:[NSArray class]]) {
+				char ab[64];
+				snprintf(ab, sizeof(ab), "%s(count=%lu)", topBuf,
+				    (unsigned long)[(NSArray *)topObj count]);
+				strlcpy(topBuf, ab, sizeof(topBuf));
+			}
+		}
+		char fbuf[320];
+		snprintf(fbuf, sizeof(fbuf),
+		    "ep=appleid_account ct=%s ce=%s first=%s plfmt=%d plerr=%ld jserr=%ld top=%s",
+		    ctBuf, ceBuf, firstHex, (int)plFmt, plErrCode, jsErrCode, topBuf);
+		rw_aa_raw_diag_append("RespFmt", fbuf);
 	}
 	char keysBuf[128] = "none";
 	char msgBuf[160] = "none";
