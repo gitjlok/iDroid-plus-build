@@ -10058,6 +10058,20 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 		rw_aa_raw_diag_append("AAAbsintheSigner", dbuf);
 	}
 
+	/*
+	 * The one-use Absinthe login blob carries a static client-id.  Refresh it
+	 * before any signing path, not only the manual NAC relay that was retired
+	 * in 0.11.1; otherwise the default signer replays the same blob and the
+	 * server answers 409 ICLOUD_UNSUPPORTED_DEVICE.
+	 */
+	NSData *signedData = data;
+	if (rw_proc_wants_nac_signer_hooks(g_proc) &&
+	    [data isKindOfClass:[NSData class]] && in_len > 0u &&
+	    in_len >= RW_NAC_MANUAL_MIN_BYTES &&
+	    in_len <= RW_NAC_SIGNER_MAX_BODY_BYTES) {
+		signedData = rw_aa_refresh_absinthe_client_id(data);
+	}
+
 	if (!conf.bridge_enabled && completion != nil && rw_nac_manual_enabled() &&
 	    rw_proc_wants_nac_signer_hooks(g_proc) &&
 	    [data isKindOfClass:[NSData class]] && in_len > 0u &&
@@ -10065,7 +10079,7 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 	    in_len <= RW_NAC_SIGNER_MAX_BODY_BYTES) {
 		__atomic_store_n(&g_nac_manual_armed, 0, __ATOMIC_RELEASE);
 		void (^cb)(NSData *, NSError *) = [completion copy];
-		NSData *bodyCopy = rw_aa_refresh_absinthe_client_id(data);
+		NSData *bodyCopy = signedData;
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 			@autoreleasepool {
 				NSError *err = nil;
@@ -10102,7 +10116,7 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 	    [data isKindOfClass:[NSData class]] && in_len > 0u && in_len <= RW_NAC_SIGNER_MAX_BODY_BYTES &&
 	    !rw_cb_is_open(&g_nac_cb_mu, &g_nac_cb)) {
 		void (^cb)(NSData *, NSError *) = [completion copy];
-		NSData *bodyCopy = [data copy];
+		NSData *bodyCopy = [signedData copy];
 		rw_nac_signer_conf_t confCopy = conf;
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 			@autoreleasepool {
@@ -10150,7 +10164,7 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 
 	if (diag && completion != nil && orig_fn != NULL) {
 		void (^orig_cb)(NSData *, NSError *) = [completion copy];
-		orig_fn(self, _cmd, data, ^(NSData *sigOut, NSError *errOut) {
+		orig_fn(self, _cmd, signedData, ^(NSData *sigOut, NSError *errOut) {
 			if (__atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
 				const char *edom = (errOut != nil && errOut.domain != nil && errOut.domain.UTF8String != NULL)
 				    ? errOut.domain.UTF8String : "none";
@@ -10165,7 +10179,7 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 	}
 
 	if (orig_fn != NULL) {
-		orig_fn(self, _cmd, data, completion);
+		orig_fn(self, _cmd, signedData, completion);
 	}
 }
 
