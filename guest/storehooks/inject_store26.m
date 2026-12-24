@@ -9231,27 +9231,48 @@ hook_ak_add_attest_hdrs(id self, SEL _cmd)
  * so this is the authoritative place to see which identity headers the request carries.
  */
 static uint32_t g_acct_hdr_set_log_cnt = 0u;
+static void rw_dict_remove_key_ci(NSMutableDictionary *dict, NSString *key);
+
+static bool
+rw_objc_request_is_account(id obj)
+{
+	if (![obj isKindOfClass:[NSURLRequest class]]) {
+		return false;
+	}
+	NSURL *u = ((NSURLRequest *)obj).URL;
+	NSString *s = u.absoluteString;
+	return s != nil && s.UTF8String != NULL &&
+	    rw_url_is_gsa_appleid_account(s.UTF8String);
+}
+
 static void (*orig_ns_req_set_value)(id, SEL, id, id);
 static void
 hook_ns_req_set_value(id self, SEL _cmd, id value, id field)
 {
 	void (*orig_fn)(id, SEL, id, id) =
 	    __atomic_load_n(&orig_ns_req_set_value, __ATOMIC_ACQUIRE);
+	const char *fk = [field isKindOfClass:[NSString class]]
+	    ? [(NSString *)field UTF8String] : NULL;
+	if (fk != NULL && rw_objc_request_is_account(self) &&
+	    rw_dd_str_eq_ci(fk, "X-MMe-Nas-E")) {
+		/*
+		 * The local no-SEP Absinthe signer fails and AuthKit injects a poison
+		 * X-MMe-Nas-E value instead of X-MMe-Nas-Qualify. The AppleAccount
+		 * path already drops it; do the same for gsa.apple.com/appleid/account.
+		 */
+		if (__atomic_fetch_add(&g_acct_hdr_set_log_cnt, 1u, __ATOMIC_RELAXED) < 64u) {
+			rw_aa_raw_diag_append("AcctHdr", "drop=1 key=X-MMe-Nas-E");
+		}
+		return;
+	}
 	if (orig_fn != NULL) {
 		orig_fn(self, _cmd, value, field);
 	}
 	if (![self isKindOfClass:[NSMutableURLRequest class]] ||
-	    ![field isKindOfClass:[NSString class]]) {
+	    fk == NULL) {
 		return;
 	}
-	NSURL *u = ((NSURLRequest *)self).URL;
-	NSString *url = u.absoluteString;
-	if (url == nil || url.UTF8String == NULL ||
-	    !rw_url_is_gsa_appleid_account(url.UTF8String)) {
-		return;
-	}
-	const char *fk = [(NSString *)field UTF8String];
-	if (fk == NULL) {
+	if (!rw_objc_request_is_account(self)) {
 		return;
 	}
 	static const char *const kKeys[] = {
@@ -9281,6 +9302,28 @@ hook_ns_req_set_value(id self, SEL _cmd, id value, id field)
 	char b[200];
 	snprintf(b, sizeof(b), "key=%s len=%lu h6=%06x", fk, len, h6);
 	rw_aa_raw_diag_append("AcctHdr", b);
+}
+
+static void (*orig_ns_req_set_all_headers)(id, SEL, id);
+static void
+hook_ns_req_set_all_headers(id self, SEL _cmd, id headers)
+{
+	void (*orig_fn)(id, SEL, id) =
+	    __atomic_load_n(&orig_ns_req_set_all_headers, __ATOMIC_ACQUIRE);
+	id effective = headers;
+	if (rw_objc_request_is_account(self) && [headers isKindOfClass:[NSDictionary class]]) {
+		NSMutableDictionary *m = [headers mutableCopy];
+		if (m != nil) {
+			rw_dict_remove_key_ci(m, @"X-MMe-Nas-E");
+			effective = m;
+			if (__atomic_fetch_add(&g_acct_hdr_set_log_cnt, 1u, __ATOMIC_RELAXED) < 64u) {
+				rw_aa_raw_diag_append("AcctHdr", "drop_all=1 key=X-MMe-Nas-E");
+			}
+		}
+	}
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, effective);
+	}
 }
 
 static void (*orig_ak_add_client_info_hdr)(id, SEL);
@@ -11979,6 +12022,11 @@ install_anisette_hooks(void)
 		done_req_hdr_log = true;
 		if (rw_hook_method("NSMutableURLRequest", "setValue:forHTTPHeaderField:",
 		        false, (IMP)hook_ns_req_set_value, (IMP *)&orig_ns_req_set_value)) {
+			rw_record_boot_hooks(RW_GRP_AA, 1);
+		}
+		if (rw_hook_method("NSMutableURLRequest", "setAllHTTPHeaderFields:",
+		        false, (IMP)hook_ns_req_set_all_headers,
+		        (IMP *)&orig_ns_req_set_all_headers)) {
 			rw_record_boot_hooks(RW_GRP_AA, 1);
 		}
 	}
