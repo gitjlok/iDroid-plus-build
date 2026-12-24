@@ -11394,6 +11394,15 @@ rw_aa_log_simple_resp(const char *tag, id ret, id httpResponse, id data)
 	long httpSt = (long)hr.statusCode;
 	unsigned long dlen = [data isKindOfClass:[NSData class]]
 	    ? (unsigned long)[(NSData *)data length] : 0UL;
+	size_t leadWs = 0u;
+	if ([data isKindOfClass:[NSData class]] && dlen > 0UL) {
+		const uint8_t *bp0 = (const uint8_t *)[(NSData *)data bytes];
+		while (leadWs < (size_t)dlen &&
+		    (bp0[leadWs] == '\n' || bp0[leadWs] == '\r' ||
+		     bp0[leadWs] == '\t' || bp0[leadWs] == ' ')) {
+			leadWs++;
+		}
+	}
 	id rdObj = nil;
 	id parsedPlist = nil;
 	id parsedJson = nil;
@@ -11407,6 +11416,9 @@ rw_aa_log_simple_resp(const char *tag, id ret, id httpResponse, id data)
 	if (![rdObj isKindOfClass:[NSDictionary class]] &&
 	    [data isKindOfClass:[NSData class]] && dlen > 0UL) {
 		NSData *raw = (NSData *)data;
+		if (leadWs > 0u && leadWs < (size_t)dlen) {
+			raw = [raw subdataWithRange:NSMakeRange(leadWs, (NSUInteger)dlen - leadWs)];
+		}
 		NSError *plErr = nil;
 		parsedPlist = [NSPropertyListSerialization propertyListWithData:raw options:0
 		    format:&plFmt error:&plErr];
@@ -11448,6 +11460,7 @@ rw_aa_log_simple_resp(const char *tag, id ret, id httpResponse, id data)
 			}
 		}
 		char firstHex[40] = "none";
+		char restHex[40] = "none";
 		if ([data isKindOfClass:[NSData class]] && dlen > 0UL) {
 			const uint8_t *bp = (const uint8_t *)[(NSData *)data bytes];
 			size_t hn = dlen < 12UL ? (size_t)dlen : 12u;
@@ -11462,6 +11475,19 @@ rw_aa_log_simple_resp(const char *tag, id ret, id httpResponse, id data)
 			}
 			if (firstHex[0] == '\0') {
 				strlcpy(firstHex, "none", sizeof(firstHex));
+			}
+			size_t rp = 0u;
+			restHex[0] = '\0';
+			for (size_t i = leadWs; i < (size_t)dlen && i < leadWs + 12u &&
+			    rp + 2u < sizeof(restHex); i++) {
+				int w = snprintf(restHex + rp, sizeof(restHex) - rp, "%02x", bp[i]);
+				if (w <= 0 || rp + (size_t)w >= sizeof(restHex) - 1u) {
+					break;
+				}
+				rp += (size_t)w;
+			}
+			if (restHex[0] == '\0') {
+				strlcpy(restHex, "none", sizeof(restHex));
 			}
 		}
 		id topObj = nil;
@@ -11487,8 +11513,9 @@ rw_aa_log_simple_resp(const char *tag, id ret, id httpResponse, id data)
 		}
 		char fbuf[320];
 		snprintf(fbuf, sizeof(fbuf),
-		    "ep=appleid_account ct=%s ce=%s first=%s plfmt=%d plerr=%ld jserr=%ld top=%s",
-		    ctBuf, ceBuf, firstHex, (int)plFmt, plErrCode, jsErrCode, topBuf);
+		    "ep=appleid_account ct=%s ce=%s first=%s lead=%lu rest=%s plfmt=%d plerr=%ld jserr=%ld top=%s",
+		    ctBuf, ceBuf, firstHex, (unsigned long)leadWs, restHex,
+		    (int)plFmt, plErrCode, jsErrCode, topBuf);
 		rw_aa_raw_diag_append("RespFmt", fbuf);
 	}
 	char keysBuf[128] = "none";
