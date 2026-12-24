@@ -1,0 +1,20 @@
+workflows:
+  build-storehooks:
+    name: Build guest storehooks
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+      vars:
+        IOS_DEPLOYMENT_TARGET: "17.0"
+    scripts:
+      - name: Show Xcode and iOS SDK
+        script: |
+          xcode-select -p
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Build guest storehooks
+        script: scripts/build-storehooks.sh
+    artifacts:
+      - build/guest-storehooks/idroid-storehooks.dylib
